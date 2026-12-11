@@ -2,19 +2,23 @@
 
 import asyncio
 import secrets
+from subprocess import TimeoutExpired
 from tempfile import TemporaryFile
+from threading import Lock
 from urllib.parse import unquote
 from uuid import UUID
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
 from app.core.config import Settings
 from app.core.exceptions import ExtractionError, PipelineError, SecurityError, StorageError
 from app.extraction.service import PdfExtractionService
+from app.generation.follow_up import FollowUpNotFound, FollowUpRequest, answer_follow_up
 from app.ingestion.eml import InvalidEmail, valid_filename
 from app.ingestion.service import IntakeService
 from app.preprocessing.service import PdfAnalysisService
@@ -31,6 +35,9 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
     pdf_analysis = PdfAnalysisService(settings)
     extraction = PdfExtractionService(settings)
     prepared = PreparedDocumentService(settings)
+    job_lock = Lock()
+    preview_lock = Lock()
+    job = {}
 
     def authorize(request: Request) -> None:
         configured = settings.intake_api_key
@@ -41,6 +48,16 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
             credential.encode("utf-8"), configured.get_secret_value().encode("utf-8"),
         ):
             raise HTTPException(401, "Intake authorization required.", {"WWW-Authenticate": "Bearer"})
+
+    @router.get("/intake/history")
+    def intake_history(request: Request, response: Response, offset: int = Query(0, ge=0),
+                       limit: int = Query(25, ge=1, le=50)):
+        authorize(request)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return service.history(offset=offset, limit=limit)
+        except (OSError, StorageError):
+            raise HTTPException(503, "Processing history is unavailable.") from None
 
     @router.get("/intake/{run_id}", response_model=IntakeReceipt)
     def intake_status(run_id: UUID, request: Request) -> IntakeReceipt:
@@ -168,7 +185,7 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         except (PipelineError, SQLAlchemyError, OSError, ValueError):
             raise HTTPException(503, "Index operation is unavailable. The committed source is retained.") from None
 
-    def verdict_operation(run_id, receipt, *, run=False, cloud_authorized=False, verdict_id=None):
+    def verdict_operation(run_id, receipt, *, run=False, cloud_authorized=False, verdict_id=None, progress=None):
         from sqlalchemy.exc import SQLAlchemyError
         from app.generation.workflow import execute_workflow, read_verdict
         from app.storage.postgres import open_engine
@@ -180,7 +197,8 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         try:
             engine = open_engine(settings)
             try:
-                result = (execute_workflow(engine, settings, receipt, cloud_authorized=cloud_authorized)
+                result = (execute_workflow(engine, settings, receipt, cloud_authorized=cloud_authorized,
+                                           progress=progress)
                           if run else read_verdict(engine, run_id, verdict_id=verdict_id))
             finally:
                 engine.dispose()
@@ -192,10 +210,182 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
             raise HTTPException(404, "No committed verdict is available.")
         return result
 
+    def require_intake(run_id):
+        try:
+            receipt = service.status(run_id)
+        except StorageError:
+            raise HTTPException(503, "Intake receipt is unavailable.") from None
+        if receipt is None:
+            raise HTTPException(404, "Intake was not found.")
+        if receipt.status != IntakeStatus.ACCEPTED:
+            raise HTTPException(423, "Intake is held. Document processing was blocked.")
+        return receipt
+
+    @router.post("/workflow/{run_id:uuid}/start", status_code=202)
+    def start_workflow(run_id: UUID, request: Request, tasks: BackgroundTasks, cloud_authorized: bool = False):
+        authorize(request)
+        if not cloud_authorized:
+            raise HTTPException(403, "External reasoning requires authorization for this intake.")
+        receipt = require_intake(run_id)
+        with job_lock:
+            if job.get("status") == "running":
+                if job["run_id"] != run_id:
+                    raise HTTPException(409, "Another document is being processed.")
+                return dict(job)
+            job.update(run_id=run_id, status="running", stage="queued", detail=None)
+
+        def run():
+            def progress(stage):
+                with job_lock:
+                    job["stage"] = stage
+
+            succeeded = False
+            detail = None
+            try:
+                verdict_operation(run_id, receipt, run=True, cloud_authorized=True, progress=progress)
+                succeeded = True
+            except HTTPException as exc:
+                detail = exc.detail
+            finally:
+                with job_lock:
+                    job.update(status="complete" if succeeded else "failed",
+                               stage="verdict_committed" if succeeded else "workflow_interrupted", detail=detail)
+
+        tasks.add_task(run)
+        return {"run_id": run_id, "status": "running", "stage": "queued"}
+
+    @router.get("/workflow/{run_id:uuid}/progress")
+    def workflow_progress(run_id: UUID, request: Request):
+        authorize(request)
+        receipt = require_intake(run_id)
+        with job_lock:
+            if job.get("run_id") == run_id:
+                return dict(job)
+        try:
+            verdict_operation(run_id, receipt)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            return {"run_id": run_id, "status": "idle", "stage": "scan_cleared"}
+        return {"run_id": run_id, "status": "complete", "stage": "verdict_committed"}
+
+    @router.get("/workflow/{run_id:uuid}/documents/{document_id}/{revision_id}")
+    def document_evidence(run_id: UUID, document_id: UUID, request: Request, response: Response,
+                          revision_id: str = Path(pattern=r"^[0-9a-f]{64}$"), page: int | None = Query(None, ge=1),
+                          view: Literal["evidence", "preview", "citation", "export", "retrieval"] = "evidence",
+                          source_id: str | None = Query(None, min_length=1, max_length=512),
+                          verdict_id: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
+        authorize(request)
+        response.headers["Cache-Control"] = "no-store"
+        require_intake(run_id)
+        from sqlalchemy.exc import SQLAlchemyError
+        from app.api.evidence import read_revision, render_preview, source_details
+        from app.storage.intake import open_clean_attachment_receipt
+        from app.storage.postgres import open_engine
+
+        try:
+            with open_clean_attachment_receipt(settings.originals_dir, run_id, document_id) as (_, attachment):
+                if attachment.detected_type != "application/pdf":
+                    raise SecurityError("Expected a scan-cleared PDF")
+                engine = open_engine(settings)
+                try:
+                    revision = read_revision(engine, run_id, document_id, revision_id)
+                    if not revision or revision["pdf_sha256"] != attachment.integrity.sha256:
+                        raise HTTPException(404, "Committed document revision not found.")
+                    manifests = revision["manifests"]
+                    analysis = manifests["analysis"]
+                    extraction = manifests["extraction"]
+                    if view == "export":
+                        return JSONResponse(jsonable_encoder(dict(revision)), headers={
+                            "Cache-Control": "no-store",
+                            "Content-Disposition": f'attachment; filename="evidence-{revision["id"]}.json"',
+                        })
+                    if view == "retrieval":
+                        from app.generation.workflow import read_verdict
+                        from app.retrieval.checkpoint import read_checkpoint
+                        from app.storage.document import digest
+
+                        verdict = read_verdict(engine, run_id, verdict_id=verdict_id)
+                        if not verdict or not any(item["revision_id"] == revision_id for item in verdict["documents"]):
+                            raise HTTPException(404, "No matching committed retrieval is available.")
+                        key = digest(["retrieval-v1", revision_id, verdict["plan_id"]])
+                        folder = settings.processed_dir / "verdict-retrieval" / key
+                        if not folder.is_dir():
+                            raise HTTPException(404, "No complete retrieval checkpoint was published for this verdict.")
+                        return read_checkpoint(folder, key, revision_id)
+                    if page is None:
+                        if view in {"preview", "citation"} or source_id:
+                            raise HTTPException(422, "A physical page is required.")
+                        statuses = {item["page_number"]: item["status"] for item in extraction["pages"]}
+                        return {"page_count": analysis["page_count"], "coverage_complete": analysis["coverage_complete"],
+                                "pages": [{"page": item["page_number"], "analysis": item["status"],
+                                           "extraction": statuses.get(item["page_number"], "missing")}
+                                          for item in analysis["pages"]],
+                                "email_segments": [unit for unit in manifests["reconstruction"]["units"]
+                                                   if unit["kind"] == "email"]}
+                    page_analysis = next((item for item in analysis["pages"] if item["page_number"] == page), None)
+                    if page_analysis is None:
+                        raise HTTPException(404, "Physical page not found in the committed manifest.")
+                    if view in {"preview", "citation"}:
+                        if view == "citation" and not source_id:
+                            raise HTTPException(422, "A committed source ID is required.")
+                        detail = source_details(engine, revision_id, source_id, page,
+                                                page_analysis.get("source_box"), revision["pdf_sha256"]
+                                                ) if source_id else None
+                        if view == "citation":
+                            return detail
+                        if detail and detail["highlight_scope"] == "unavailable":
+                            raise HTTPException(422, "The source box could not be verified. Request the unmarked page.")
+                        bbox = detail["preview_bbox"] if detail else None
+                    else:
+                        return {"analysis": page_analysis,
+                                "extraction": next((item for item in extraction["pages"]
+                                                    if item["page_number"] == page), None),
+                                "units": [item for item in manifests["reconstruction"]["units"] if item["page"] == page]}
+                finally:
+                    engine.dispose()
+            if not preview_lock.acquire(blocking=False):
+                raise HTTPException(409, "Another PDF preview is rendering.")
+            try:
+                png = render_preview(settings, run_id, document_id, revision["pdf_sha256"], page, bbox)
+            finally:
+                preview_lock.release()
+            return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+        except LookupError:
+            raise HTTPException(404, "Exact PDF coordinates are unavailable for that source on this page.") from None
+        except SecurityError:
+            raise HTTPException(423, "The PDF did not pass the evidence access gate.") from None
+        except (PipelineError, SQLAlchemyError, OSError, TimeoutExpired, ValueError, KeyError, TypeError):
+            raise HTTPException(503, "Committed document evidence or preview is unavailable.") from None
+
     @router.get("/workflow/{run_id:uuid}")
     def get_verdict(run_id: UUID, request: Request, verdict_id: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
         authorize(request)
         return verdict_operation(run_id, service.status(run_id), verdict_id=verdict_id)
+
+    @router.post("/workflow/{run_id:uuid}/questions")
+    def follow_up(run_id: UUID, query: FollowUpRequest, request: Request, response: Response):
+        authorize(request)
+        if not query.cloud_authorized:
+            raise HTTPException(403, "Follow-up answering requires explicit cloud authorization.")
+        require_intake(run_id)
+        from sqlalchemy.exc import SQLAlchemyError
+        from app.storage.postgres import open_engine
+
+        try:
+            engine = open_engine(settings)
+            try:
+                answer = answer_follow_up(engine, settings, run_id, query)
+            finally:
+                engine.dispose()
+        except FollowUpNotFound:
+            raise HTTPException(404, "Committed revision not found in this verdict.") from None
+        except SecurityError:
+            raise HTTPException(403, "The source or conversation context could not be authorized.") from None
+        except (PipelineError, SQLAlchemyError, OSError, ValueError):
+            raise HTTPException(503, "Follow-up answering is unavailable. The saved review is unchanged.") from None
+        response.headers["Cache-Control"] = "no-store"
+        return answer
 
     @router.post("/workflow/{run_id:uuid}")
     def resume_workflow(run_id: UUID, request: Request, cloud_authorized: bool = False):

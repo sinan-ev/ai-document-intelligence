@@ -1,0 +1,320 @@
+"""Focused UI/API tests. The opt-in replay only reads an existing synthetic run."""
+
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import time
+from types import SimpleNamespace
+from uuid import UUID
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image, ImageChops
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from app.api.intake import intake_router
+from app.core.browser_access import approve
+from app.core.config import load_settings
+from app.ingestion.service import IntakeService
+from app.main import create_app
+from app.schemas.intake import ScanResult, ScanVerdict
+
+
+FIXTURE = Path("tests/fixtures/synthetic/business_review.eml")
+FRONTEND = Path("frontend/streamlit_app.py").resolve()
+TOKEN = "synthetic-intake-token"
+
+
+def open_ui(monkeypatch, settings):
+    import streamlit as st
+
+    get_option = st.get_option
+    monkeypatch.setattr(st, "get_option", lambda name: "127.0.0.1" if name == "server.address" else get_option(name))
+    monkeypatch.setattr("app.core.config.load_settings", lambda: settings)
+    ui = AppTest.from_file(FRONTEND, default_timeout=30).run()
+    assert not ui.exception
+    assert any(item.value == "Approve this browser" for item in ui.subheader)
+    assert not ui.text_input and not ui.get("file_uploader")
+    key = settings.intake_api_key.get_secret_value()
+    assert all(key not in item.value for item in ui.code)
+    approve(settings.data_dir, key, ui.session_state["request_id"], now=time.time())
+    next(item for item in ui.button if item.label == "Confirm local approval").click().run()
+    assert not ui.exception
+    return ui
+
+
+def test_browser_sign_out_clears_workspace_access(monkeypatch, settings):
+    ui = open_ui(monkeypatch, settings)
+    assert list(ui.sidebar.radio[0].options) == [
+        "Home", "Process Email", "Document Intelligence", "Ask AI", "Processing History", "Evaluation",
+    ]
+    next(item for item in ui.sidebar.button if item.label == "Sign out").click().run()
+    assert not ui.sidebar.radio and not ui.get("file_uploader")
+    assert any(item.value == "Approve this browser" for item in ui.subheader)
+
+
+def test_hosted_mode_fails_closed_without_run_authorization(monkeypatch):
+    monkeypatch.setenv("DOCINTEL_FRONTEND_MODE", "hosted")
+    monkeypatch.setattr("streamlit.secrets", {"frontend": {"api_origin": "https://api.example.test"},
+                                             "auth": {"redirect_uri": "https://review.example.test/oauth2callback"}})
+
+    class User(dict):
+        is_logged_in = True
+        tokens = {"access": "synthetic-user-token"}
+
+    monkeypatch.setattr("streamlit.user", User(iss="https://identity.example.test", sub="reviewer"))
+    seen = []
+    client = httpx.Client
+
+    def respond(request):
+        seen.append((request.method, request.url.host, request.url.path))
+        assert request.headers["Authorization"] == "Bearer synthetic-user-token"
+        return httpx.Response(200, json={"issuer": "https://identity.example.test",
+                                        "subject": "another-user", "authorization": "run-owner-v1"})
+
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
+    ui = AppTest.from_file(FRONTEND).run()
+    assert not ui.exception and not ui.sidebar.radio and not ui.get("file_uploader")
+    assert any("run-level authorization" in item.value for item in ui.error)
+    assert seen == [("GET", "api.example.test", "/v1/session")]
+
+
+def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings):
+    original = FIXTURE.read_bytes()
+    upload = BytesIO(original)
+    upload.name, upload.size = FIXTURE.name, len(original)
+    run_id = "00000000-0000-4000-8000-000000000001"
+    seen = []
+
+    def respond(request):
+        assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/intake/eml":
+            assert request.read() == original
+            assert request.headers["Content-Type"] == "message/rfc822"
+            return httpx.Response(201, json={"run_id": run_id, "status": "accepted", "attachments": []})
+        if request.method == "GET" and request.url.path == f"/workflow/{run_id}":
+            return httpx.Response(404)
+        if request.method == "POST":
+            assert request.url.params["cloud_authorized"] == "true"
+            return httpx.Response(202, json={"status": "running"})
+        return httpx.Response(200, json={"status": "running", "stage": "calculating_and_verifying"})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr("streamlit.file_uploader", lambda *a, **kw: upload)
+    ui = open_ui(monkeypatch, settings)
+    ui.sidebar.radio[0].set_value("Process Email").run()
+    assert seen == []
+    next(item for item in ui.button if item.label == "Process Email").click().run()
+    assert seen == [] and any("confirm cloud processing" in item.value for item in ui.error)
+    ui.checkbox[0].check()
+    next(item for item in ui.button if item.label == "Process Email").click().run()
+    assert not ui.exception and not ui.error
+    assert seen[:3] == [("POST", "/intake/eml"), ("GET", f"/workflow/{run_id}"),
+                        ("POST", f"/workflow/{run_id}/start")]
+    assert any(item.value == "Calculating and verifying findings" for item in ui.info)
+
+
+def test_upload_and_background_progress_are_authorized(settings, clear_scanner, monkeypatch):
+    api = FastAPI()
+    service = IntakeService(settings, clear_scanner)
+    api.include_router(intake_router(settings, service))
+    monkeypatch.setattr("app.storage.postgres.open_engine", lambda settings: SimpleNamespace(dispose=lambda: None))
+    visited = []
+
+    def run(engine, config, receipt, *, cloud_authorized, progress):
+        assert cloud_authorized and receipt.attachments[0].scan.verdict == ScanVerdict.CLEAN
+        progress("retrieving_evidence")
+        with TestClient(api) as observer:
+            response = observer.get(f"/workflow/{receipt.run_id}/progress",
+                                    headers={"Authorization": f"Bearer {TOKEN}"})
+            visited.append(response.json()["stage"])
+        return {"status": "completed"}
+
+    monkeypatch.setattr("app.generation.workflow.execute_workflow", run)
+    with TestClient(api) as client:
+        client.headers["Authorization"] = f"Bearer {TOKEN}"
+        receipt = client.post("/intake/eml", content=FIXTURE.read_bytes(), headers={
+            "Content-Type": "message/rfc822", "X-EML-Filename": FIXTURE.name,
+        })
+        assert receipt.status_code == 201
+        assert client.get("/intake/history", headers={"Authorization": ""}).status_code == 401
+        history = client.get("/intake/history")
+        assert history.headers["Cache-Control"] == "no-store"
+        assert history.json()["items"][0]["run_id"] == receipt.json()["run_id"]
+        assert client.get("/intake/history", params={"offset": 1}).json()["items"] == []
+        url = f"/workflow/{receipt.json()['run_id']}"
+        assert client.post(url + "/start").status_code == 403
+        assert client.post(url + "/start", params={"cloud_authorized": "true"}).status_code == 202
+        assert visited == ["retrieving_evidence"]
+        assert client.get(url + "/progress").json()["stage"] == "verdict_committed"
+
+
+def test_held_intake_cannot_start_or_expose_document(settings):
+    scanner = SimpleNamespace(scan=lambda *args: ScanResult(verdict=ScanVerdict.UNVERIFIED))
+    api = FastAPI()
+    api.include_router(intake_router(settings, IntakeService(settings, scanner)))
+    with TestClient(api) as client:
+        client.headers["Authorization"] = f"Bearer {TOKEN}"
+        response = client.post("/intake/eml", content=FIXTURE.read_bytes(), headers={
+            "Content-Type": "message/rfc822", "X-EML-Filename": FIXTURE.name,
+        })
+        assert response.status_code == 423
+        held = response.json()
+        root = f"/workflow/{held['run_id']}"
+        doc = f"{root}/documents/{held['attachments'][0]['attachment_id']}/{'0' * 64}"
+        assert client.post(root + "/start", params={"cloud_authorized": "true"}).status_code == 423
+        assert client.get(doc, params={"view": "preview", "page": 1}).status_code == 423
+        assert client.get(doc, params={"view": "export"}).status_code == 423
+
+
+def test_saved_synthetic_api_and_streamlit_replay(monkeypatch, settings):
+    run = os.getenv("FRONTEND_SAVED_SYNTHETIC_RUN")
+    if not run:
+        pytest.skip("requires an existing authorized synthetic run in configured storage")
+    run = str(UUID(run))
+    runtime_settings = load_settings()
+    token = runtime_settings.intake_api_key.get_secret_value()
+    with TestClient(create_app(runtime_settings)) as api:
+        root = f"/workflow/{run}"
+        assert api.get(root + "/progress").status_code == 401
+        auth = {"Authorization": f"Bearer {token}"}
+        assert api.get(root + "/progress", headers=auth).json()["stage"] == "verdict_committed"
+        verdict = api.get(root, headers=auth).json()
+        doc, = verdict["documents"]
+        evidence = f"{root}/documents/{doc['attachment_id']}/{doc['revision_id']}"
+        assert api.get(evidence).status_code == 401
+        assert api.get(evidence, headers=auth).json()["page_count"] == 2
+        retrieval_params = {"view": "retrieval", "verdict_id": verdict["verdict_id"]}
+        retrieval = api.get(evidence, headers=auth, params=retrieval_params)
+        if retrieval.status_code == 503 and (export_path := os.getenv("FRONTEND_SAVED_RETRIEVAL_EXPORT")):
+            # An evaluator shell may read the approved export but not the runtime's checkpoint.
+            from app.retrieval.checkpoint import read_checkpoint
+            from app.storage.document import digest
+
+            revision = doc["revision_id"]
+            key = digest(["retrieval-v1", revision, verdict["plan_id"]])
+            with pytest.raises(PermissionError):
+                read_checkpoint(runtime_settings.processed_dir / "verdict-retrieval" / key, key, revision)
+            saved_retrieval = json.loads(Path(export_path).read_bytes())
+            assert saved_retrieval["revision_id"] == revision
+            monkeypatch.setattr("app.retrieval.checkpoint.read_checkpoint", lambda *args: saved_retrieval)
+            retrieval = api.get(evidence, headers=auth, params=retrieval_params)
+        assert retrieval.status_code == 200, retrieval.text
+        assert retrieval.json()["reranker_status"] == "complete"
+        p1 = api.get(evidence, headers=auth, params={"page": 1}).json()
+        assert any(unit["kind"] == "cell" for unit in p1["units"])
+        p2 = api.get(evidence, headers=auth, params={"page": 2}).json()
+        assert any(region["uncertainty"] for region in p2["extraction"]["regions"])
+        export = api.get(evidence, headers=auth, params={"view": "export"})
+        assert export.headers["content-disposition"].startswith("attachment")
+        assert export.json()["pdf_sha256"] == doc["pdf_sha256"]
+        cite = next(cite for finding in verdict["findings"] for cite in finding["citations"]
+                    if cite["page"] == 1 and cite["bbox"])
+        preview = {"view": "preview", "page": 1}
+        details = api.get(evidence, headers=auth, params={"view": "citation", "page": 1,
+                                                         "source_id": cite["source_id"]}).json()
+        assert details["highlight_scope"] == "source_box"
+        assert details["quote"] == cite["quote"] and details["bbox"] == cite["bbox"]
+        assert details["table_position"]["row"] is not None and details["table_position"]["column"] is not None
+        assert details["context"]["row_headers"] and details["context"]["column_headers"]
+        whole = api.get(evidence, headers=auth, params=preview)
+        marked = api.get(evidence, headers=auth, params={**preview, "source_id": cite["source_id"]})
+        assert whole.headers["content-type"] == marked.headers["content-type"] == "image/png"
+        plain, outlined = [Image.open(BytesIO(response.content)).convert("RGB") for response in (whole, marked)]
+        assert plain.size == outlined.size
+        box = ImageChops.difference(plain, outlined).getbbox()
+        assert box is not None
+        assert p1["analysis"]["rotation"] == 0
+        x0, y0, x1, y1 = p1["analysis"]["source_box"]
+        sx, sy = plain.width / (x1-x0), plain.height / (y1-y0)
+        a, b, c, d = cite["bbox"]
+        assert box == pytest.approx(((a-x0)*sx, (b-y0)*sy, (c-x0)*sx, (d-y0)*sy), abs=2)
+        assert api.get(evidence, headers=auth, params={
+            **preview, "page": 2, "source_id": cite["source_id"],
+        }).status_code == 404
+
+        original_client = httpx.Client
+        question_requests = []
+        previews = []
+
+        def frontend_client(*args, **kwargs):
+            def forward(request):
+                assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+                if request.method == "POST" and request.url.path == root + "/questions":
+                    # Replay a known answer at the UI boundary with no provider calls.
+                    data = json.loads(request.read())
+                    question_requests.append(data)
+                    return httpx.Response(200, json={
+                        "findings": [next(item for item in verdict["findings"] if item["calculations"])],
+                        "uncertainties": [], "limitations": [], "retrieval": None, "context": "synthetic-context",
+                    })
+                assert request.method == "GET"
+                response = api.request(request.method, request.url.raw_path.decode(), headers=auth)
+                if request.url.params.get("view") in {"citation", "preview"}:
+                    previews.append((request.url.params["view"], response.status_code))
+                return response
+
+            return original_client(*args, **kwargs, transport=httpx.MockTransport(forward))
+
+        monkeypatch.setattr(httpx, "Client", frontend_client)
+        ui = open_ui(monkeypatch, settings)
+        ui.sidebar.radio[0].set_value("Processing History").run()
+        assert not ui.exception and not ui.error
+        assert not ui.checkbox and not ui.get("file_uploader")
+        assert {"Intake and scan", "Business verdict", "Autonomous answers"} <= {item.value for item in ui.subheader}
+        messages = " ".join(item.value for item in ui.text)
+        assert "200 GBP" in messages
+        assert "20 percent" in messages and "5 percentage points" in messages
+        assert any("Could not establish" in warning.value for warning in ui.warning)
+        assert any(item.label == "Calculation operand evidence" for item in ui.expander)
+        next(item for item in ui.button if item.label == "Preview original evidence").click().run()
+        assert not ui.exception and previews[-2:] == [("citation", 200), ("preview", 200)], (
+            previews, [item.value for item in ui.warning])
+        ui.sidebar.radio[0].set_value("Document Intelligence").run()
+        assert not ui.exception and not ui.error
+        assert any("2 of 2 physical pages" in item.value for item in ui.text)
+        assert any("Reconstructed table" in item.value for item in ui.markdown)
+        assert ui.get("download_button")
+        next(item for item in ui.selectbox if item.label == "Physical page").select(2).run()
+        assert not ui.exception and any("Region" in warning.value for warning in ui.warning)
+        ui.sidebar.radio[0].set_value("Ask AI").run()
+        assert not ui.exception and ui.chat_input[0].proto.disabled
+        assert not ui.checkbox[0].value
+        ui.checkbox[0].check().run()
+        ui.chat_input[0].set_value("What was the annual revenue change?").run()
+        assert not ui.exception and not ui.error and ui.get("chat_message")
+        assert question_requests[0]["cloud_authorized"] and question_requests[0]["revision_id"] == doc["revision_id"]
+        assert question_requests[0]["context"] is None
+        ui.chat_input[0].set_value("Can you show the operands?").run()
+        assert question_requests[-1]["context"] == "synthetic-context"
+        before_preview = len(previews)
+        next(item for item in ui.button if item.label == "Preview original evidence").click().run()
+        assert not ui.exception and previews[before_preview:] == [("citation", 200), ("preview", 200)], (
+            previews, [item.value for item in ui.warning])
+        ui.sidebar.radio[0].set_value("Evaluation").run()
+        assert not ui.exception and not ui.error and ui.get("download_button")
+        assert any(item.label == "Committed chunks" for item in ui.metric)
+
+
+def test_saved_chart_renders_raw_values_and_coordinate_uncertainty():
+    folder = os.getenv("FRONTEND_SAVED_CHART_RECEIPT")
+    if not folder:
+        pytest.skip("requires a saved scan-cleared synthetic visual extraction receipt")
+    from app.preprocessing.service import read_checked_manifest
+
+    receipt = json.loads(read_checked_manifest(Path(folder).resolve()))
+    page, candidate = next((page, element) for page in receipt["pages"] for region in page["regions"]
+                           for element in region["elements"] if "chart" in element["attributes"])
+    ui = AppTest.from_string(
+        "import json\nfrom frontend.streamlit_app import display_extraction\n"
+        f"display_extraction(json.loads({json.dumps(page)!r}))\n"
+    ).run()
+    assert not ui.exception
+    assert any("Individual marks or relationships are unverified" in item.value for item in ui.warning)
+    displayed = [json.loads(item.value) for item in ui.json]
+    assert candidate in displayed

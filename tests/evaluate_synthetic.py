@@ -6,6 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 import json
 from pathlib import Path
+from uuid import UUID
 
 
 def normalized(text):
@@ -62,24 +63,28 @@ def located(item, text, box, unit, heights):
     return box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
 
-def evaluate(reference, snapshots, verdict):
-    older, report_older = reconcile(snapshots[0])
-    units, report_latest = reconcile(snapshots[1])
-    assert older == units
-    assert report_older["exceptions"] == report_latest["exceptions"]
+def evaluate(reference, snapshots, verdict, *, admitted_sha256=None):
+    latest = snapshots[-1]
+    units, report_latest = reconcile(latest)
+    reports = [report_latest]
     def ownership(snapshot):
         for chunk in snapshot["chunking"]["chunks"]:
             for part in chunk["fragments"]:
                 yield from ((part["unit_id"], offset) for offset in range(part["start"], part["end"]))
 
-    assert all(a == b for a, b in zip(ownership(snapshots[0]), ownership(snapshots[1]), strict=True))
-    heights = {page["page_number"]: page["media_box"][3] for page in snapshots[1]["analysis"]["pages"]}
+    if len(snapshots) == 2:
+        older, report_older = reconcile(snapshots[0])
+        assert older == units
+        assert report_older["exceptions"] == report_latest["exceptions"]
+        assert all(a == b for a, b in zip(ownership(snapshots[0]), ownership(latest), strict=True))
+        reports.insert(0, report_older)
+    heights = {page["page_number"]: page["media_box"][3] for page in latest["analysis"]["pages"]}
     source_fields = {f"{item['page']}:{text}":
                      any(located(item, text, box, unit, heights) for unit in units.values())
                      for item, text, box in fields(reference)}
     expected_fixture = reference["fixture"]
     verdict_checks = {
-        "email_sha256": verdict["email_sha256"] == expected_fixture["eml_sha256"],
+        "email_sha256": verdict["email_sha256"] == (admitted_sha256 or expected_fixture["eml_sha256"]),
         "attachment_sha256": verdict["documents"][0]["pdf_sha256"] == expected_fixture["attachment"]["sha256"],
         "physical_pages": verdict["documents"][0]["pages"] == expected_fixture["attachment"]["physical_page_count"],
     }
@@ -136,19 +141,49 @@ def evaluate(reference, snapshots, verdict):
         coverage[name] = any(located(item, text, item["box"], {
             "page": cite["page"], "text": cite["quote"], "bbox": cite["bbox"]}, heights)
             for finding in approval for cite in finding["citations"] for text in item["text"])
-    return {"chunk_reconciliation": [report_older, report_latest], "readable_fields": source_fields,
+    return {"chunk_reconciliation": reports, "readable_fields": source_fields,
             "verdict_checks": verdict_checks, "citation_groups": coverage}
+
+
+def verify_fresh_email(reference, fixture, admitted, attempt):
+    if sha256(fixture).hexdigest() != reference["fixture"]["eml_sha256"]:
+        raise ValueError("Original fixture does not match the frozen reference")
+    prefix, separator, body = admitted.partition(b"\n")
+    expected = b"X-Synthetic-Isolation-Run: " + attempt.hex.encode("ascii")
+    if fixture.partition(b"\n")[0].endswith(b"\r"):
+        expected += b"\r"
+    if not separator or prefix != expected or body != fixture:
+        raise ValueError("Admitted email differs from the fixture by more than its exact attempt header")
+    return sha256(admitted).hexdigest()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    for argument in ("reference", "older_snapshot", "latest_snapshot", "verdict"):
-        parser.add_argument(argument, type=Path)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("older_snapshot", type=Path, nargs="?")
+    parser.add_argument("latest_snapshot", type=Path, help="Latest snapshot or fresh storage export")
+    parser.add_argument("verdict", type=Path)
+    parser.add_argument("--fresh", nargs=3, metavar=("ATTEMPT", "FIXTURE", "ADMITTED_EML"))
     options = parser.parse_args()
     reference = options.reference.read_bytes()
-    snapshots = [json.loads(path.read_text(encoding="utf-8"))
-                 for path in (options.older_snapshot, options.latest_snapshot)]
-    result = evaluate(json.loads(reference), snapshots, json.loads(options.verdict.read_text(encoding="utf-8")))
+    truth = json.loads(reference)
+    latest = json.loads(options.latest_snapshot.read_text(encoding="utf-8"))
+    admitted_sha256 = None
+    if options.fresh and not options.older_snapshot:
+        attempt, fixture, admitted = options.fresh
+        admitted_sha256 = verify_fresh_email(truth, Path(fixture).read_bytes(), Path(admitted).read_bytes(),
+                                             UUID(attempt))
+        revision = latest["revision"]
+        latest = revision["manifests"]
+        if revision["email_sha256"] != admitted_sha256 or latest["intake"]["email"]["sha256"] != admitted_sha256:
+            raise ValueError("Admitted email does not match committed storage and intake")
+        snapshots = [latest]
+    elif not options.fresh and options.older_snapshot:
+        snapshots = [json.loads(options.older_snapshot.read_text(encoding="utf-8")), latest]
+    else:
+        parser.error("Use either a two-snapshot comparison or --fresh with a storage export.")
+    result = evaluate(truth, snapshots, json.loads(options.verdict.read_text(encoding="utf-8")),
+                      admitted_sha256=admitted_sha256)
     print(json.dumps({"reference_sha256": sha256(reference).hexdigest(), **result}, indent=2))
     if not all(all(result[group].values()) for group in ("readable_fields", "verdict_checks", "citation_groups")):
         raise SystemExit(1)

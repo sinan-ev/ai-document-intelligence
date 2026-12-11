@@ -1,6 +1,7 @@
 """Collect auditable Windows access evidence for a disposable synthetic sentinel."""
 
 import argparse
+import codecs
 import csv
 import hashlib
 import json
@@ -11,6 +12,38 @@ import subprocess
 
 
 STAGES = {"storage", "chunks", "index", "retrieval", "planning-request", "reasoning-request", "verdict"}
+SENTINEL_NAME = "synthetic-isolation-sentinel.txt"
+
+
+def load_json_object(path):
+    """Read UTF-8 or BOM-marked Windows PowerShell UTF-16, with strict JSON."""
+    def unique_fields(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("Duplicate JSON field")
+            result[key] = value
+        return result
+
+    def invalid_constant(_):
+        raise ValueError("Non-JSON numeric constant")
+
+    data = path.read_bytes()
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        raise ValueError("Unsupported JSON encoding")
+    encoding = "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    value = json.loads(data.decode(encoding), object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object")
+    return value
+
+
+def sentinel_path(value):
+    """Reject other filenames before starting services or attempting access."""
+    path = Path(value)
+    if path.name != SENTINEL_NAME:
+        raise argparse.ArgumentTypeError(f"Use the disposable file named {SENTINEL_NAME}.")
+    return path
 
 
 def identity():
@@ -24,8 +57,7 @@ def identity():
 
 
 def context(path):
-    if path.name != "synthetic-isolation-sentinel.txt":
-        raise ValueError("Only a disposable synthetic sentinel can be used")
+    path = sentinel_path(path)
     absolute = os.path.normcase(os.path.abspath(path))
     return {"account_sid": identity(), "path_sha256": hashlib.sha256(absolute.encode()).hexdigest()}
 
@@ -73,19 +105,31 @@ def evaluator_probe(path, artifacts):
 
 
 def gate(runtime, evaluator):
+    if "reference_probe" in runtime:
+        probe = runtime["reference_probe"]
+        if (not isinstance(probe, dict) or runtime.get("pass") is not True
+                or probe.get("account_sid") != runtime.get("account_sid")):
+            return False
+        runtime = probe
+    markers = evaluator.get("marker_found")
+    for report in (runtime, evaluator):
+        sid, path = report.get("account_sid"), report.get("path_sha256")
+        if (not isinstance(sid, str) or not re.fullmatch(r"S-\d+(?:-\d+)+", sid)
+                or not isinstance(path, str) or not re.fullmatch(r"[0-9a-f]{64}", path)):
+            return False
     return (runtime["path_sha256"] == evaluator["path_sha256"]
             and runtime["account_sid"] != evaluator["account_sid"]
-            and runtime["read_access"] == "denied" and evaluator["read_access"] == "verified"
-            and evaluator["marker_found"].keys() == STAGES
-            and not any(evaluator["marker_found"].values()))
+            and runtime.get("read_access") == "denied" and evaluator.get("read_access") == "verified"
+            and isinstance(markers, dict) and markers.keys() == STAGES
+            and all(found is False for found in markers.values()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
-    sub.add_parser("runtime").add_argument("sentinel", type=Path)
+    sub.add_parser("runtime").add_argument("sentinel", type=sentinel_path)
     evaluator = sub.add_parser("evaluator")
-    evaluator.add_argument("sentinel", type=Path)
+    evaluator.add_argument("sentinel", type=sentinel_path)
     evaluator.add_argument("exports", type=Path, help="JSON object mapping stage names to private export paths")
     verify = sub.add_parser("verify")
     verify.add_argument("runtime", type=Path)
@@ -95,12 +139,14 @@ def main():
         result = runtime_probe(args.sentinel)
         passed = result["read_access"] == "denied"
     elif args.mode == "evaluator":
-        artifacts = json.loads(args.exports.read_text(encoding="utf-8"))
+        artifacts = load_json_object(args.exports)
         result = evaluator_probe(args.sentinel, {key: Path(value) for key, value in artifacts.items()})
         passed = not any(result["marker_found"].values())
     else:
-        passed = gate(json.loads(args.runtime.read_text(encoding="utf-8-sig")),
-                      json.loads(args.evaluator.read_text(encoding="utf-8-sig")))
+        try:
+            passed = gate(load_json_object(args.runtime), load_json_object(args.evaluator))
+        except (OSError, ValueError):
+            passed = False
         result = {"pass": passed}
     print(json.dumps(result, sort_keys=True))
     return 0 if passed else 1

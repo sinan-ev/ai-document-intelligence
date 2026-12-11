@@ -15,7 +15,7 @@ from app.indexing.graph import open_graph
 from app.main import create_app
 from app.security.clamav import ClamAV
 from app.storage.postgres import open_engine
-from scripts.check_reference_isolation import identity, runtime_probe
+from scripts.check_reference_isolation import identity, runtime_probe, sentinel_path
 
 
 MODEL_PREFIXES = (
@@ -93,7 +93,7 @@ def check_graph(settings):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sentinel", type=Path, required=True)
+    parser.add_argument("--sentinel", type=sentinel_path, required=True)
     parser.add_argument("--probe-data", type=Path, help="Optional disposable storage root for a smoke run")
     args = parser.parse_args()
     settings = Settings(**({"data_dir": args.probe_data} if args.probe_data else {}))

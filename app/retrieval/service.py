@@ -145,16 +145,22 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
 
 def retrieve_plan(engine, settings, revision_id, plan, *, use_graph=True, use_reranker=True):
     plan = ProposedPlan.model_validate(plan)
-    if len(plan.tasks) > 24:
-        raise IndexingError("too_many_retrieval_tasks")
-    tasks = plan.tasks
-    queries = [task.objective + "\n" + "\n".join(task.search_terms) for task in tasks]
     with engine.connect() as db:
         manifests = db.execute(select(revisions.c.manifests).where(revisions.c.id == revision_id)).scalar_one()
-        vector_state = db.execute(select(jobs.c.status).where(
-            jobs.c.revision_id == revision_id, jobs.c.stage == "vector")).scalar_one()
     validate_plan(plan, {"unit:" + unit["id"] for unit in manifests["reconstruction"]["units"]
                          if unit["kind"] == "email"})
+    return retrieve_tasks(engine, settings, revision_id, plan.tasks, manifests,
+                          use_graph=use_graph, use_reranker=use_reranker)
+
+
+def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph=True, use_reranker=True):
+    """Retrieve validated tasks from one committed index without changing it."""
+    if len(tasks) > 24:
+        raise IndexingError("too_many_retrieval_tasks")
+    queries = [task.objective + "\n" + "\n".join(task.search_terms) for task in tasks]
+    with engine.connect() as db:
+        vector_state = db.execute(select(jobs.c.status).where(
+            jobs.c.revision_id == revision_id, jobs.c.stage == "vector")).scalar_one()
     if vector_state != "complete":
         raise IndexingError("committed_vector_index_incomplete")
     rows = [dict(id=str(index), body=query) for index, query in enumerate(queries)]

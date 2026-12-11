@@ -139,6 +139,36 @@ class IntakeService:
             return receipt
         return None
 
+    def history(self, *, offset: int, limit: int) -> dict:
+        """List published receipts without opening any original message bytes."""
+        candidates = {}
+        for root in (self.settings.quarantine_dir, self.settings.originals_dir):
+            check_path(root)
+            if not root.exists():
+                continue
+            for directory in root.iterdir():
+                try:
+                    run_id = UUID(hex=directory.name)
+                except ValueError:
+                    continue
+                if run_id.hex != directory.name:
+                    continue
+                manifest = directory / "manifest.json"
+                check_path(manifest)
+                try:
+                    candidates[run_id] = manifest.stat().st_mtime
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+        ordered = sorted(candidates, key=lambda run_id: (candidates[run_id], run_id.hex), reverse=True)
+        items = []
+        for run_id in ordered[offset:offset + limit]:
+            receipt = self.status(run_id)
+            if receipt is not None:
+                items.append({"run_id": str(run_id), "status": receipt.status,
+                              "subject": next(iter(receipt.email_metadata.get("subject", [])), ""),
+                              "recorded_at": datetime.fromtimestamp(candidates[run_id], timezone.utc).isoformat()})
+        return {"items": items, "more": offset + limit < len(ordered)}
+
     def _bounded_blocks(self, source: BinaryIO):
         size = 0
         while block := source.read(CHUNK_SIZE):

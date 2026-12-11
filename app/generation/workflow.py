@@ -175,7 +175,7 @@ def add_calculation_context(engine, run_id, result, identities):
     return commit_verdict(engine, run_id, key, plan, payload)
 
 
-def execute_workflow(engine, settings, receipt, *, cloud_authorized=False):
+def execute_workflow(engine, settings, receipt, *, cloud_authorized=False, progress=None):
     if receipt.status != IntakeStatus.ACCEPTED:
         raise SecurityError("An accepted intake is required")
     started = perf_counter()
@@ -183,10 +183,10 @@ def execute_workflow(engine, settings, receipt, *, cloud_authorized=False):
     work = settings.processed_dir
     work.mkdir(parents=True, exist_ok=True)
     with intake_lock(work / ".verdict-worker.lock"):
-        return _execute(engine, settings, receipt, run_id, started, cloud_authorized)
+        return _execute(engine, settings, receipt, run_id, started, cloud_authorized, progress or (lambda stage: None))
 
 
-def _execute(engine, settings, receipt, run_id, started, cloud_authorized):
+def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progress):
     documents, identities, stages, limitations = [], {}, [], []
     for attachment in receipt.attachments:
         document_id = attachment.attachment_id
@@ -197,7 +197,9 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized):
         if any(source["pdf_sha256"] == attachment.integrity.sha256 for source in identities.values()):
             limitations.append({"attachment_id": str(document_id), "reason": "duplicate_content_already_represented"})
             continue
+        progress("analysis_extraction_and_chunking")
         snapshot = admit_snapshot(settings, run_id, document_id)
+        progress("committing_evidence")
         committed = put_snapshot(engine, snapshot)
         revision = committed["revision_id"]
         identities[revision] = snapshot.revision
@@ -208,6 +210,7 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized):
     if not identities:
         raise StorageError("No scan-cleared supported document was available")
     key = digest(["verdict-v2", str(run_id), list(identities)])
+    progress("checking_committed_verdict")
     previous = read_verdict(engine, run_id, request_key=key)
     if previous:
         pending = [item for item in previous["findings"]
@@ -236,6 +239,7 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized):
         return add_calculation_context(engine, run_id, revised, identities)
     if not cloud_authorized:
         raise SecurityError("External reasoning requires authorization")
+    progress("indexing")
     for detail in stages:
         revision = detail["revision_id"]
         detail["vector"] = index_revision(engine, settings, revision)
@@ -244,8 +248,10 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized):
         except IndexingError:
             detail["graph"] = {"complete": False, "reason": "graph_unavailable"}
             limitations.append({"revision_id": revision, "reason": "graph_unavailable"})
+    progress("planning")
     first = next(iter(identities))
     plan = existing_plan(engine, first) or plan_revision(engine, settings, first, cloud_authorized=True)
+    progress("retrieving_evidence")
     for detail in stages:
         revision = detail["revision_id"]
         retrieved = retrieve_checkpoint(engine, settings, revision, plan)
@@ -265,6 +271,7 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized):
         if retrieved["reranker_status"] not in {"complete", "no_candidates"}:
             limitations.append({"revision_id": revision, "reason": "reranker_" + retrieved["reranker_status"]})
         documents.append(retrieved)
+    progress("calculating_and_verifying")
     findings, attempts = reason(settings, plan["plan"], documents, identities)
     if (not any(item["outcome"] == "complete" for item in attempts)
             and any(finding["reason"] == "reasoning_unavailable" for finding in findings)):

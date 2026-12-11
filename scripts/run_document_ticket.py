@@ -27,16 +27,17 @@ def main():
     parser.add_argument("--allow-cloud", action="store_true")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
+    settings = load_settings()
     root = args.output.resolve()
-    if not root.is_relative_to(PROJECT_ROOT / ".cache"):
-        parser.error("Use an ignored output directory below the workspace .cache.")
+    allowed_roots = (PROJECT_ROOT / ".cache", settings.evidence_dir)
+    if not any(root != parent and root.is_relative_to(parent) for parent in allowed_roots):
+        parser.error("Use a private subdirectory of runtime evidence storage or the workspace .cache.")
     if args.stage == "intake" and (not args.input or args.input.suffix.lower() != ".eml"):
         parser.error("Intake requires an original .eml path.")
     if args.stage != "intake" and args.run_id is None:
         parser.error("Resume and readback require the admitted run ID.")
     if args.stage == "resume" and not args.allow_cloud:
         parser.error("Resume requires explicit cloud authorization.")
-    settings = load_settings()
     if not settings.intake_api_key:
         parser.error("Configure the intake API key in the local .env.")
     root.mkdir(parents=True, exist_ok=True)

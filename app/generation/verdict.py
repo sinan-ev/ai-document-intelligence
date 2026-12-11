@@ -122,7 +122,8 @@ def source_operand(key, sources, scopes, blocked):
     return Operand(value, (key,), periods, scope_id, metric, unit, currency, scale), context + [anchor]
 
 
-def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, identities, *, verification_scope=None):
+def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, identities, *,
+                   verification_scope=None, strict_quotes=False):
     if (len(proposal.citations) > 24 or len(proposal.calculations) > 12
             or any(ref not in aliases or aliases[ref] not in allowed for ref in proposal.citations)):
         raise VerificationError("invalid_finding_citation")
@@ -217,9 +218,47 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
             status, reason, calculated = "reported", None, []
         if any(sources[key]["payload"].get("kind") == "email" for key in cited):
             raise VerificationError("request_is_not_documentary_evidence")
+        if strict_quotes and status == "reported":
+            cited = verify_follow_up_quotes(task, cited, sources, scopes, blocked)
     return {"status": status, "reason": reason, "calculations": calculated,
             **({"decision": proposal.decision} if status == "documented_decision" else {}),
             "citations": [citation(sources[key], identities[key[0]]) for key in sorted(cited)]}
+
+
+def verify_follow_up_quotes(task, cited, sources, scopes, blocked):
+    """Return literal source quotes and confirm any numeric answer with its context."""
+    anchors = metric_terms(task["objective"]) - {
+        "company", "group", "total", "fiscal", "financial", "year", "period",
+        "the", "of", "for", "what", "was", "were", "reported", "amount",
+    }
+    benchmark = re.compile(r"\b(?:target|benchmark|budget|forecast|goal)\b", re.I)
+    verified = set()
+    context = set()
+    requested_periods = set(task["periods"])
+    covered_periods = set()
+    for key in cited:
+        row = sources[key]
+        payload = row["payload"]
+        if row["kind"] == "reported_fact":
+            operand, links = source_operand(key, sources, scopes, blocked)
+            if not anchors & metric_terms(operand.metric) or (
+                    bool(benchmark.search(task["objective"])) != bool(benchmark.search(operand.metric))):
+                continue
+            periods = set(operand.periods)
+            if requested_periods and not requested_periods & periods:
+                continue
+            if (re.search(r"entire company|company.wide|all (?:regions|business units)", task["scope"], re.I)
+                    and re.search(r"\b(?:region|division|subsidiary)\b", operand.scope, re.I)):
+                continue
+            verified.add(key)
+            covered_periods.update(periods)
+            context.update(links)
+        elif not task["periods"] and not payload["attributes"].get("numeric_literal") and (
+                anchors & metric_terms(row["raw_text"] or "")):
+            verified.add(key)
+    if not verified or not requested_periods <= covered_periods:
+        raise VerificationError("follow_up_quote_relevance_unconfirmed")
+    return verified | context
 
 
 def with_comparison_margins(calculations):
@@ -253,7 +292,7 @@ def with_comparison_margins(calculations):
     return result
 
 
-def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected):
+def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected, *, priority=None):
     """Keep ranked prompt input bounded while preserving the full verifier catalog."""
     terms = {key: metric_terms(task["objective"] + " " + " ".join(task["search_terms"]))
              for key, task in tasks.items()}
@@ -277,8 +316,9 @@ def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected):
         if membership:
             label = " ".join([item["text"], *(header or "" for header in item["headers"])])
             score = max(len(metric_terms(label) & terms[key]) for key in membership)
-            ranked.append((not bool(item.get("exact")), -score, item["numeric"] is None, item["id"]))
-    for _, _, _, identifier in sorted(ranked):
+            rank = (priority or {}).get(aliases[item["id"]], float("inf"))
+            ranked.append((not bool(item.get("exact")), -score, rank, item["numeric"] is None, item["id"]))
+    for _, _, _, _, identifier in sorted(ranked):
         bundle = [identifier, *indexed[identifier].get("dependencies", ())]
         bundle = [key for key in dict.fromkeys(bundle) if key not in admitted and membership_by_id.get(key)]
         rows = [indexed[key] for key in bundle]
@@ -297,7 +337,7 @@ def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected):
     return selected
 
 
-def reason(settings, plan, documents, identities, *, retained=()):
+def reason(settings, plan, documents, identities, *, retained=(), strict_quotes=False):
     sources, scopes, eligible, aliases = evidence_catalog(documents)
     blocked = {(doc["revision_id"], issue["unit_id"]) for doc in documents
                for issue in doc["reconstruction_unresolved"] if issue["unit_id"]}
@@ -305,6 +345,17 @@ def reason(settings, plan, documents, identities, *, retained=()):
     reverse_aliases = {key: alias for alias, key in aliases.items()}
     exact = {(doc["revision_id"], evidence_id) for doc in documents for result in doc["results"]
              for evidence_id in result.get("exact_record_ids", ())}
+    priority = {}
+    if strict_quotes:
+        for doc in documents:
+            for result in doc["results"]:
+                ranks = {item: rank for rank, item in enumerate(result.get("reranked", result["rrf"]))}
+                for left, right, _, anchor in result["links"]:
+                    rank = min(ranks.get(left, float("inf")), ranks.get(right, float("inf")))
+                    if rank != float("inf"):
+                        for item in (left, right, anchor):
+                            source = doc["revision_id"], item
+                            priority[source] = min(priority.get(source, float("inf")), rank)
     evidence = []
     peer_groups = defaultdict(list)
     for alias, key in aliases.items():
@@ -372,7 +423,7 @@ def reason(settings, plan, documents, identities, *, retained=()):
                        "Apply the schema to every finding: " + schema)},
                        {"role": "user", "content": ""}],
                    "response_format": {"type": "json_object"}}
-        sent = bounded_evidence(request, pending, evidence, aliases, eligible, rejected)
+        sent = bounded_evidence(request, pending, evidence, aliases, eligible, rejected, priority=priority)
         if sent is None:
             rejected.update(dict.fromkeys(pending, "reasoning_input_limit"))
             break
@@ -400,7 +451,7 @@ def reason(settings, plan, documents, identities, *, retained=()):
                     raise VerificationError("aggregate_population_exceeds_prompt_budget")
                 verified[key] = verify_finding(candidate, task, sent[key], sources,
                                                scopes, aliases, blocked, identities,
-                                               verification_scope=eligible.get(key, set()))
+                                               verification_scope=eligible.get(key, set()), strict_quotes=strict_quotes)
                 if excluded:
                     verified[key]["context_limit"] = {"eligible": len(sent[key]) + len(excluded),
                                                        "presented": len(sent[key]),

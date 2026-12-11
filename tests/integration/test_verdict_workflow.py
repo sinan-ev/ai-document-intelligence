@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from time import monotonic, sleep, time
 from io import BytesIO
 from dataclasses import replace
 from decimal import Decimal
@@ -107,24 +108,39 @@ def test_live_synthetic_verdict():
           "status", verdict["status"], "AI", verdict["ai_audit"])
 
 
-def test_live_streamlit_upload(monkeypatch):
+def test_live_streamlit_upload(monkeypatch, tmp_path):
     if os.getenv("STEP12_STREAMLIT") != "1":
         pytest.skip("requires the live synthetic FastAPI server on loopback port 8000")
     from streamlit.testing.v1 import AppTest
+    import streamlit as st
+    from app.core.browser_access import approve
 
     fixture = Path("tests/fixtures/synthetic/business_review.eml")
     upload = BytesIO(fixture.read_bytes())
     upload.name = fixture.name
     upload.size = fixture.stat().st_size
     monkeypatch.setattr("streamlit.file_uploader", lambda *args, **kwargs: upload)
-    app = AppTest.from_file(Path("frontend/app.py").resolve(), default_timeout=1200).run()
-    app.text_input[0].set_value("synthetic-step12-intake")
+    key = "synthetic-step12-intake"
+    settings = Settings(_env_file=None, data_dir=tmp_path / "browser-test", intake_api_key=key)
+    monkeypatch.setattr("app.core.config.load_settings", lambda: settings)
+    get_option = st.get_option
+    monkeypatch.setattr(st, "get_option", lambda name: "127.0.0.1" if name == "server.address" else get_option(name))
+    app = AppTest.from_file(Path("frontend/streamlit_app.py").resolve(), default_timeout=1200).run()
+    approve(settings.data_dir, key, app.session_state["request_id"], now=time())
+    next(item for item in app.button if item.label == "Confirm local approval").click().run()
+    app.sidebar.radio[0].set_value("Process Email").run()
     app.checkbox[0].check()
-    app.button[0].click().run()
+    next(item for item in app.button if item.label == "Process Email").click().run()
+    deadline = monotonic() + 1200
+    while "processing" in app.session_state and app.session_state["processing"] and monotonic() < deadline:
+        sleep(2)
+        app.run()
     assert not app.exception and not app.error, [error.value for error in app.error]
     run = next(item.value.split()[-1] for item in app.caption if item.value.startswith("Run ID "))
+    app.sidebar.radio[0].set_value("Processing History").run()
+    next(item for item in app.selectbox if item.label == "Saved review").select(run).run()
     response = httpx.get("http://127.0.0.1:8000/workflow/" + run,
-                         headers={"Authorization": "Bearer synthetic-step12-intake"}, trust_env=False)
+                         headers={"Authorization": f"Bearer {key}"}, trust_env=False)
     response.raise_for_status()
     verdict = response.json()
     Path(".cache/step12-cold-verdict.json").write_text(json.dumps(verdict, ensure_ascii=False, indent=2),

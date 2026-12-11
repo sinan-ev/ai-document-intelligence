@@ -21,14 +21,10 @@ def test_health_reports_application_scope_only():
     assert response.json() == {"status": "ok", "scope": "application"}
 
 
-def test_streamlit_shows_eml_picker_and_cloud_authorization():
-    page = AppTest.from_file(str(PROJECT_ROOT / "frontend" / "app.py")).run()
+def test_streamlit_fails_closed_without_explicit_loopback():
+    page = AppTest.from_file(str(PROJECT_ROOT / "frontend" / "streamlit_app.py")).run()
 
     assert not page.exception
     assert page.title[0].value == "Autonomous Business Document Intelligence System"
-    assert not page.checkbox[0].value
-    assert "Authorize Groq" in page.checkbox[0].label
-    assert page.button[0].label == "Generate business verdict"
-    uploader, = page.get("file_uploader")
-    assert uploader.proto.label == "Select an original EML file"
-    assert list(uploader.proto.type) == [".eml"]
+    assert not page.get("file_uploader") and not page.text_input
+    assert any("private loopback" in item.value for item in page.error)

@@ -22,10 +22,46 @@ Open separate terminals for the two local processes.
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-.\.venv\Scripts\python.exe -m streamlit run frontend/app.py --server.address 127.0.0.1
+.\.venv\Scripts\python.exe -m streamlit run frontend/streamlit_app.py --server.address 127.0.0.1
 ```
 
 `GET http://127.0.0.1:8000/health` returns `{"status":"ok","scope":"application"}`. Startup does not require external services. The evaluation reference stays outside the runtime build context and approved intake directories.
+
+## Restricted runtime browser review
+
+Use two PowerShell sessions signed in as `SINAN\DocIntelRuntime`. Keep the existing PostgreSQL service available on port 15432. For a new upload, the operator also needs to make ClamAV and Neo4j available. Opening a saved run uses committed results and does not execute extraction or call Groq.
+
+FastAPI session:
+
+```powershell
+Set-Location 'D:\email - task'
+whoami
+$env:DATA_DIR = 'D:\DocIntelRuntimeData'
+$env:POSTGRES_PORT = '15432'
+$env:PADDLE_VL_ENABLED = 'true'
+.\.venv\Scripts\python.exe -B -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Streamlit session:
+
+```powershell
+Set-Location 'D:\email - task'
+whoami
+$env:DATA_DIR = 'D:\DocIntelRuntimeData'
+.\.venv\Scripts\python.exe -B -m streamlit run frontend/streamlit_app.py --server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false
+```
+
+Open [Streamlit](http://127.0.0.1:8501). In another trusted PowerShell terminal under the runtime account, set the same workspace and `DATA_DIR`, then paste the approval command shown in your own browser tab. Click **Confirm local approval** in that tab. The displayed request ID is public. The command reads the API credential from the private configuration, creates a short-lived one-use approval, and never prints the credential. A browser session expires after one hour or on sign-out. Keep both servers on loopback with the default CORS and XSRF protection enabled.
+
+The frontend entry point is `frontend/streamlit_app.py`. Its distinct name lets Streamlit resolve imports from the backend `app` package when running a browser session.
+
+Choose **Processing History** and select the saved synthetic company review for its verdict. Open **Document Intelligence** for extracted evidence and source previews. Viewing saved evidence requires neither an upload nor cloud consent. Page 1 has a table and exact citation previews. Page 2 retains an unclassified visual region. **Evaluation** shows execution evidence. The independent evaluator still scores accuracy offline. **Ask AI** accepts follow-up questions about a selected indexed attachment after explicit Groq consent. It uses the committed revision and leaves the original verdict unchanged. Live follow-up inference awaits separate approval.
+
+Open **Claim evidence** below a finding for a cited original PDF page. Calculations have their own **Calculation operand evidence**, including original cells behind derived operands. The interface labels reconstructed values and generated charts separately. When the source page is verified but a precise outline is unavailable, it shows the unmarked page and explains the limitation. A figure-level outline identifies only the entire region.
+
+See [frontend deployment](frontend/DEPLOYMENT.md) for Community Cloud configuration, hosted authorization gates, and the follow-up integration contract. The sidebar API status check is also available directly at [FastAPI health](http://127.0.0.1:8000/health).
+
+Use **Process Email** only for an authorized new EML. Streamlit may stage a selected file locally. FastAPI intake starts only when you click **Process Email** with the consent checkbox selected. A new Groq call may consume quota or incur charges. If the API restarts, reopen the saved review from **Processing History** and resume only when needed. Committed verdicts are read back from PostgreSQL. A preview renders a bounded PNG from the verified original PDF and outlines the selected citation box. Page and document JSON retain raw evidence and limitations.
 
 ## Authorized EML intake
 

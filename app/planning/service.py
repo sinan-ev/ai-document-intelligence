@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from contextvars import ContextVar
 from decimal import Decimal
 from time import perf_counter
 from typing import Literal
@@ -23,6 +24,7 @@ from app.storage.schema_v1 import revisions
 from app.storage.schema_v2 import plans
 
 MODEL = "openai/gpt-oss-120b"
+request_observer = ContextVar("request_observer", default=None)
 
 
 class PlanningError(PipelineError):
@@ -228,6 +230,9 @@ def structured_call(settings, revision_id, stage, request, accept, *, attempts=N
     started = perf_counter()
     completed = False
     try:
+        observer = request_observer.get()
+        if observer is not None:
+            observer(stage, revision_id, request)
         response = httpx.post("https://api.groq.com/openai/v1/chat/completions",
                               headers={"Authorization": f"Bearer {key}"}, json=request,
                               timeout=settings.groq_timeout_seconds, follow_redirects=False)
