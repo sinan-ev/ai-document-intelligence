@@ -1,0 +1,475 @@
+"""Selective PDF extraction with verified inputs and atomic local receipts."""
+
+import json
+import os
+import unicodedata
+import subprocess
+from collections import defaultdict
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from uuid import UUID
+
+from pydantic import ValidationError
+
+from app.core.config import PROJECT_ROOT, Settings
+from app.core.exceptions import ExtractionError, SecurityError, StorageError
+from app.preprocessing.service import (
+    PdfAnalysisService, analysis_request, analysis_revision, read_checked_manifest, read_result, stage_manifest,
+)
+from app.schemas.extracted_pdf import Attempt, ExtractedPage, ExtractedPdf, ExtractionRegion, SourceElement
+from app.schemas.intake import Integrity
+from app.schemas.pdf_analysis import AnalysisOptions
+from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
+
+MODELS = PROJECT_ROOT / ".cache/phase2ca"
+EXTRACTION_REVISION = 3
+ENGINE_LOCATIONS = {
+    "PyMuPDF": ("paddle", MODELS),
+    "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
+    "PP-StructureV3": ("paddle", MODELS / "paddlex/official_models"),
+    "Docling": ("docling", MODELS / "docling"),
+    "Tesseract": ("paddle", PROJECT_ROOT / ".cache/phase2ca-corrective/distributions/tesseract"),
+    "PaddleOCR-VL": ("paddle", PROJECT_ROOT / ".cache/paddle-vl-scale"),
+}
+BATCH_SIZE = {"Docling": 4, "PP-StructureV3": 3, "PaddleOCR-VL": 1}
+
+
+def extraction_revision(settings, analysis_hash):
+    version = f"{EXTRACTION_REVISION}-visual-2" if settings.paddle_vl_enabled else str(EXTRACTION_REVISION)
+    return sha256(f"{version}:{analysis_hash}".encode()).hexdigest()
+
+
+def intersection(left, right):
+    if left is None or right is None:
+        return None
+    box = (max(left[0], right[0]), max(left[1], right[1]), min(left[2], right[2]), min(left[3], right[3]))
+    return box if area(box) > 0 else None
+
+
+def area(box):
+    return max(0, box[2]-box[0]) * max(0, box[3]-box[1]) if box is not None else 0
+
+
+def subtract(box, covered):
+    common = intersection(box, covered)
+    if common is None:
+        return [box]
+    x0, y0, x1, y1 = box
+    a, b, c, d = common
+    return [piece for piece in ((x0,y0,x1,b), (x0,d,x1,y1), (x0,b,a,d), (c,b,x1,d)) if area(piece)]
+
+
+def choose_artifact(page, *, table=False):
+    suffixes = ("-upright.png", "-raw.png") if table else ("-prepared.png", "-upright.png", "-raw.png")
+    for suffix in suffixes:
+        match = next((a for a in page.artifacts if a.name.endswith(suffix)), None)
+        if match:
+            return match
+    return None
+
+
+def run_visual_process(command, env, stage, request, timeout):
+    """Terminate the ephemeral VLM child even when its worker exceeds the deadline."""
+    import psutil
+
+    with subprocess.Popen(command, cwd=stage, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            process.communicate(request, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                for child in reversed(psutil.Process(process.pid).children(recursive=True)):
+                    try:
+                        child.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+            process.kill()
+            process.communicate()
+            raise
+        return process.returncode
+
+
+def run_extraction_worker(tool, stage, jobs, source_hash, timeout):
+    worker, cache = ENGINE_LOCATIONS[tool]
+    venv = PROJECT_ROOT / f".venv-{worker}"
+    executable = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    env = {key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP") if key in os.environ}
+    env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="2", HF_HUB_OFFLINE="1",
+               PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True", HF_HOME=str(MODELS / "hf"),
+               PADDLE_PDX_CACHE_HOME=str(MODELS / "paddlex"),
+               MODELSCOPE_CACHE=str(MODELS / "modelscope"))
+    if os.name == "nt":
+        # Some framework imports call Path.home() even with explicit cache paths.
+        profile = MODELS / "worker-profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        env["USERPROFILE"] = str(profile)
+        env["PATH"] = os.pathsep.join((str(executable.parent), str(Path(env["SystemRoot"]) / "System32")))
+    request = dict(version=1, tool=tool, cache=str(cache), jobs=jobs, sha256=source_hash)
+    output = stage / "worker-result.json"
+    try:
+        command = [str(executable), "-I", str(Path(__file__).with_name("pdf_worker.py"))]
+        payload = json.dumps(request).encode()
+        returncode = (run_visual_process(command, env, stage, payload, timeout) if tool == "PaddleOCR-VL" else
+                      subprocess.run(command, cwd=stage, env=env, input=payload, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=timeout, check=False).returncode)
+        if returncode:
+            raise ExtractionError("extraction_worker_failed")
+        summary = json.loads(read_result(output))
+        expected = {job["key"] for job in jobs}
+        if set(summary["results"]) != expected:
+            raise ExtractionError("invalid_extraction_worker_coverage")
+        return summary
+    except subprocess.TimeoutExpired:
+        raise ExtractionError("extraction_worker_timeout") from None
+    except (OSError, ValueError, KeyError, TypeError, StorageError):
+        raise ExtractionError("invalid_extraction_worker_result") from None
+    finally:
+        output.unlink(missing_ok=True)
+
+
+def run_jobs(stage, pending, source_hash, timeout):
+    reports = {}
+    for tool, jobs in pending.items():
+        batch_size = BATCH_SIZE.get(tool, 12)
+        for start in range(0, len(jobs), batch_size):
+            batch = jobs[start:start+batch_size]
+            by_key = {job["key"]: job for job in batch}
+            try:
+                outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
+                validated = {}
+                for key, item in outcome["results"].items():
+                    job = by_key[key]
+                    attempt = Attempt(
+                        tool=tool, status=item["status"], error=item.get("error"), duration_ms=item["duration_ms"],
+                        peak_working_set_bytes=outcome["peak_working_set_bytes"], version=outcome["version"],
+                        scope_id=key, scope_bbox=job.get("bbox"),
+                        input_artifact_sha256=job.get("artifact", {}).get("sha256"),
+                    )
+                    if (attempt.status == "extracted") != bool(item["elements"]):
+                        raise ValueError("Worker result status mismatch")
+                    validated[key] = attempt, item["elements"]
+                reports.update(validated)
+            except (ExtractionError, KeyError, TypeError, ValueError) as exc:
+                error = str(exc) if isinstance(exc, ExtractionError) else "invalid_extraction_worker_result"
+                for job in batch:
+                    reports[job["key"]] = Attempt(tool=tool, status="failed", error=error,
+                                                  scope_id=job["key"], scope_bbox=job.get("bbox")), []
+    return reports
+
+
+def plan_jobs(analysis, *, enable_visual=False):
+    pages = {}
+    pending = defaultdict(list)
+    for page in analysis.pages:
+        records = {}
+        pages[page.page_id] = records
+        if page.status != "analyzed" or page.content == "blank":
+            records[page.page_id] = ExtractionRegion(
+                region_id=page.page_id, bbox=page.source_box,
+                status="blank" if page.status == "analyzed" else "failed",
+                reason=page.error or "blank_page_observed",
+            )
+        if page.status == "analyzed" and page.native_characters and page.content != "blank":
+            records[page.page_id] = ExtractionRegion(
+                region_id=page.page_id, bbox=page.source_box, planned_tool="PyMuPDF",
+                status="failed", reason="native_text_pending",
+            )
+            pending["PyMuPDF"].append(dict(key=page.page_id, region=page.page_id, page_number=page.page_number))
+        table_scopes = {}
+        for region in page.regions:
+            if region.kind == "table":
+                # Layout detection needs a small margin around the observed grid.
+                padded = tuple(v+offset for v, offset in zip(region.bbox, (-9,-9,9,9), strict=True))
+                table_scopes[region.region_id] = intersection(padded, page.source_box) or region.bbox
+        previous_images = []
+        for region in page.regions:
+            record = ExtractionRegion(region_id=region.region_id, bbox=region.bbox,
+                                      planned_tool=region.plan.primary, status="failed",
+                                      reason="required_region_pending", uncertainty=region.uncertainty.copy())
+            records[region.region_id] = record
+            if page.status != "analyzed":
+                record.reason = page.error or "page_inaccessible"
+                continue
+            if region.kind in {"image", "chart_or_figure", "unknown"}:
+                source_image = next((a for a in page.artifacts if a.name == region.crop), None)
+                source_image = source_image or choose_artifact(page)
+                record.elements.append(SourceElement(
+                    element_id=f"{region.region_id}:source", kind=region.kind, bbox=region.bbox,
+                    attributes={"analysis_artifact": source_image.model_dump(mode="json")} if source_image else {},
+                ))
+            if region.plan.availability == "blocked":
+                record.status = "blocked"
+                record.reason = "paddleocr_vl_unavailable" if region.plan.primary == "PaddleOCR-VL" else "unclassified_region"
+                if (enable_visual and region.plan.primary == "PaddleOCR-VL" and region.kind == "chart_or_figure"
+                        and sum(item.kind in {"chart_or_figure", "image", "unknown"} for item in page.regions) == 1):
+                    artifact = choose_artifact(page)
+                    if artifact:
+                        pending["PaddleOCR-VL"].append(dict(
+                            key=region.region_id, region=region.region_id, page_number=page.page_number,
+                            bbox=page.source_box, figure_bbox=region.bbox, artifact=artifact.model_dump(mode="json")))
+                continue
+            if region.kind == "text":
+                continue
+            if region.kind not in {"table", "image"}:
+                record.status, record.reason = "blocked", "unhandled_region_plan"
+                continue
+            artifact = choose_artifact(page, table=region.kind == "table")
+            if artifact is None:
+                record.reason = "required_image_unavailable"
+                continue
+            if region.kind == "table":
+                vector = "intersecting_vector_grid_candidate" in region.uncertainty
+                tool = "Docling" if vector and region.plan.alternative == "Docling" else region.plan.primary
+                if tool not in {"PP-StructureV3", "Docling"}:
+                    record.reason = "invalid_table_plan"
+                    continue
+                record.reason = "vector_table_docling" if vector else "raster_table_structure"
+                boxes = [table_scopes[region.region_id]]
+            else:
+                tool = "PaddleOCR"
+                boxes = [region.bbox]
+                for covered in (*table_scopes.values(), *previous_images):
+                    boxes = [piece for box in boxes for piece in subtract(box, covered)]
+                    if len(boxes) > 48:
+                        record.reason = "overlap_partition_limit"
+                        boxes = None
+                        break
+                previous_images.append(region.bbox)
+                if boxes is None:
+                    continue
+                if not boxes:
+                    record.status, record.reason = "preserved", "covered_by_other_image_or_table_region"
+                    continue
+                record.reason = "ocr_uncovered_raster_segments"
+            for index, box in enumerate(boxes, 1):
+                pending[tool].append(dict(key=f"{region.region_id}:{index}", region=region.region_id,
+                                          page_number=page.page_number, bbox=box,
+                                          artifact=artifact.model_dump(mode="json")))
+        if not records:
+            records[page.page_id] = ExtractionRegion(
+                region_id=page.page_id, bbox=page.source_box, status="blocked", reason="no_usable_region_plan",
+            )
+    return pages, pending
+
+
+def table_geometry_error(table):
+    cells = table.get("cells", [])
+    if not table.get("bbox") or not cells or any(not c.get("bbox") for c in cells):
+        return "table_source_coordinates_incomplete"
+    rows = defaultdict(list)
+    for cell in cells:
+        rows[cell["attributes"]["row"]].append(cell)
+    directions = set()
+    for row in rows.values():
+        ordered = sorted(row, key=lambda cell: cell["attributes"]["column"])
+        centers = [(cell["bbox"][0]+cell["bbox"][2])/2 for cell in ordered]
+        directions.update(1 if right > left else -1 for left, right in zip(centers, centers[1:])
+                          if abs(right-left) > 2)
+    if len(directions) > 1:
+        return "table_column_order_conflicts_with_source"
+    return None
+
+
+def materialize(report, records, pending, *, fallback=False):
+    retry = defaultdict(list)
+    for tool, jobs in pending.items():
+        for job in jobs:
+            attempt, elements = report[job["key"]]
+            record = records[job["region"]]
+            if tool in {"Docling", "PP-StructureV3"} and attempt.status == "extracted":
+                tables = [e for e in elements if e["kind"] == "table"]
+                conflicts = [error for table in tables if (error := table_geometry_error(table))]
+                if not tables or conflicts:
+                    for table in tables:
+                        table["supporting"] = True
+                    error = conflicts[0] if conflicts else "structured_table_missing"
+                    attempt = attempt.model_copy(update={"status": "failed", "error": error})
+                    record.uncertainty.append(error)
+            record.attempts.append(attempt)
+            if elements:
+                for index, data in enumerate(elements, 1):
+                    eid = f'{job["key"]}:{tool}:{index}'
+                    children = [dict(c, element_id=f"{eid}:cell:{i}") for i, c in enumerate(data.get("cells", []), 1)]
+                    record.elements.append(SourceElement.model_validate(dict(data, element_id=eid, cells=children)))
+            if not fallback and attempt.status in {"empty", "failed"}:
+                # Tesseract is a bounded recovery path for raster OCR with no readings.
+                alternative = {
+                    "Docling": "PP-StructureV3", "PP-StructureV3": "Docling", "PaddleOCR": "Tesseract",
+                }.get(tool)
+                if alternative:
+                    retry[alternative].append(job)
+    return retry
+
+
+def corroborate_visual_text(candidate, native, page_id):
+    """Locate exact source text without assigning coordinates to inferred marks or edges."""
+    attrs = candidate.attributes
+    chart = attrs.get("chart")
+    if chart:
+        labels = list(chart["columns"]) + [label for row in chart["rows"] for label in row]
+    else:
+        labels = [label for edge in attrs.get("directed_edges", ()) for label in edge]
+
+    def normalized(value):
+        return " ".join(unicodedata.normalize("NFC", value).casefold().split())
+
+    index = defaultdict(list)
+    for reading in native:
+        if reading.raw_text and reading.bbox and not reading.attributes.get("hidden_layer"):
+            index[normalized(reading.raw_text)].append(reading)
+    references = {}
+    for label in dict.fromkeys(labels):
+        matches = index.get(normalized(label), ())
+        if len(matches) == 1:
+            source = matches[0]
+            references[label] = {"status": "matched_native_text", "page_id": page_id,
+                                 "source_element_id": source.element_id, "bbox": source.bbox}
+        else:
+            references[label] = {"status": "ambiguous_native_text" if matches else "native_text_not_located"}
+    attrs["text_anchors"] = references
+    attrs["relationship_coordinates"] = "unverified"
+
+
+def finish_pages(analysis, pages):
+    finished = []
+    for page in analysis.pages:
+        entries = list(pages[page.page_id].values())
+        tables = [e for record in entries for e in record.elements if e.kind == "table" and not e.supporting]
+        readings = []
+        native = pages[page.page_id].get(page.page_id)
+        text_regions = [r for r in page.regions if r.kind == "text"]
+        native_snapshot = list(native.elements) if native and native.planned_tool == "PyMuPDF" else []
+        if native and native.planned_tool == "PyMuPDF":
+            for element in native.elements.copy():
+                candidates = [(area(intersection(element.bbox, region.bbox)), region) for region in text_regions]
+                if candidates and max(score for score, _ in candidates) > 0:
+                    _, best = max(candidates, key=lambda pair: pair[0])
+                    native.elements.remove(element)
+                    pages[page.page_id][best.region_id].elements.append(element)
+            if native.attempts and native.attempts[-1].status == "extracted" and not native.elements:
+                native.status, native.reason = "preserved", "native_readings_assigned_to_regions"
+        for record in entries:
+            observations = [e for e in record.elements if e.kind in {"text", "table"}]
+            for element in observations:
+                if element.kind != "text" or not element.raw_text or not area(element.bbox):
+                    continue
+                text = " ".join(element.raw_text.split())
+                matching = [
+                    candidate for candidate in (*readings, *(cell for table in tables for cell in table.cells))
+                    if candidate.raw_text and " ".join(candidate.raw_text.split()) == text
+                    and area(intersection(element.bbox, candidate.bbox)) / area(element.bbox) >= .5
+                ]
+                if matching:
+                    element.supporting = True
+                    element.attributes["duplicate_of"] = matching[0].element_id
+                elif element.label == "table_crop_ocr" and any(
+                    area(intersection(element.bbox, table.bbox)) / area(element.bbox) >= .8 for table in tables
+                ):
+                    element.supporting = True
+                    element.attributes["table_crop_evidence"] = True
+                elif not element.supporting:
+                    readings.append(element)
+            if record.attempts:
+                by_scope = {attempt.scope_id: attempt for attempt in record.attempts}
+                unsuccessful = [a for a in by_scope.values() if a.status not in {"extracted", "blank"}]
+                if not unsuccessful and observations:
+                    record.status = "extracted"
+                elif not unsuccessful and all(a.status == "blank" for a in by_scope.values()):
+                    record.status, record.reason = "preserved", "uniform_raster_segments"
+                elif record.status != "preserved":
+                    record.status = "failed"
+                    record.reason = next((a.error for a in unsuccessful if a.error), "required_content_unresolved")
+            elif record.planned_tool == "PyMuPDF" and observations:
+                record.status, record.reason = "extracted", "native_observations"
+            if any(e.kind == "table" and not e.supporting and (e.bbox is None or any(c.bbox is None for c in e.cells))
+                   for e in observations):
+                record.status = "failed"
+                record.uncertainty.append("table_source_coordinates_incomplete")
+            visual = [e for e in record.elements if e.label == "visual_candidate"]
+            for candidate in visual:
+                corroborate_visual_text(candidate, native_snapshot, page.page_id)
+            if visual:
+                record.status, record.reason = "blocked", "visual_candidate_needs_grounded_relationships"
+        status = (
+            "failed" if page.status != "analyzed" else "blank" if page.content == "blank" else
+            "partial" if any(e.status in {"failed", "blocked"} for e in entries) else "extracted"
+        )
+        finished.append(ExtractedPage(page_id=page.page_id, page_number=page.page_number, status=status, regions=entries))
+    return finished
+
+
+class PdfExtractionService:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    def extract(self, run_id: UUID, document_id: UUID, options: AnalysisOptions | None = None) -> ExtractedPdf:
+        started = perf_counter()
+        settings = self.settings
+        analysis = PdfAnalysisService(settings).analyze(run_id, document_id, options)
+        if not analysis.coverage_complete or not analysis.page_count or analysis.status == "held":
+            raise SecurityError("PDF analysis has no admitted physical page census")
+        identity = analysis_request(settings, run_id, document_id, analysis.sha256, analysis.options)
+        analysis_dir = settings.processed_dir / "pdf-analysis" / run_id.hex / analysis_revision(identity)
+        raw = read_checked_manifest(analysis_dir)
+        if raw != analysis.model_dump_json().encode():
+            raise StorageError("PDF analysis changed during extraction admission")
+        analysis_hash = sha256(raw).hexdigest()
+        root = settings.processed_dir / "pdf-extraction" / run_id.hex
+        check_path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        revision = extraction_revision(settings, analysis_hash)
+        published = root / revision
+        with open_clean_attachment_receipt(settings.originals_dir, run_id, document_id) as (source, receipt):
+            if receipt.detected_type != "application/pdf" or receipt.integrity.sha256 != analysis.sha256:
+                raise SecurityError("Analysis receipt does not identify the admitted PDF")
+            with intake_lock(root / f"{revision}.lock"):
+                check_path(published)
+                if published.exists():
+                    try:
+                        result = ExtractedPdf.model_validate_json(read_checked_manifest(published))
+                    except ValidationError:
+                        raise StorageError("Invalid stored extraction receipt") from None
+                    if (result.run_id, result.document_id, result.sha256, result.analysis_sha256) != (
+                        run_id, document_id, analysis.sha256, analysis_hash,
+                    ):
+                        raise StorageError("Extraction provenance differs from its parent")
+                    return result
+                with intake_lock(settings.processed_dir / "pdf-analysis/.worker.lock"):
+                    with TemporaryDirectory(prefix=".pending-", dir=root) as pending_dir:
+                        stage = Path(pending_dir)
+                        if write_artifact(stage / "source.pdf", iter(lambda: source.read(CHUNK_SIZE), b"")) != receipt.integrity:
+                            raise SecurityError("PDF changed after scan verification")
+                        pages, jobs = plan_jobs(analysis, enable_visual=settings.paddle_vl_enabled)
+                        staged = set()
+                        for group in jobs.values():
+                            for job in group:
+                                image = job.get("artifact")
+                                if not image or image["name"] in staged:
+                                    continue
+                                name = image["name"]
+                                integrity = Integrity(sha256=image["sha256"], size_bytes=image["size_bytes"])
+                                with verified_artifact(analysis_dir / name, integrity) as handle:
+                                    if write_artifact(stage / name, iter(lambda: handle.read(CHUNK_SIZE), b"")) != integrity:
+                                        raise SecurityError("Analysis image changed while staging")
+                                staged.add(name)
+                        records = {key: value for page in pages.values() for key, value in page.items()}
+                        results = run_jobs(stage, jobs, analysis.sha256, settings.pdf_extraction_timeout_seconds)
+                        retry = materialize(results, records, jobs)
+                        if retry:
+                            alternates = run_jobs(stage, retry, analysis.sha256, settings.pdf_extraction_timeout_seconds)
+                            materialize(alternates, records, retry, fallback=True)
+                        completed = finish_pages(analysis, pages)
+                        for name in (*staged, "source.pdf"):
+                            (stage / name).unlink()
+                        result = ExtractedPdf(
+                            run_id=run_id, document_id=document_id, sha256=analysis.sha256, analysis_sha256=analysis_hash,
+                            page_count=analysis.page_count, pages=completed, duration_ms=(perf_counter()-started)*1000,
+                            status="extracted" if all(p.status in {"extracted", "blank"} for p in completed) else "partial",
+                        )
+                        stage_manifest(stage, result.model_dump_json().encode())
+                        stage.rename(published)
+                        return result

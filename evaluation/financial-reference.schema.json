@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Independent frozen assessment reference",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "freeze", "source", "pages", "fields", "questions"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "freeze": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewer", "frozen_at", "candidate_tree_sha256", "rubric_id", "coordinate_tolerance_points", "text_matching_rule"],
+      "properties": {
+        "reviewer": { "$ref": "#/$defs/nonempty" },
+        "frozen_at": { "type": "string", "format": "date-time" },
+        "candidate_tree_sha256": { "$ref": "#/$defs/sha256" },
+        "rubric_id": { "$ref": "#/$defs/nonempty" },
+        "coordinate_tolerance_points": { "type": "number", "minimum": 0 },
+        "text_matching_rule": { "$ref": "#/$defs/nonempty" }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["email_sha256", "attachments"],
+      "properties": {
+        "email_sha256": { "$ref": "#/$defs/sha256" },
+        "attachments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["sha256", "size_bytes", "media_type", "physical_pages"],
+            "additionalProperties": false,
+            "properties": {
+              "sha256": { "$ref": "#/$defs/sha256" },
+              "size_bytes": { "type": "integer", "minimum": 1 },
+              "media_type": { "$ref": "#/$defs/nonempty" },
+              "physical_pages": { "type": ["integer", "null"], "minimum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "pages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attachment_sha256", "physical_page", "orientation_degrees", "required_field_ids"],
+        "properties": {
+          "attachment_sha256": { "$ref": "#/$defs/sha256" },
+          "physical_page": { "type": "integer", "minimum": 1 },
+          "orientation_degrees": { "enum": [0, 90, 180, 270] },
+          "required_field_ids": { "$ref": "#/$defs/ids" }
+        }
+      }
+    },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "text", "locations", "related_field_ids"],
+        "properties": {
+          "id": { "$ref": "#/$defs/nonempty" },
+          "kind": { "enum": ["text", "table", "header", "cell", "footnote", "figure", "label", "value", "legend", "visual_relationship"] },
+          "text": { "$ref": "#/$defs/nonempty" },
+          "numeric": { "$ref": "#/$defs/numeric" },
+          "locations": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/location" } },
+          "related_field_ids": { "$ref": "#/$defs/ids" }
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "minItems": 9,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "population", "question", "disposition", "material_claims", "required_field_ids"],
+        "properties": {
+          "id": { "$ref": "#/$defs/nonempty" },
+          "population": { "enum": ["initial", "additional"] },
+          "question": { "$ref": "#/$defs/nonempty" },
+          "disposition": { "enum": ["answer", "abstain"] },
+          "abstention_reason": { "$ref": "#/$defs/nonempty" },
+          "required_field_ids": { "$ref": "#/$defs/ids" },
+          "material_claims": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "claim", "required_field_ids"],
+              "properties": {
+                "id": { "$ref": "#/$defs/nonempty" },
+                "claim": { "$ref": "#/$defs/nonempty" },
+                "required_field_ids": { "allOf": [{ "$ref": "#/$defs/ids" }, { "minItems": 1 }] },
+                "numeric": { "$ref": "#/$defs/numeric" },
+                "calculation": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "ordered_operand_field_ids", "tolerance"],
+                  "properties": {
+                    "operation": { "$ref": "#/$defs/nonempty" },
+                    "ordered_operand_field_ids": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/nonempty" } },
+                    "tolerance": { "type": "string", "pattern": "^\\d+(?:\\.\\d+)?$" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "disposition": { "const": "abstain" } } },
+            "then": { "required": ["abstention_reason"], "properties": { "material_claims": { "maxItems": 0 } } },
+            "else": { "properties": { "material_claims": { "minItems": 1 } } }
+          }
+        ]
+      },
+      "contains": { "properties": { "population": { "const": "initial" } } },
+      "minContains": 9,
+      "maxContains": 9
+    }
+  },
+  "$defs": {
+    "nonempty": { "type": "string", "minLength": 1 },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "ids": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/nonempty" } },
+    "numeric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["literal", "decimal", "unit", "scale", "currency", "period", "scope"],
+      "properties": {
+        "literal": { "$ref": "#/$defs/nonempty" },
+        "decimal": { "type": "string", "pattern": "^[+-]?\\d+(?:\\.\\d+)?$" },
+        "unit": { "$ref": "#/$defs/nonempty" },
+        "scale": { "$ref": "#/$defs/nonempty" },
+        "currency": { "type": ["string", "null"], "pattern": "^[A-Z]{3}$" },
+        "period": { "$ref": "#/$defs/nonempty" },
+        "scope": { "$ref": "#/$defs/nonempty" }
+      }
+    },
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attachment_sha256", "physical_page", "bbox"],
+      "properties": {
+        "attachment_sha256": { "$ref": "#/$defs/sha256" },
+        "physical_page": { "type": "integer", "minimum": 1 },
+        "bbox": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" } }
+      }
+    }
+  }
+}

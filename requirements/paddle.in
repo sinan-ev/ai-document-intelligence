@@ -1,0 +1,8 @@
+# Windows x64 worker with one cv2 provider for preprocessing and Paddle.
+PyMuPDF==2.2
+numpy==2.5.5
+opencv-contrib-python==4.10.0.84
+pytesseract==0.3.13
+paddleocr[doc-parser]==3.4.1
+paddlepaddle==3.3.1
+paddlex==3.4.3

@@ -1,0 +1,57 @@
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+credentials.json
+secrets/
+
+# Python environments, caches, and build output
+.venv/
+.venv-paddle/
+.venv-docling/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Private inputs, evaluation references, and generated artifacts
+private/
+assessment/
+assessments/
+evaluation/private/
+evaluation/references/
+/tests/references/
+uploads/
+quarantine/
+data/
+artifacts/
+outputs/
+/tmp/
+*.eml
+*.pdf
+*.msg
+!/tests/fixtures/synthetic/business_review.eml
+
+# Local models, persisted services, and sensitive logs
+.cache/
+models/
+model_cache/
+hf_cache/
+.huggingface/
+.paddleocr/
+.paddlex/
+.docling/
+volumes/
+logs/
+*.log
+*.log.*

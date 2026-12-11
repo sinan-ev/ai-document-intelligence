@@ -1,0 +1,5 @@
+# PDF preprocessing and selective Tesseract cross-checks.
+PyMuPDF
+numpy
+opencv-python
+pytesseract

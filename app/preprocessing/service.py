@@ -1,0 +1,151 @@
+"""Admit only published PDF attachments and atomically publish analysis receipts."""
+
+import json
+import os
+import subprocess
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID
+
+from pydantic import ValidationError
+
+from app.core.config import PROJECT_ROOT, Settings
+from app.core.exceptions import ExtractionError, SecurityError, StorageError
+from app.schemas.intake import Integrity
+from app.schemas.pdf_analysis import AnalysisOptions, PdfAnalysis
+from app.storage.intake import (
+    CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact,
+)
+
+MAX_MANIFEST_BYTES = 32 * 1024**2
+
+
+def analysis_request(settings, run_id, document_id, source_hash, options):
+    return {
+        "version": 1, "run_id": str(run_id), "document_id": str(document_id),
+        "sha256": source_hash, "options": options.model_dump(mode="json"),
+        "max_pages": settings.max_document_pages,
+    }
+
+
+def analysis_revision(identity: dict) -> str:
+    return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def read_checked_manifest(folder: Path) -> bytes:
+    data = read_result(folder / "manifest.json")
+    checksum = folder / "manifest.sha256"
+    check_path(checksum)
+    with checksum.open("rb") as handle:
+        if handle.read(65) != sha256(data).hexdigest().encode("ascii"):
+            raise StorageError("Stored manifest digest differs")
+    return data
+
+
+def stage_manifest(stage: Path, data: bytes) -> None:
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise StorageError("Manifest exceeds its limit")
+    write_artifact(stage / "manifest.json", [data])
+    write_artifact(stage / "manifest.sha256", [sha256(data).hexdigest().encode("ascii")])
+
+
+def read_result(path: Path) -> bytes:
+    check_path(path)
+    with path.open("rb") as handle:
+        data = handle.read(MAX_MANIFEST_BYTES + 1)
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise StorageError("Analysis manifest exceeds its limit")
+    return data
+
+
+def verify_images(root: Path, result: PdfAnalysis) -> None:
+    total = 0
+    for page in result.pages:
+        for image in page.artifacts:
+            total += image.size_bytes
+            if total > result.options.max_artifact_bytes:
+                raise StorageError("Artifact budget exceeded")
+            integrity = Integrity(sha256=image.sha256, size_bytes=image.size_bytes)
+            with verified_artifact(root / image.name, integrity):
+                pass
+
+
+def run_worker(stage: Path, request: dict, timeout: float) -> PdfAnalysis:
+    venv = PROJECT_ROOT / ".venv-paddle"
+    interpreter = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    script = Path(__file__).with_name("pdf_worker.py")
+    env = {key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP") if key in os.environ}
+    try:
+        completed = subprocess.run(
+            [str(interpreter), "-I", str(script)], cwd=stage, env=env,
+            input=json.dumps(request).encode("ascii"), stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ExtractionError("pdf_worker_timeout") from None
+    except OSError:
+        raise ExtractionError("pdf_worker_unavailable") from None
+    if completed.returncode:
+        raise ExtractionError("pdf_worker_failed")
+    try:
+        return PdfAnalysis.model_validate_json(read_result(stage / "worker.json"))
+    except (OSError, StorageError, ValidationError):
+        raise ExtractionError("pdf_worker_invalid_result") from None
+
+
+class PdfAnalysisService:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    def analyze(
+        self, run_id: UUID, document_id: UUID, options: AnalysisOptions | None = None,
+    ) -> PdfAnalysis:
+        options = options if options is not None else AnalysisOptions()
+        settings = self.settings
+        with open_clean_attachment_receipt(settings.originals_dir, run_id, document_id) as (source, receipt):
+            if receipt.detected_type != "application/pdf":
+                raise SecurityError("Attachment is not an admitted PDF")
+            root = settings.processed_dir / "pdf-analysis" / run_id.hex
+            check_path(root)
+            root.mkdir(parents=True, exist_ok=True)
+            identity = analysis_request(settings, run_id, document_id, receipt.integrity.sha256, options)
+            revision = analysis_revision(identity)
+            folder = root / revision
+            with intake_lock(root / f"{revision}.lock"):
+                check_path(folder)
+                if folder.exists():
+                    manifest = read_checked_manifest(folder)
+                    try:
+                        result = PdfAnalysis.model_validate_json(manifest)
+                    except ValidationError:
+                        raise StorageError("Stored analysis manifest is invalid") from None
+                    self.verify_identity(result, identity)
+                    verify_images(folder, result)
+                    return result
+
+                # The global lock keeps worker peak memory bounded across API processes.
+                with intake_lock(root.parent / ".worker.lock"):
+                    with TemporaryDirectory(prefix=".pending-", dir=root) as pending:
+                        stage = Path(pending)
+                        target = stage / "source.pdf"
+                        verified = write_artifact(target, iter(lambda: source.read(CHUNK_SIZE), b""))
+                        if verified != receipt.integrity:
+                            raise SecurityError("PDF changed after scan verification")
+                        result = run_worker(stage, identity, settings.pdf_analysis_timeout_seconds)
+                        self.verify_identity(result, identity)
+                        verify_images(stage, result)
+                        target.unlink()
+                        (stage / "worker.json").unlink()
+                        data = result.model_dump_json().encode("utf-8")
+                        stage_manifest(stage, data)
+                        stage.rename(folder)
+                        return result
+
+    @staticmethod
+    def verify_identity(result: PdfAnalysis, identity: dict) -> None:
+        if (
+            str(result.run_id) != identity["run_id"] or str(result.document_id) != identity["document_id"]
+            or result.sha256 != identity["sha256"] or result.options.model_dump(mode="json") != identity["options"]
+        ):
+            raise StorageError("Analysis source or configuration differs from its receipt")

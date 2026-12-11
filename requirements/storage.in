@@ -1,0 +1,6 @@
+# Defer resolution until the persistence stage.
+SQLAlchemy
+psycopg[binary]
+alembic
+pgvector
+neo4j

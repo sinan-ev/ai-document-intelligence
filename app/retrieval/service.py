@@ -1,0 +1,215 @@
+"""Read one committed revision through hybrid search and retain evidence outside ranking."""
+
+import re
+from collections import Counter, defaultdict
+from decimal import Decimal
+from math import isfinite
+
+from neo4j.exceptions import DriverError, Neo4jError
+from sqlalchemy import func, literal_column, or_, select
+
+from app.core.config import PROJECT_ROOT
+from app.core.exceptions import IndexingError
+from app.indexing.graph import open_graph
+from app.indexing.vector_index import embed_local, run_model, validate_vectors
+from app.planning.service import ProposedPlan, validate_plan
+from app.storage.schema_v1 import chunks, embeddings, jobs, links, records, revisions
+from scripts.fetch_bge_m3_tokenizer import REVISION as EMBEDDING_REVISION
+from scripts.fetch_bge_reranker import REVISION as RERANKER_REVISION
+
+LIMIT = 16
+CONTEXT_LINKS = {
+    "owns_text_fragment", "includes_context_reference", "supported_by", "reported_at", "row_headers",
+    "column_headers", "footnotes", "referenced_by", "cells", "unit_context",
+}
+
+
+def rrf(channels):
+    scores = defaultdict(float)
+    for candidates in channels:
+        for position, identifier in enumerate(dict.fromkeys(candidates), 1):
+            scores[identifier] += 1 / (60 + position)
+    return sorted(scores, key=lambda item: (-scores[item], item))
+
+
+def graph_edges(settings, revision_id, seeds):
+    with open_graph(settings) as driver, driver.session(database="neo4j") as session:
+        return {tuple(row.values()) for row in session.run("""
+            MATCH (a:DIEntity {revision:$revision})-[r:DI_EVIDENCE {revision:$revision}]
+                  ->(b:DIEntity {revision:$revision})
+            WHERE a.record_id IN $seeds OR b.record_id IN $seeds
+            RETURN a.record_id, b.record_id, r.kind, r.evidence_id
+        """, revision=revision_id, seeds=sorted(seeds))}
+
+
+def relational_candidates(engine, revision_id, task, vector):
+    terms = list(dict.fromkeys(term.strip().strip('"').strip() for term in task.search_terms))
+    terms = [term for term in terms if term]
+    literals = set(terms)
+    for text in [task.objective, *terms, *task.periods, *task.evidence_requirements]:
+        literals.update(re.findall(r"(?<!\w)[\w.-]*\d[\w.,%+-]*", text))
+    numeric = set()
+    for literal in literals:
+        candidate = literal.replace("−", "-").rstrip("%")
+        if re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", candidate):
+            numeric.add(Decimal(candidate.replace(",", "")))
+    with engine.connect() as db:
+        base = select(chunks.c.id).where(chunks.c.revision_id == revision_id)
+        config = literal_column("'simple'::regconfig")
+        words = list(dict.fromkeys(re.findall(r"\w+", " ".join(terms))))[:96]
+        lexical = []
+        if words:
+            query = func.to_tsquery(config, " | ".join(words))
+            lexical = list(db.scalars(base.where(chunks.c.lexical.op("@@")(query))
+                                      .order_by(func.ts_rank_cd(chunks.c.lexical, query).desc(), chunks.c.id)
+                                      .limit(LIMIT)))
+        vector_rank = []
+        if vector is not None:
+            vector_rank = list(db.scalars(select(embeddings.c.chunk_id).where(
+                embeddings.c.revision_id == revision_id, embeddings.c.model_revision == EMBEDDING_REVISION)
+                .order_by(embeddings.c.value.cosine_distance(vector), embeddings.c.chunk_id).limit(LIMIT)))
+        exact_units = set()
+        if literals or numeric:
+            exact_units.update(db.scalars(select(records.c.id).where(
+                records.c.revision_id == revision_id,
+                or_(records.c.numeric_value.in_(numeric),
+                    *(records.c.raw_text.icontains(item, autoescape=True) for item in sorted(literals))))))
+    return lexical, vector_rank, exact_units
+
+
+def read_evidence(engine, revision_id):
+    with engine.connect() as db:
+        evidence = {row["id"]: dict(row) for row in db.execute(
+            select(records).where(records.c.revision_id == revision_id)).mappings()}
+        edges = [tuple(row) for row in db.execute(select(
+            links.c.source_id, links.c.target_id, links.c.kind, links.c.evidence_id)
+            .where(links.c.revision_id == revision_id)
+            .order_by(links.c.source_id, links.c.target_id, links.c.kind, links.c.evidence_id))]
+    return evidence, edges
+
+
+def rank_linked_chunks(edges, anchors, chunk_ids):
+    support = {(left, right) for left, right, _, _ in edges if left in chunk_ids and right in anchors}
+    support.update((key, key) for key in anchors & chunk_ids)
+    counts = Counter(left for left, _ in support)
+    return sorted(counts, key=lambda key: (-counts[key], key))
+
+
+def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True, snapshot=None):
+    lexical, vector_rank, exact = relational_candidates(engine, revision_id, task, vector)
+    evidence, edges = snapshot if snapshot is not None else read_evidence(engine, revision_id)
+    is_chunk = {key for key, row in evidence.items() if row["kind"] == "chunk"}
+    protected = exact | {
+        key for key, row in evidence.items()
+        if row["kind"] == "reported_fact"
+        or row["payload"].get("kind") in {"footnote", "table"}
+        or row["payload"].get("role") in {"row_header", "column_header", "value"}
+        or row["kind"] == "raw_reading"
+        or (row["kind"] == "region" and (
+            row["payload"]["status"] in {"blocked", "failed", "preserved"} or row["payload"]["uncertainty"]))
+    }
+    exact_chunks = rank_linked_chunks(edges, exact, is_chunk)
+    initial = rrf([vector_rank, lexical, exact_chunks])
+    seeds = set(initial[:LIMIT]) | set(task.source_ids)
+    relational_edges = {edge for edge in edges
+                        if (edge[0] in seeds or edge[1] in seeds) and edge[2] in CONTEXT_LINKS}
+    relational_context = {endpoint for edge in relational_edges for endpoint in edge[:2]}
+    graph_status = "disabled"
+    graph_context = set()
+    if use_graph:
+        try:
+            graph = {edge for edge in graph_edges(settings, revision_id, seeds) if edge[2] in CONTEXT_LINKS}
+            graph_status = "complete" if graph == relational_edges else "projection_mismatch"
+            if graph_status == "complete":
+                graph_context = {endpoint for edge in graph for endpoint in edge[:2]}
+        except (DriverError, Neo4jError, IndexingError, OSError):
+            graph_status = "unavailable"
+    graph_chunks = rank_linked_chunks(edges, graph_context, is_chunk)
+    fused = rrf([vector_rank, lexical, exact_chunks, graph_chunks])
+    focus = protected | relational_context | graph_context | set(fused) | set(task.source_ids)
+    # Expand scoped tables and all directly related evidence, including raw alternatives and original sources.
+    context_links = [edge for edge in edges if edge[0] in focus or edge[1] in focus]
+    visible = focus | {key for edge in context_links for key in (edge[0], edge[1], edge[3])}
+    selected = [dict(evidence[key]) for key in sorted(visible & evidence.keys())]
+    for row in selected:
+        if isinstance(row["numeric_value"], Decimal):
+            row["numeric_value"] = str(row["numeric_value"])
+    return {
+        "channels": {"vector": vector_rank, "fts": lexical, "exact_sql": exact_chunks, "neo4j": graph_chunks},
+        "relational_only_rrf": initial, "rrf": fused, "graph_status": graph_status,
+        "relational_context_ids": sorted(relational_context), "graph_context_ids": sorted(graph_context),
+        "exact_record_ids": sorted(exact), "protected_ids": sorted(protected),
+        "evidence": selected, "links": context_links,
+    }
+
+
+def retrieve_plan(engine, settings, revision_id, plan, *, use_graph=True, use_reranker=True):
+    plan = ProposedPlan.model_validate(plan)
+    if len(plan.tasks) > 24:
+        raise IndexingError("too_many_retrieval_tasks")
+    tasks = plan.tasks
+    queries = [task.objective + "\n" + "\n".join(task.search_terms) for task in tasks]
+    with engine.connect() as db:
+        manifests = db.execute(select(revisions.c.manifests).where(revisions.c.id == revision_id)).scalar_one()
+        vector_state = db.execute(select(jobs.c.status).where(
+            jobs.c.revision_id == revision_id, jobs.c.stage == "vector")).scalar_one()
+    validate_plan(plan, {"unit:" + unit["id"] for unit in manifests["reconstruction"]["units"]
+                         if unit["kind"] == "email"})
+    if vector_state != "complete":
+        raise IndexingError("committed_vector_index_incomplete")
+    rows = [dict(id=str(index), body=query) for index, query in enumerate(queries)]
+    vectors, timing = {}, {}
+    if rows:
+        result = embed_local(settings, rows)
+        vectors = {row["chunk_id"]: row["value"] for row in validate_vectors(
+            result, {row["id"]: "" for row in rows}, revision_id)}
+        timing["embedding_ms"] = result["duration_ms"]
+        timing["embedding_peak_bytes"] = result["peak_working_set_bytes"]
+    snapshot = read_evidence(engine, revision_id) if tasks else None
+    results = [retrieve_task(engine, settings, revision_id, task, vectors[str(index)],
+                             use_graph=use_graph, snapshot=snapshot)
+               for index, task in enumerate(tasks)]
+    reranker_status = "disabled" if not use_reranker else "no_candidates"
+    if use_reranker and any(result["rrf"] for result in results):
+        batches = []
+        for query, result in zip(queries, results, strict=True):
+            bodies = {row["id"]: row["payload"]["text"] for row in result["evidence"] if row["kind"] == "chunk"}
+            candidates = [{"id": key, "body": bodies[key]} for key in result["rrf"][:LIMIT]]
+            batches.append({"query": query, "chunks": candidates})
+        path = PROJECT_ROOT / ".cache/bge-reranker" / RERANKER_REVISION
+        if not (path / "model.safetensors").is_file():
+            reranker_status = "weights_unavailable"
+        else:
+            try:
+                output = run_model(settings, "reranker_worker.py", {
+                    "model": str(path), "batches": batches,
+                }, "reranking.json")
+                apply_reranking(results, batches, output)
+                timing["reranker_ms"] = output["duration_ms"]
+                timing["reranker_peak_bytes"] = output["peak_working_set_bytes"]
+                reranker_status = "partial" if any(item["reranker_unscored"] for item in results) else "complete"
+            except (IndexingError, TypeError, KeyError, ValueError):
+                reranker_status = "failed"
+                for result in results:
+                    for field in ("reranked", "reranker_scores", "reranker_unscored"):
+                        result.pop(field, None)
+    return {"revision_id": revision_id, "results": results, "model_timing": timing,
+            "reranker_status": reranker_status,
+            "source_exceptions": manifests["chunking"]["source_exceptions"],
+            "chunk_failures": manifests["chunking"]["failures"],
+            "reconstruction_unresolved": manifests["reconstruction"]["unresolved"]}
+
+
+def apply_reranking(results, batches, output):
+    if output["revision"] != RERANKER_REVISION or len(output["batches"]) != len(batches):
+        raise IndexingError("invalid_reranker_population")
+    for result, batch, ranking in zip(results, batches, output["batches"], strict=True):
+        scores, unscored = ranking["scores"], ranking["unscored"]
+        if (set(scores) & set(unscored) or set(scores) | set(unscored) != {row["id"] for row in batch["chunks"]}
+                or len(set(unscored)) != len(unscored)
+                or not all(type(score) in (float, int) and isfinite(score) for score in scores.values())):
+            raise IndexingError("invalid_reranker_scores")
+        result["reranker_scores"] = scores
+        result["reranker_unscored"] = unscored
+        result["reranked"] = sorted(scores, key=lambda key: -scores[key])
+        result["reranked"].extend(key for key in result["rrf"] if key not in scores)

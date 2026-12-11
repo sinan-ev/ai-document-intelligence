@@ -1,0 +1,8 @@
+# Windows x64 worker with default Docling OCR and one cv2 provider.
+-r torch-cpu.in
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.1%2Bcpu-cp312-cp312-win_amd64.whl#sha256=361f943872f7763807912cc51d621f0172e8d481792f8c6f3fe1f63838a29e0c
+numpy==2.5.5
+docling==2.158.0
+rapidocr==3.10.1
+onnxruntime==1.32.0  # Required by the selected RapidOCR CPU backend.
+opencv-python-headless==5.1.0.95

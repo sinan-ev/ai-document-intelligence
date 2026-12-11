@@ -1,0 +1,19 @@
+# Windows x64 / CPython 3.12.10. Metadata resolution only.
+# Install only during the corresponding stage. Read README.md before combining groups.
+--only-binary=:all:
+-c foundation-win-py312.lock
+flatbuffers==25.12.19
+networkx==3.7
+numpy==2.5.5
+onnxruntime==1.32.0
+opencv-python==5.1.0.95
+packaging==26.4
+pillow==13.0.0
+protobuf==7.37.0
+psutil==7.2.2
+pymupdf==2.2
+pymupdf-layout==2.2
+pymupdf4llm==2.2
+pytesseract==0.3.13
+pyyaml==6.0.4
+tabulate==0.10.0
