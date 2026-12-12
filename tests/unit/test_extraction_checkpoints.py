@@ -3,6 +3,7 @@ from email.message import EmailMessage
 from email.policy import SMTP
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,15 +17,16 @@ from app.core.exceptions import ExtractionError, StorageError
 from app.core.performance import trace_attempt
 from app.extraction import service
 from app.extraction.checkpoints import (
-    BatchCheckpointStore, extraction_config_fingerprint, read_batch_checkpoint,
+    BatchCheckpointStore, extraction_config_fingerprint, model_fingerprint, read_batch_checkpoint,
 )
 from app.extraction.service import (
     EXTRACTION_REVISION, PdfExtractionService, extraction_revision, verify_extraction_completeness,
 )
 from app.ingestion.service import IntakeService
-from app.preprocessing.service import PdfAnalysisService, analysis_request, analysis_revision
+from app.preprocessing.service import PdfAnalysisService, analysis_request, analysis_revision, stage_manifest
 from app.schemas.extracted_pdf import Attempt, ExtractedPage, ExtractionRegion, SourceElement
 from app.schemas.intake import ScannerIdentity, ScanResult, ScanVerdict
+from app.schemas.pdf_analysis import AnalysisOptions, PageAnalysis, PdfAnalysis
 
 
 class _CleanScanner:
@@ -74,7 +76,8 @@ sys.stdout.buffer.write(raw)
     msg["Date"] = "Thu, 12 Dec 2026 10:00:00 +0000"
     msg.set_content("Review attached synthetic performance report.")
     msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="report.pdf")
-    receipt = IntakeService(settings, _CleanScanner()).ingest(BytesIO(msg.as_bytes()), "report.eml")
+    scanner = None if os.environ.get("RUN_CLAMAV_RUNTIME_TESTS") == "1" else _CleanScanner()
+    receipt = IntakeService(settings, scanner).ingest(BytesIO(msg.as_bytes()), "report.eml")
     assert receipt.status == "accepted", receipt
     return receipt.run_id, receipt.attachments[0].attachment_id
 
@@ -247,6 +250,7 @@ def test_corrupted_stale_and_incompatible_checkpoints_are_rejected(tmp_path):
     # Duplicate job rejection across two batches
     dup_dir = store.batches_dir / "p-duplicate"
     shutil.copytree(batch_dir, dup_dir)
+    assert store.load_completed("primary", {"PaddleOCR": [job]}, model_fps) == {}
     with pytest.raises(StorageError):
         # Corrupting manifest.json fails checksum check
         manifest = batch_dir / "manifest.json"
@@ -268,25 +272,62 @@ def test_corrupted_stale_and_incompatible_checkpoints_are_rejected(tmp_path):
 
 
 def test_completeness_guard_rejects_missing_pages_duplicates_and_pending_regions():
-    class _FakeAnalysis:
-        page_count = 2
-
-    p1 = ExtractedPage(page_id="p1", page_number=1, status="extracted", regions=[
-        ExtractionRegion(region_id="r1", bbox=(0, 0, 10, 10), status="extracted", reason="ok", elements=[
+    doc = uuid4()
+    pages = [
+        PageAnalysis(page_index=i, page_number=i+1, page_id=f"{doc.hex}:{i+1}", status="analyzed",
+                     content=content, native_characters=chars, source_box=(0, 0, 10, 10), duration_ms=0)
+        for i, (content, chars) in enumerate((("native_text", 3), ("blank", 0)))
+    ]
+    analysis = PdfAnalysis(
+        run_id=uuid4(), document_id=doc, sha256="a"*64, status="analyzed",
+        page_count=2, coverage_complete=True, pages=pages, duration_ms=0, options=AnalysisOptions(),
+    )
+    p1 = ExtractedPage(page_id=pages[0].page_id, page_number=1, status="extracted", regions=[
+        ExtractionRegion(region_id=pages[0].page_id, bbox=pages[0].source_box, status="extracted", reason="ok", elements=[
             SourceElement(element_id="dup", kind="text", raw_text="a"),
             SourceElement(element_id="dup", kind="text", raw_text="b"),
         ]),
     ])
-    p2 = ExtractedPage(page_id="p2", page_number=2, status="blank", regions=[])
-    with pytest.raises(StorageError, match="Duplicate"):
-        verify_extraction_completeness(_FakeAnalysis(), [p1, p2])
-    with pytest.raises(StorageError, match="Incomplete extraction page census"):
-        verify_extraction_completeness(_FakeAnalysis(), [p2])
-    pending_p1 = ExtractedPage(page_id="p1", page_number=1, status="extracted", regions=[
-        ExtractionRegion(region_id="r1", bbox=(0, 0, 10, 10), status="extracted", reason="native_text_pending"),
+    p2 = ExtractedPage(page_id=pages[1].page_id, page_number=2, status="blank", regions=[
+        ExtractionRegion(region_id=pages[1].page_id, bbox=pages[1].source_box, status="blank", reason="ok"),
     ])
+    with pytest.raises(StorageError, match="Duplicate"):
+        verify_extraction_completeness(analysis, [p1, p2])
+    with pytest.raises(StorageError, match="Incomplete extraction page census"):
+        verify_extraction_completeness(analysis, [p2])
+    with pytest.raises(StorageError, match="region census"):
+        verify_extraction_completeness(analysis, [p1.model_copy(update={"regions": []}), p2])
+    p1.regions[0].elements.pop()
+    p1.regions[0].reason = "native_text_pending"
     with pytest.raises(StorageError, match="Incomplete region"):
-        verify_extraction_completeness(_FakeAnalysis(), [pending_p1, p2])
+        verify_extraction_completeness(analysis, [p1, p2])
+
+
+def test_same_size_large_model_replacement_invalidates_fingerprint(tmp_path):
+    model = tmp_path / "inference.pdiparams"
+    model.write_bytes(b"a" * (3 * 1024**2))
+    before = model_fingerprint("PP-StructureV3", tmp_path)
+    with model.open("r+b") as handle:
+        handle.write(b"b")
+    assert model_fingerprint("PP-StructureV3", tmp_path) != before
+
+
+def test_checksummed_but_malformed_batch_is_retried(tmp_path):
+    import json
+
+    store = BatchCheckpointStore(tmp_path, "rev", "config", {})
+    store.prepare()
+    job = {"key": "j", "region": "r", "page_number": 1, "bbox": [0, 0, 8, 8]}
+    attempt = Attempt(tool="PaddleOCR", status="extracted", scope_id="j", scope_bbox=job["bbox"], version="v")
+    elements = [{"kind": "text", "raw_text": "units", "bbox": [1, 1, 3, 3]}]
+    store.save_batch("primary", "PaddleOCR", [job], {"j": (attempt, elements)}, model_fp="v")
+    folder, = store.batches_dir.iterdir()
+    raw = json.loads((folder / "manifest.json").read_bytes())
+    raw["jobs"][0]["elements"][0]["bbox"] = [3, 3, 1, 1]
+    shutil.rmtree(folder)
+    folder.mkdir()
+    stage_manifest(folder, json.dumps(raw).encode())
+    assert store.load_completed("primary", {"PaddleOCR": [job]}, {"PaddleOCR": "v"}) == {}
 
 
 def test_checkpoint_resume_saves_time_after_ocr_interruption(tmp_path, monkeypatch):

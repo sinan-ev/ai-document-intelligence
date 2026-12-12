@@ -6,20 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-
-def bounding_box(points):
-    xs, ys = zip(*points, strict=True)
-    return [min(xs), min(ys), max(xs), max(ys)]
-
-
-def rectangle(box):
-    x0, y0, x1, y1 = box
-    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-
-
-def transformed(points, mapping):
-    a, b, c, d, e, f = mapping
-    return [(a*x+c*y+e, b*x+d*y+f) for x, y in points]
+from app.extraction.image_geometry import bounding_box, pixel_bounds, rectangle, transformed
 
 
 def element(kind, points=(), text=None, label=None, **attributes):
@@ -77,27 +64,26 @@ def image_scope(job, decoded_cache=None, verified_bytes=None):
     if decoded_cache is not None and decoded_cache.get("name") == name and decoded_cache.get("sha256") == expected_hash:
         image = decoded_cache.get("image")
     if image is None:
-        if verified_bytes is not None:
-            encoded = np.frombuffer(verified_bytes, dtype=np.uint8)
-            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-        else:
-            image = cv2.imread(name, cv2.IMREAD_COLOR)
-        if image is None or image.shape[:2] != (artifact["height"], artifact["width"]):
-            raise ValueError("Verified image could not be decoded")
-        if decoded_cache is not None:
+        if verified_bytes is None:
+            raise ValueError("Missing verified image bytes")
+        encoded = np.frombuffer(verified_bytes, dtype=np.uint8)
+        image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        if image is not None and decoded_cache is not None:
             decoded_cache.clear()
             decoded_cache.update(name=name, sha256=expected_hash, image=image)
-    h, w = image.shape[:2]
-    xmin, ymin, xmax, ymax = bounding_box(transformed(rectangle(job["bbox"]), artifact["source_to_image"]))
-    x0, y0 = max(0, int(np.floor(xmin))), max(0, int(np.floor(ymin)))
-    x1, y1 = min(w, int(np.ceil(xmax))), min(h, int(np.ceil(ymax)))
-    if x0 >= x1 or y0 >= y1:
+    if image is None or image.shape[:2] != (artifact["height"], artifact["width"]):
+        raise ValueError("Verified image dimensions differ")
+    parent = job.get("parent_artifact") or artifact
+    x0, y0, x1, y1 = pixel_bounds(job["bbox"], parent)
+    dx, dy = (round(original - cropped) for original, cropped in
+              zip(parent["source_to_image"][4:], artifact["source_to_image"][4:], strict=True))
+    if not (0 <= x0-dx < x1-dx <= artifact["width"] and 0 <= y0-dy < y1-dy <= artifact["height"]):
         raise ValueError("Extraction region is outside its image")
 
     def to_source(points):
-        return transformed([(x+x0, y+y0) for x, y in points], artifact["image_to_source"])
+        return transformed([(x+x0, y+y0) for x, y in points], parent["image_to_source"])
 
-    return image[y0:y1, x0:x1].copy(), to_source
+    return image[y0-dy:y1-dy, x0-dx:x1-dx].copy(), to_source
 
 
 def paddle_reader(cache: Path, tables: bool):

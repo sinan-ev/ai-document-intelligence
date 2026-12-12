@@ -616,3 +616,11 @@ The ignored manifest `.cache/assessment-preflight.json` records SHA-256 and byte
 
 - The operator accepted Phase 16A and its 27 focused tests and authorized one local candidate commit. The release includes the reviewed runtime isolation, evidence and follow-up changes, frontend changes, and independent evaluation preparation. Candidate credentials, assessment files, reference answers, runtime data and caches remain private.
 - The clean-checkout fingerprint and asset verification are recorded outside Git in `.cache/phase16-candidate-freeze.json`. The evaluator must use that report's candidate SHA-256 and the reviewer-only freeze procedure. Financial execution remains on hold pending the independent reference, evidence-export rehearsal, isolation confirmation on the frozen candidate, and separate execution and Groq authorization.
+
+## Runtime optimization Phase 5
+
+- Region inference uses a verified PNG crop when it covers the requested parent pixel window and retains its source transform. Native evidence stays first. Insufficient crop evidence can trigger the existing alternate engine or a bounded full-page retry. Recovery retains table header and caption metadata, scopes accepted readings to their original page regions and leaves unresolved visuals visible.
+- Extraction checkpoints now bind worker code, installed package metadata, model bytes and planned scopes. Resume rejects malformed or duplicate results. Fresh and recovered work use the same artifact checks, and published receipts reconcile the full analysis page and region census.
+- The ClamAV-cleared synthetic route comparison matched 4/4 pages and 47/47 evidence records, including table cells. Elapsed time was 78.67 s for the previous route and 70.35 s for Phase 5. Peak sampled process-tree RAM was 1,466 MiB and 1,507 MiB, respectively. [Benchmark and reproduction commands](scripts/PERFORMANCE_BENCHMARK.md)
+- Focused regression passed 162 tests with one skip and one deliberate deselection. The live scan, extraction, artifact tampering and restart controls used synthetic inputs.
+- Live PaddleOCR-VL multi-batch validation remains deferred. The existing 3,072 MiB admission guard and 3,328 MiB benchmark threshold remain in effect.

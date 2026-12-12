@@ -17,7 +17,8 @@ import pymupdf as fitz
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from app.schemas.pdf_analysis import AnalysisOptions, PdfAnalysis
+from app.extraction.image_geometry import pixel_bounds
+from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions, PdfAnalysis
 
 MAX_REGIONS = 48
 MAX_ACCOUNTED_PAGES = 10_000
@@ -267,19 +268,36 @@ def prepare(page, bounds, row, images, options, add_region):
             box = (grid * ~mapping) & bounds
             if not box.is_empty:
                 add_region("table", box, True, "table", "raster_grid_intersection_candidate")
+    parent = artifacts[-1]
+    crop_mapping = mapping
+    crops = []
     for number, region in enumerate(row["regions"], 1):
         if region["kind"] not in {"image", "table", "chart_or_figure"}:
             continue
-        bbox = fitz.Rect(region["bbox"]) * mapping
-        h, w = pixels.shape[:2]
-        x0, y0 = max(0, int(bbox.x0)), max(0, int(bbox.y0))
-        x1, y1 = min(w, ceil(bbox.x1)), min(h, ceil(bbox.y1))
-        if x0 < x1 and y0 < y1:
+        padding = REGION_PADDING.get(region["kind"], 0)
+        x0, y0, x1, y1 = region["bbox"]
+        scope = (max(bounds.x0, x0-padding), max(bounds.y0, y0-padding),
+                 min(bounds.x1, x1+padding), min(bounds.y1, y1+padding))
+        x0, y0, x1, y1 = pixel_bounds(scope, parent)
+        if x0 < x1 and y0 < y1 and (x1-x0)*(y1-y0) < .85*parent["width"]*parent["height"]:
+            crops.append((number, region, x0, y0, x1, y1))
+
+    def save_crops(*, prepared_page=False):
+        for number, region, x0, y0, x1, y1 in crops:
+            if prepared_page and region["kind"] == "image":
+                continue
             name = f"{prefix}-r{number}-crop.png"
-            artifacts.append(images.save(name, pixels[y0:y1, x0:x1],
-                                         mapping * fitz.Matrix(1, 0, 0, 1, -x0, -y0), ["crop"]))
+            try:
+                artifact = images.save(name, pixels[y0:y1, x0:x1],
+                                       crop_mapping * fitz.Matrix(1, 0, 0, 1, -x0, -y0),
+                                       [*parent["operations"], "crop"])
+            except RenderBudgetError:
+                return
+            artifacts.append(artifact)
             region["crop"] = name
+
     if row["content"] != "raster":
+        save_crops()
         return
     angle = skew_angle(gray, options)
     row["skew_degrees"] = angle
@@ -313,6 +331,7 @@ def prepare(page, bounds, row, images, options, add_region):
         changes.append("local_contrast_enhancement")
     if changes:
         artifacts.append(images.save(prefix+"-prepared.png", prepared, mapping, changes))
+    save_crops(prepared_page=bool(changes))
 
 
 def analyze_page(page, row, images, options):

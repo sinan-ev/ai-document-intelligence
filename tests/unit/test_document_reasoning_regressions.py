@@ -162,14 +162,14 @@ def test_native_vector_marks_survive_text_reassignment_without_masking_failures(
 
 def test_compact_vector_grid_routes_to_paddle_and_keeps_docling_fallback():
     def region(key, kind, box):
-        return SimpleNamespace(region_id=key, kind=kind, bbox=box,
+        return SimpleNamespace(region_id=key, kind=kind, bbox=box, crop=None,
                                uncertainty=["intersecting_vector_grid_candidate"] if kind == "table" else [],
                                plan=SimpleNamespace(primary="PP-StructureV3", alternative="Docling",
                                                     availability="verified_synthetic"))
 
     artifact = SimpleNamespace(name="p1-raw.png", model_dump=lambda **_: {"name": "p1-raw.png"})
     page = SimpleNamespace(page_id="page", page_number=1, status="analyzed", native_characters=60,
-                           source_box=(0, 0, 100, 100), content="native_text", artifacts=[artifact],
+                           source_box=(0, 0, 100, 100), content="native_text", artifacts=[artifact], uncertainty=[],
                            regions=[region("title", "text", (1, 2, 60, 10)),
                                     region("table", "table", (0, 20, 100, 90)),
                                     region("header", "text", (1, 22, 80, 32)),

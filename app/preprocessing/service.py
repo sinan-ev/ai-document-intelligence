@@ -26,7 +26,7 @@ def analysis_request(settings, run_id, document_id, source_hash, options):
     return {
         "version": 1, "run_id": str(run_id), "document_id": str(document_id),
         "sha256": source_hash, "options": options.model_dump(mode="json"),
-        "max_pages": settings.max_document_pages,
+        "max_pages": settings.max_document_pages, "region_crop_revision": 3,
     }
 
 

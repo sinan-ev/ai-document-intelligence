@@ -44,3 +44,27 @@ This pass checks source integrity, exact physical pages, text containment zones 
 
 - The isolated two-batch live `PaddleOCR-VL` benchmark on `perf/runtime-optimization` was **deferred due to insufficient host RAM**: after temporarily stopping idle `clamav` and `neo4j` containers, host available memory measured `1972 MiB` (below the `3328 MiB` benchmark threshold and the preserved `3072 MiB` `MIN_AVAILABLE_BYTES` admission guard in `app/extraction/visual_vl.py`).
 - `PaddleOCR-VL` functionality, checksummed asset verification, and the `3072 MiB` admission guard remain preserved unchanged. Complete the live two-batch `PaddleOCR-VL` benchmark once host RAM headroom meets `>= 3328 MiB` and before full-scale 254-page validation.
+
+## Phase 5 region routing benchmark
+
+The local control compares the previous routing policy with Phase 5 in the same checkout. The previous policy already passed table and image scopes to the reader after decoding a page PNG. The new policy can decode smaller verified PNGs while sending identical pixels and coordinates for those scopes. Both runs use the same preprocessing, checkpoint validation and extractor builds. Each command creates a fresh synthetic EML, requires a clean live ClamAV receipt and publishes the analysis, extraction and measurement JSON under its output directory.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.region_benchmark .cache/region-baseline baseline
+.\.venv\Scripts\python.exe -m scripts.region_benchmark .cache/region-candidate regions
+```
+
+| Measure | Previous route | Phase 5 |
+|---|---:|---:|
+| Physical pages accounted for and extracted | 4/4 | 4/4 |
+| Matching evidence, including six table cells | 47/47 | 47/47 |
+| Analysis and extraction wall time | 78.67 s | 70.35 s |
+| Peak sampled process-tree RSS | 1,466 MiB | 1,507 MiB |
+| Peak extractor worker working set | 1,432 MiB | 1,435 MiB |
+| Worker image decoding and scoping time | 53.71 ms | 21.91 ms |
+| Rotated mixed-page PNG decoded for OCR | 2,621,450 pixels | 301,101 pixels |
+| Rotated raster table PNG decoded for PP-StructureV3 | 840,000 pixels | 221,646 pixels |
+
+Both runs produced identical source boxes, polygons, text and table cells. Each recovered six OCR lines from the embedded image and six from the full-page scan, the raster table caption and six cells including `-24.50`, and the chart footnote and grounded April 93, May 113 and June 103 mark relationships. The control included 90° and 270° PDF rotations. The chart resolved through the existing native proof. A focused test exercised the full-page visual retry with simulated model output.
+
+This sequential pair ran 8.32 s faster with a 41 MiB higher sampled RSS peak. Wall time includes preprocessing, artifact checks and worker startup and excludes intake and scanning. Process-tree RSS was sampled every 250 ms and excludes Docker services. These measurements represent one baseline-first pair. The retained receipts are under `.cache/phase5-baseline-final` and `.cache/phase5-regions-final`. PaddleOCR-VL live multi-batch inference remains deferred with the 3,072 MiB admission guard and 3,328 MiB benchmark threshold.

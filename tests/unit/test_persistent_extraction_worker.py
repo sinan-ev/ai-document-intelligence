@@ -122,14 +122,13 @@ def test_persistent_worker_rejects_artifact_tampering_between_batches(tmp_path):
     scan_page = analysis["pages"][3]
     art = next(a for a in scan_page["artifacts"] if a["name"].endswith(("-prepared.png", "-upright.png", "-raw.png")))
     art_copy = dict(art, name="copy-" + art["name"])
-    orig_path = tmp_path / art["name"]
     copy_path = tmp_path / art_copy["name"]
-    copy_bytes = orig_path.read_bytes()
+    copy_bytes = (tmp_path / art["name"]).read_bytes()
     copy_path.write_bytes(copy_bytes)
 
     job1 = dict(key="j1", region="r1", page_number=4, bbox=scan_page["source_box"], artifact=art)
     job2 = dict(key="j2", region="r2", page_number=4, bbox=scan_page["source_box"], artifact=art_copy)
-    job3 = dict(key="j3", region="r3", page_number=4, bbox=scan_page["source_box"], artifact=art)
+    job3 = dict(key="j3", region="r3", page_number=4, bbox=scan_page["source_box"], artifact=art_copy)
 
     with PersistentWorkerSession("Tesseract", tmp_path, analysis["sha256"], 60) as worker:
         # Batch 1 caches job1, then evicts it from single-entry decoded_cache via job2 (different filename).
@@ -137,8 +136,8 @@ def test_persistent_worker_rejects_artifact_tampering_between_batches(tmp_path):
         assert first["results"]["j1"]["status"] in {"extracted", "empty"}
         assert first["results"]["j2"]["status"] in {"extracted", "empty"}
 
-        # Tamper with job1's disk PNG between batches.
-        orig_path.write_bytes(bytes([copy_bytes[0] ^ 1]) + copy_bytes[1:])
+        # Tamper with the most recently cached disk PNG between batches.
+        copy_path.write_bytes(bytes([copy_bytes[0] ^ 1]) + copy_bytes[1:])
         tampered = worker.execute([job3])
         assert tampered["results"]["j3"]["status"] == "failed"
         assert tampered["results"]["j3"]["error"] == "region_inference_failed"

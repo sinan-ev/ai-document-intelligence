@@ -22,18 +22,19 @@ from app.core.config import PROJECT_ROOT, Settings
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
 from app.core.performance import TRACE, measured, record, span
 from app.extraction.checkpoints import (
-    BatchCheckpointStore, extraction_config_fingerprint, model_fingerprint,
+    BatchCheckpointStore, extraction_config_fingerprint, model_fingerprint, validate_job_elements,
 )
+from app.extraction.image_geometry import pixel_bounds
 from app.preprocessing.service import (
     PdfAnalysisService, analysis_request, analysis_revision, read_checked_manifest, read_result, stage_manifest,
 )
 from app.schemas.extracted_pdf import Attempt, ExtractedPage, ExtractedPdf, ExtractionRegion, SourceElement
 from app.schemas.intake import Integrity
-from app.schemas.pdf_analysis import AnalysisOptions
+from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 6
+EXTRACTION_REVISION = 7
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -308,8 +309,14 @@ def adaptive_batch_size(
     return min(cap, remaining)
 
 
-def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None):
+def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None, stage_image=None):
     reports = {}
+    if checkpoint is not None:
+        model_fps = model_fps if model_fps is not None else {}
+        for tool, group in pending.items():
+            if group and tool not in model_fps:
+                environment, cache = ENGINE_LOCATIONS[tool]
+                model_fps[tool] = model_fingerprint(tool, cache, PROJECT_ROOT / f".venv-{environment}")
     resumed_by_tool = (
         checkpoint.load_completed(phase, pending, model_fps or {})
         if checkpoint is not None
@@ -346,6 +353,9 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                     )
                     batch = remaining_jobs[start : start + count]
                     by_key = {job["key"]: job for job in batch}
+                    if stage_image is not None:
+                        for job in batch:
+                            stage_image(job.get("artifact"))
                     try:
                         record("worker_batch_items", len(batch))
                         started = perf_counter()
@@ -365,6 +375,8 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                             for key in ("inference_ms", "image_decode_ms", "image_verify_ms", "ocr_calls", "vision_calls"):
                                 record(f"{tool}_{key}", metrics.get(key))
                         validated = {}
+                        if set(outcome["results"]) != set(by_key):
+                            raise ValueError("Worker result census mismatch")
                         for key, item in outcome["results"].items():
                             job = by_key[key]
                             attempt = Attempt(
@@ -373,8 +385,11 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                                 scope_id=key, scope_bbox=job.get("bbox"),
                                 input_artifact_sha256=job.get("artifact", {}).get("sha256"),
                             )
-                            if (attempt.status == "extracted") != bool(item["elements"]):
-                                raise ValueError("Worker result status mismatch")
+                            if (attempt.status == "failed") != bool(attempt.error):
+                                raise ValueError("Worker result error differs from status")
+                            if attempt.status != "failed" and not attempt.version:
+                                raise ValueError("Worker result has no engine version")
+                            validate_job_elements(tool, attempt.status, item["elements"])
                             validated[key] = attempt, item["elements"]
                         reports.update(validated)
                         if checkpoint is not None and model_fp is not None:
@@ -392,7 +407,32 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
     return reports
 
 
-def plan_jobs(analysis, *, enable_visual=False):
+def region_scope(page, region):
+    padding = REGION_PADDING.get(region.kind, 0)
+    x0, y0, x1, y1 = region.bbox
+    return intersection((x0-padding, y0-padding, x1+padding, y1+padding), page.source_box) or region.bbox
+
+
+def choose_region_artifact(page, region, parent, scope):
+    crop = next((item for item in page.artifacts if item.name == region.crop), None)
+    if crop is None or crop.operations != [*parent.operations, "crop"]:
+        return None
+    e, f = crop.source_to_image[4:]
+    if crop.source_to_image[:4] != parent.source_to_image[:4]:
+        return None
+    offsets = (parent.source_to_image[4]-e, parent.source_to_image[5]-f)
+    if (any(delta < 0 or abs(delta-round(delta)) > .001 for delta in offsets)
+            or round(offsets[0]) + crop.width > parent.width
+            or round(offsets[1]) + crop.height > parent.height):
+        return None
+    x0, y0, x1, y1 = pixel_bounds(scope, parent.model_dump())
+    dx, dy = map(round, offsets)
+    if not (0 <= x0-dx < x1-dx <= crop.width and 0 <= y0-dy < y1-dy <= crop.height):
+        return None
+    return crop
+
+
+def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
     pages = {}
     pending = defaultdict(list)
     for page in analysis.pages:
@@ -420,9 +460,7 @@ def plan_jobs(analysis, *, enable_visual=False):
         table_scopes = {}
         for region in page.regions:
             if region.kind == "table":
-                # Layout detection needs a small margin around the observed grid.
-                padded = tuple(v+offset for v, offset in zip(region.bbox, (-9,-9,9,9), strict=True))
-                table_scopes[region.region_id] = intersection(padded, page.source_box) or region.bbox
+                table_scopes[region.region_id] = region_scope(page, region)
         previous_images = []
         for region in page.regions:
             record = ExtractionRegion(region_id=region.region_id, bbox=region.bbox,
@@ -446,9 +484,14 @@ def plan_jobs(analysis, *, enable_visual=False):
                         and sum(item.kind in {"chart_or_figure", "image", "unknown"} for item in page.regions) == 1):
                     artifact = choose_artifact(page)
                     if artifact:
-                        pending["PaddleOCR-VL"].append(dict(
-                            key=region.region_id, region=region.region_id, page_number=page.page_number,
-                            bbox=page.source_box, figure_bbox=region.bbox, artifact=artifact.model_dump(mode="json")))
+                        scope = region_scope(page, region)
+                        crop = choose_region_artifact(page, region, artifact, scope) if region_crops else None
+                        job = dict(key=region.region_id, region=region.region_id, page_number=page.page_number,
+                                   bbox=page.source_box, figure_bbox=region.bbox, artifact=artifact.model_dump(mode="json"))
+                        if crop is not None:
+                            job = dict(job, bbox=scope, artifact=crop.model_dump(mode="json"), parent_artifact=job["artifact"],
+                                       full_page=job)
+                        pending["PaddleOCR-VL"].append(job)
                 continue
             if region.kind == "text":
                 continue
@@ -492,9 +535,24 @@ def plan_jobs(analysis, *, enable_visual=False):
                     continue
                 record.reason = "ocr_uncovered_raster_segments"
             for index, box in enumerate(boxes, 1):
-                pending[tool].append(dict(key=f"{region.region_id}:{index}", region=region.region_id,
-                                          page_number=page.page_number, bbox=box,
-                                          artifact=artifact.model_dump(mode="json")))
+                job = dict(key=f"{region.region_id}:{index}", region=region.region_id, page_number=page.page_number,
+                           bbox=box, artifact=artifact.model_dump(mode="json"))
+                if region.kind == "table":
+                    job["table_bbox"] = region.bbox
+                    if region_crops and len(table_scopes) == 1 and box != page.source_box:
+                        job["full_page"] = dict(job, bbox=page.source_box, output_scope=box)
+                crop = choose_region_artifact(page, region, artifact, box) if region_crops else None
+                if crop is not None:
+                    if (region.kind == "image" and len(boxes) == 1 and not table_scopes
+                            and sum(r.kind == "image" for r in page.regions) == 1):
+                        job["full_page"] = dict(job, bbox=page.source_box, output_scope=box)
+                    job = dict(job, artifact=crop.model_dump(mode="json"), parent_artifact=artifact.model_dump(mode="json"))
+                pending[tool].append(job)
+        if {"observation_limit_reached", "region_limit_reached"}.intersection(page.uncertainty):
+            coverage_id = f"{page.page_id}:coverage"
+            records[coverage_id] = ExtractionRegion(
+                region_id=coverage_id, bbox=page.source_box, status="failed", reason="analysis_region_census_limited",
+            )
         if not records:
             records[page.page_id] = ExtractionRegion(
                 region_id=page.page_id, bbox=page.source_box, status="blocked", reason="no_usable_region_plan",
@@ -524,29 +582,73 @@ def materialize(report, records, pending, *, fallback=False):
     retry = defaultdict(list)
     for tool, jobs in pending.items():
         for job in jobs:
-            attempt, elements = report[job["key"]]
+            attempt, raw_elements = report[job["key"]]
+            # Avoid mutating worker or checkpoint results while assigning evidence roles.
+            elements = [dict(element) for element in raw_elements]
             record = records[job["region"]]
+            if attempt.status == "extracted" and (scope := job.get("output_scope")):
+                scoped = [e for e in elements if area(e.get("bbox"))
+                          and area(intersection(e["bbox"], scope)) >= .8 * area(e["bbox"])]
+                caption_refs = {ref for e in scoped if e["kind"] == "table"
+                                for ref in e.get("attributes", {}).get("captions", [])}
+                for element in elements:
+                    if (element.get("label") == "caption" and element not in scoped
+                            and element.get("attributes", {}).get("reference") in caption_refs):
+                        scoped.append(dict(element, supporting=True))
+                elements = scoped
+                if not elements:
+                    attempt = attempt.model_copy(update={"status": "empty"})
             if tool in {"Docling", "PP-StructureV3"} and attempt.status == "extracted":
                 tables = [e for e in elements if e["kind"] == "table"]
                 conflicts = [error for table in tables if (error := table_geometry_error(table))]
+                if (job.get("full_page") or job.get("output_scope")) and (target := job.get("table_bbox")):
+                    if any(area(intersection(table["bbox"], target)) < .6 * area(target)
+                           for table in tables):
+                        conflicts.append("structured_table_region_coverage_insufficient")
+                    if len(tables) > 1:
+                        conflicts.append("structured_table_region_ambiguous")
                 if not tables or conflicts:
                     for table in tables:
                         table["supporting"] = True
                     error = conflicts[0] if conflicts else "structured_table_missing"
                     attempt = attempt.model_copy(update={"status": "failed", "error": error})
                     record.uncertainty.append(error)
+            if tool == "PaddleOCR-VL" and attempt.status == "extracted":
+                page_id = job["region"].rsplit(":", 1)[0]
+                page_record = records.get(page_id)
+                native = page_record.elements if page_record else []
+                candidates = [SourceElement.model_validate(dict(e, element_id="candidate")) for e in elements]
+                for candidate in candidates:
+                    corroborate_visual_text(candidate, native, page_id)
+                grounded = bool(candidates) and all(e.attributes.get("verified_bar_rows") for e in candidates)
+                if not grounded:
+                    attempt = attempt.model_copy(update={"status": "failed", "error": "visual_relationships_unverified"})
+                    if job.get("full_page"):
+                        for element in elements:
+                            element["label"] = "visual_region_candidate"
+                            element["supporting"] = True
             record.attempts.append(attempt)
-            if elements:
-                for index, data in enumerate(elements, 1):
-                    eid = f'{job["key"]}:{tool}:{index}'
-                    children = [dict(c, element_id=f"{eid}:cell:{i}") for i, c in enumerate(data.get("cells", []), 1)]
-                    record.elements.append(SourceElement.model_validate(dict(data, element_id=eid, cells=children)))
-            if not fallback and attempt.status in {"empty", "failed"}:
-                # Tesseract is a bounded recovery path for raster OCR with no readings.
-                alternative = {
-                    "Docling": "PP-StructureV3", "PP-StructureV3": "Docling", "PaddleOCR": "Tesseract",
-                }.get(tool)
-                if alternative:
+            for index, data in enumerate(elements, 1):
+                route = ":full-page" if job.get("output_scope") or job.get("visual_full_page_retry") else ""
+                eid = f'{job["key"]}:{tool}{route}:{index}'
+                children = [dict(c, element_id=f"{eid}:cell:{i}") for i, c in enumerate(data.get("cells", []), 1)]
+                record.elements.append(SourceElement.model_validate(dict(data, element_id=eid, cells=children)))
+            if attempt.status not in {"empty", "failed"}:
+                continue
+            full_page = job.get("full_page")
+            if fallback:
+                if full_page and tool in {"Docling", "PP-StructureV3", "Tesseract"}:
+                    retry[tool].append(full_page)
+                continue
+            if tool == "PaddleOCR-VL":
+                if full_page and attempt.error in {None, "visual_relationships_unverified", "region_inference_failed"}:
+                    retry[tool].append(dict(full_page, visual_full_page_retry=True))
+                continue
+            alternative = {"Docling": "PP-StructureV3", "PP-StructureV3": "Docling", "PaddleOCR": "Tesseract"}.get(tool)
+            if alternative:
+                if parent := job.get("parent_artifact"):
+                    retry[alternative].append(dict(job, artifact=parent))
+                else:
                     retry[alternative].append(job)
     return retry
 
@@ -690,12 +792,13 @@ def finish_pages(analysis, pages):
     return finished
 
 
-def resolve_native_jobs(stage, jobs, records, source_hash, timeout, *, checkpoint=None, model_fps=None):
+def resolve_native_jobs(stage, jobs, records, source_hash, timeout, *, checkpoint=None, model_fps=None, stage_source=None):
     """Run verified native readings first and keep every unproven model job."""
     native_jobs = {"PyMuPDF": jobs.pop("PyMuPDF")} if jobs.get("PyMuPDF") else {}
     if not native_jobs:
         return
-    readings = run_jobs(stage, native_jobs, source_hash, timeout, checkpoint=checkpoint, phase="native", model_fps=model_fps)
+    readings = run_jobs(stage, native_jobs, source_hash, timeout, checkpoint=checkpoint, phase="native",
+                        model_fps=model_fps, stage_image=stage_source)
     materialize(readings, records, native_jobs)
     satisfied = set()
     for job in native_jobs["PyMuPDF"]:
@@ -728,15 +831,38 @@ def resolve_native_jobs(stage, jobs, records, source_hash, timeout, *, checkpoin
 def verify_extraction_completeness(analysis, completed):
     if len(completed) != analysis.page_count or [p.page_number for p in completed] != list(range(1, analysis.page_count + 1)):
         raise StorageError("Incomplete extraction page census")
-    for page in completed:
-        seen_ids = set()
+    expected, _ = plan_jobs(analysis)
+    seen_ids = set()
+    for source_page, page in zip(analysis.pages, completed, strict=True):
+        regions = {region.region_id: region for region in page.regions}
+        planned = expected[source_page.page_id]
+        if (page.page_id != source_page.page_id or regions.keys() != planned.keys()
+                or len(regions) != len(page.regions) or any(regions[key].bbox != planned[key].bbox for key in regions)):
+            raise StorageError("Incomplete extraction region census or provenance")
+        artifact_hashes = {artifact.sha256 for artifact in source_page.artifacts}
         for region in page.regions:
+            if any(a.input_artifact_sha256 and a.input_artifact_sha256 not in artifact_hashes for a in region.attempts):
+                raise StorageError("Extraction attempt refers to an unrelated artifact")
             for element in region.elements:
-                if element.element_id in seen_ids:
-                    raise StorageError("Duplicate extracted element identifier detected")
-                seen_ids.add(element.element_id)
-            if region.status == "extracted" and region.reason in {"native_text_pending", "required_region_pending"}:
+                if any(cell.cells for cell in element.cells):
+                    raise StorageError("Invalid nested extraction cells")
+                for item in (element, *element.cells):
+                    if item.element_id in seen_ids:
+                        raise StorageError("Duplicate extracted element identifier detected")
+                    seen_ids.add(item.element_id)
+            if (planned[region.region_id].reason == "analysis_region_census_limited" and region.status != "failed"):
+                raise StorageError("Incomplete analysis marked complete")
+            if region.status == "extracted" and (
+                region.reason in {"native_text_pending", "required_region_pending"}
+                or not any(e.kind in {"text", "table"} or e.attributes.get("verified_bar_rows") for e in region.elements)
+            ):
                 raise StorageError("Incomplete region marked extracted")
+        status = (
+            "failed" if source_page.status != "analyzed" else "blank" if source_page.content == "blank" else
+            "partial" if any(r.status in {"failed", "blocked"} for r in regions.values()) else "extracted"
+        )
+        if page.status != status:
+            raise StorageError("Page status differs from region outcomes")
 
 
 class PdfExtractionService:
@@ -776,9 +902,10 @@ class PdfExtractionService:
                         run_id, document_id, analysis.sha256, analysis_hash,
                     ):
                         raise StorageError("Extraction provenance differs from its parent")
+                    verify_extraction_completeness(analysis, result.pages)
                     return result
                 with intake_lock(settings.processed_dir / "pdf-analysis/.worker.lock"):
-                    model_fps = {tool: model_fingerprint(tool, ENGINE_LOCATIONS[tool][1]) for tool in ENGINE_LOCATIONS}
+                    model_fps = {}
                     config_fp = extraction_config_fingerprint(
                         settings, run_id, document_id, analysis.sha256, analysis_hash, revision, EXTRACTION_REVISION,
                     )
@@ -799,46 +926,49 @@ class PdfExtractionService:
                         stage = Path(pending_dir)
                         pages, jobs = plan_jobs(analysis, enable_visual=settings.paddle_vl_enabled)
                         records = {key: value for page in pages.values() for key, value in page.items()}
-                        native_pending = {"PyMuPDF": jobs["PyMuPDF"]} if jobs.get("PyMuPDF") else {}
-                        native_resumed = checkpoint.load_completed("native", native_pending, model_fps).get("PyMuPDF", {})
                         staged_source = False
-                        if any(job["key"] not in native_resumed for job in native_pending.get("PyMuPDF", ())):
-                            if write_artifact(stage / "source.pdf", iter(lambda: source.read(CHUNK_SIZE), b"")) != receipt.integrity:
-                                raise SecurityError("PDF changed after scan verification")
-                            staged_source = True
+
+                        def stage_source(_):
+                            nonlocal staged_source
+                            if not staged_source:
+                                if write_artifact(stage / "source.pdf", iter(lambda: source.read(CHUNK_SIZE), b"")) != receipt.integrity:
+                                    raise SecurityError("PDF changed after scan verification")
+                                staged_source = True
+
                         resolve_native_jobs(
                             stage, jobs, records, analysis.sha256, settings.pdf_extraction_timeout_seconds,
-                            checkpoint=checkpoint, model_fps=model_fps,
+                            checkpoint=checkpoint, model_fps=model_fps, stage_source=stage_source,
                         )
-                        primary_resumed = checkpoint.load_completed("primary", jobs, model_fps)
                         staged = set()
-                        for tool, group in jobs.items():
-                            resumed_tool = primary_resumed.get(tool, {})
-                            for job in group:
-                                resumed_entry = resumed_tool.get(job["key"])
-                                if resumed_entry and resumed_entry[0].status in {"extracted", "blank"}:
-                                    continue
-                                image = job.get("artifact")
-                                if not image or image["name"] in staged:
-                                    continue
-                                name = image["name"]
+
+                        def stage_image(image):
+                            name = image["name"]
+                            if name not in staged:
                                 integrity = Integrity(sha256=image["sha256"], size_bytes=image["size_bytes"])
                                 with verified_artifact(analysis_dir / name, integrity) as handle:
                                     if write_artifact(stage / name, iter(lambda: handle.read(CHUNK_SIZE), b"")) != integrity:
                                         raise SecurityError("Analysis image changed while staging")
                                 staged.add(name)
+
                         results = run_jobs(
                             stage, jobs, analysis.sha256, settings.pdf_extraction_timeout_seconds,
-                            checkpoint=checkpoint, phase="primary", model_fps=model_fps,
+                            checkpoint=checkpoint, phase="primary", model_fps=model_fps, stage_image=stage_image,
                         )
                         retry = materialize(results, records, jobs)
                         if retry:
                             record("fallback_jobs", sum(len(group) for group in retry.values()))
                             alternates = run_jobs(
                                 stage, retry, analysis.sha256, settings.pdf_extraction_timeout_seconds,
-                                checkpoint=checkpoint, phase="fallback", model_fps=model_fps,
+                                checkpoint=checkpoint, phase="fallback", model_fps=model_fps, stage_image=stage_image,
                             )
-                            materialize(alternates, records, retry, fallback=True)
+                            wide = materialize(alternates, records, retry, fallback=True)
+                            if wide:
+                                record("full_page_fallback_jobs", sum(map(len, wide.values())))
+                                wide_results = run_jobs(
+                                    stage, wide, analysis.sha256, settings.pdf_extraction_timeout_seconds,
+                                    checkpoint=checkpoint, phase="wide", model_fps=model_fps, stage_image=stage_image,
+                                )
+                                materialize(wide_results, records, wide, fallback=True)
                         completed = finish_pages(analysis, pages)
                         verify_extraction_completeness(analysis, completed)
                         for name in staged:

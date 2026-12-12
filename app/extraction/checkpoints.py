@@ -1,6 +1,6 @@
 """Atomic, verifiable per-batch checkpoints for resumable PDF extraction."""
 
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import shutil
@@ -11,10 +11,11 @@ from pydantic import ValidationError
 from app.core.exceptions import StorageError
 from app.core.performance import record
 from app.preprocessing.service import read_checked_manifest, stage_manifest
-from app.schemas.extracted_pdf import Attempt
+from app.schemas.extracted_pdf import Attempt, SourceElement
+from app.storage.intake import check_path
 
-CHECKPOINT_FORMAT = 1
-COMPLETED_STATUSES = frozenset({"extracted", "blank", "empty"})
+CHECKPOINT_FORMAT = 2
+COMPLETED_STATUSES = frozenset({"extracted", "blank"})
 
 
 def _encode(value) -> bytes:
@@ -22,71 +23,96 @@ def _encode(value) -> bytes:
 
 
 def job_fingerprint(job: dict) -> str:
-    artifact = job.get("artifact")
-    normalized_artifact = (
-        {
-            "name": artifact.get("name"),
-            "sha256": artifact.get("sha256"),
-            "size_bytes": artifact.get("size_bytes"),
-            "width": artifact.get("width"),
-            "height": artifact.get("height"),
-            "source_to_image": artifact.get("source_to_image"),
-            "image_to_source": artifact.get("image_to_source"),
-        }
-        if artifact
-        else None
-    )
-    payload = {
-        "key": job["key"],
-        "region": job["region"],
-        "page_number": job["page_number"],
-        "bbox": job.get("bbox"),
-        "figure_bbox": job.get("figure_bbox"),
-        "figure_boxes": job.get("figure_boxes"),
-        "native_regions": job.get("native_regions"),
-        "artifact": normalized_artifact,
-    }
-    return sha256(_encode(payload)).hexdigest()
+    return sha256(_encode(job)).hexdigest()
 
 
-def model_fingerprint(tool: str, cache_dir: Path) -> str:
-    digest = sha256()
-    digest.update(tool.encode("utf-8"))
-    for code_name in ("pdf_adapters.py", "native_geometry.py", "visual_vl.py"):
-        code_path = Path(__file__).with_name(code_name)
-        if code_path.is_file():
-            digest.update(code_name.encode("utf-8"))
-            digest.update(sha256(code_path.read_bytes()).digest())
+def model_fingerprint(tool: str, cache_dir: Path, worker_env: Path | None = None) -> str:
+    """Hash engine code, installed package metadata and the actual model bytes."""
+    digest = sha256(_encode(tool))
+
+    def include(root, names):
+        for name in sorted(names):
+            digest.update(_encode(name))
+            path = root / name
+            check_path(path.absolute())
+            try:
+                with path.open("rb") as handle:
+                    digest.update(file_digest(handle, "sha256").digest())
+            except FileNotFoundError:
+                digest.update(b"missing")
+
+    include(Path(__file__).parent, ("pdf_worker.py", "pdf_adapters.py", "image_geometry.py", "native_geometry.py", "visual_vl.py"))
+    if worker_env is not None:
+        include(worker_env, ("pyvenv.cfg",))
+        packages = (worker_env / "Lib/site-packages" if (worker_env / "Lib").is_dir()
+                    else next(iter(sorted(worker_env.glob("lib/python*/site-packages"))), worker_env))
+        include(packages, [p.relative_to(packages).as_posix() for p in packages.glob("*.dist-info/METADATA")])
+        if tool == "Docling":
+            include(packages, (
+                "rapidocr/models/PP-OCRv6_det_small.onnx",
+                "rapidocr/models/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+                "rapidocr/models/PP-OCRv6_rec_small.onnx",
+            ))
     if tool == "PaddleOCR-VL":
-        # visual_vl.py bytes above already include pinned ASSETS checksums and VERSION; avoid importing cv2 in .venv.
-        for rel in (
+        include(cache_dir, [
             "bin/llama-server.exe",
             "PaddleOCR-VL-1.5/PaddleOCR-VL-1.5.gguf",
             "PaddleOCR-VL-1.5-mmproj/PaddleOCR-VL-1.5-mmproj.gguf",
-        ):
-            asset = cache_dir / rel
-            digest.update(f"{rel}:{asset.stat().st_size if asset.is_file() else 'missing'}".encode("utf-8"))
-        return digest.hexdigest()
-    if cache_dir.is_dir():
-        markers = sorted(
-            p for p in cache_dir.rglob("*")
-            if p.is_file() and p.name in {
-                "inference.yml", "inference.json", "inference.pdiparams",
-                "config.json", "tm_config.json", "preprocessor_config.json",
-                "tableformer_fast.safetensors", "model.safetensors",
-                "tesseract.exe", "eng.traineddata",
-            }
-        )
-        for item in markers:
-            rel = item.relative_to(cache_dir).as_posix()
-            stat = item.stat()
-            digest.update(f"{rel}:{stat.st_size}".encode("utf-8"))
-            if stat.st_size <= 2 * 1024 * 1024:
-                digest.update(sha256(item.read_bytes()).digest())
-    else:
-        digest.update(b"cache-dir-absent")
+            *(p.relative_to(cache_dir).as_posix() for p in (cache_dir / "bin").glob("*.dll")),
+        ])
+    elif tool != "PyMuPDF":
+        roots = ([cache_dir / name for name in ("PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec")]
+                 if tool == "PaddleOCR" else [cache_dir])
+        include(cache_dir, [p.relative_to(cache_dir).as_posix() for root in roots for p in root.rglob("*")
+                            if p.is_file() and p.suffix.lower() in
+                            {".yml", ".yaml", ".json", ".pdiparams", ".safetensors", ".exe", ".dll", ".traineddata"}])
     return digest.hexdigest()
 
+
+def validate_job_elements(tool, status, elements):
+    if not isinstance(elements, list) or (status == "extracted") != bool(elements):
+        raise ValueError("Extraction element coverage mismatch")
+    if status == "blank" and tool not in {"PaddleOCR", "Tesseract"}:
+        raise ValueError("Unexpected blank extraction result")
+    for element in elements:
+        if not isinstance(element, dict):
+            raise ValueError("Invalid extraction element")
+        children = element.get("cells", [])
+        if not isinstance(children, list) or any(not isinstance(cell, dict) or cell.get("cells") for cell in children):
+            raise ValueError("Invalid extraction cells")
+        parsed = SourceElement.model_validate(dict(
+            element, element_id="validation", cells=[dict(cell, element_id="validation") for cell in children],
+        ))
+        if parsed.kind == "text" and (not parsed.raw_text or not parsed.raw_text.strip()):
+            raise ValueError("Empty extraction text")
+        if parsed.kind == "table":
+            captions = parsed.attributes.get("captions", [])
+            if not isinstance(captions, list) or any(not isinstance(ref, str) for ref in captions):
+                raise ValueError("Invalid extraction table captions")
+            if not children:
+                raise ValueError("Empty extraction table")
+            for cell in parsed.cells:
+                if cell.kind != "text" or any(type(cell.attributes.get(key)) is not int or cell.attributes[key] < 0
+                                              for key in ("row", "column")):
+                    raise ValueError("Invalid extraction table cell")
+        if parsed.label == "caption" and not isinstance(parsed.attributes.get("reference", ""), str):
+            raise ValueError("Invalid extraction caption reference")
+        if parsed.label == "visual_candidate":
+            chart = parsed.attributes.get("chart")
+            edges = parsed.attributes.get("directed_edges", [])
+            if (parsed.kind != "chart_or_figure" or not parsed.bbox or not isinstance(edges, list)
+                    or any(not isinstance(edge, list) or len(edge) != 2
+                           or not all(isinstance(label, str) for label in edge) for edge in edges)):
+                raise ValueError("Invalid extraction visual candidate")
+            if chart is not None:
+                columns = chart.get("columns") if isinstance(chart, dict) else None
+                rows = chart.get("rows") if isinstance(chart, dict) else None
+                if (not isinstance(columns, list) or len(columns) < 2
+                        or not all(isinstance(label, str) for label in columns)
+                        or not isinstance(rows, list) or not rows
+                        or any(not isinstance(row, list) or len(row) != len(columns)
+                               or not all(isinstance(cell, str) for cell in row) for row in rows)):
+                    raise ValueError("Invalid extraction chart structure")
 
 def extraction_config_fingerprint(
     settings,
@@ -134,7 +160,7 @@ def read_batch_checkpoint(
     tool = payload.get("tool")
     if not isinstance(tool, str) or tool not in expected_jobs_by_tool:
         raise StorageError("Unexpected extraction checkpoint tool")
-    if payload.get("model_fingerprint") != expected_model_fps.get(tool):
+    if tool not in expected_model_fps or payload.get("model_fingerprint") != expected_model_fps[tool]:
         raise StorageError("Extraction checkpoint engine or model mismatch")
     entries = payload.get("jobs")
     if not isinstance(entries, list) or not entries:
@@ -163,6 +189,7 @@ def read_batch_checkpoint(
         if (
             attempt.tool != tool
             or attempt.scope_id != key
+            or attempt.scope_bbox != (tuple(planned["bbox"]) if planned.get("bbox") is not None else None)
             or attempt.status not in COMPLETED_STATUSES
             or attempt.error is not None
             or not attempt.version
@@ -170,8 +197,10 @@ def read_batch_checkpoint(
         ):
             raise StorageError("Extraction checkpoint attempt is incomplete or mismatched")
         elements = entry.get("elements")
-        if not isinstance(elements, list) or (attempt.status == "extracted") != bool(elements):
-            raise StorageError("Extraction checkpoint element coverage mismatch")
+        try:
+            validate_job_elements(tool, attempt.status, elements)
+        except ValueError as exc:
+            raise StorageError("Invalid extraction checkpoint elements") from exc
         recovered.append((key, attempt, elements))
     return tool, recovered
 
@@ -188,6 +217,8 @@ class BatchCheckpointStore:
         self.expected_meta = expected_meta
 
     def prepare(self) -> None:
+        for path in (self.dir, self.meta_dir, self.batches_dir):
+            check_path(path)
         self.dir.mkdir(parents=True, exist_ok=True)
         for orphan in self.dir.glob(".p-*"):
             shutil.rmtree(orphan, ignore_errors=True)
@@ -198,9 +229,10 @@ class BatchCheckpointStore:
         if self.meta_dir.exists():
             try:
                 meta = json.loads(read_checked_manifest(self.meta_dir))
-                if meta.get("format") != CHECKPOINT_FORMAT or meta.get("config_fingerprint") != self.config_fp or meta.get("identity") != self.expected_meta:
+                if (not isinstance(meta, dict) or meta.get("format") != CHECKPOINT_FORMAT
+                        or meta.get("config_fingerprint") != self.config_fp or meta.get("identity") != self.expected_meta):
                     raise StorageError("Stale extraction checkpoint metadata")
-            except (StorageError, ValueError, TypeError):
+            except (StorageError, OSError, ValueError):
                 record("extraction_checkpoint_rejections")
                 shutil.rmtree(self.dir, ignore_errors=True)
                 self.dir.mkdir(parents=True, exist_ok=True)
@@ -245,6 +277,7 @@ class BatchCheckpointStore:
             return 0
         batch_id = sha256(_encode({"phase": phase, "tool": tool, "keys": [e["key"] for e in completed_entries]})).hexdigest()[:16]
         target = self.batches_dir / f"{phase[0]}-{batch_id}"
+        check_path(target)
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
         with TemporaryDirectory(prefix=".p-", dir=self.batches_dir) as tmp:
@@ -277,7 +310,7 @@ class BatchCheckpointStore:
             if jobs
         }
         resumed: dict[str, dict[str, tuple[Attempt, list]]] = {}
-        seen_global: set[tuple[str, str]] = set()
+        duplicates: set[tuple[str, str]] = set()
         for candidate in sorted(self.batches_dir.iterdir()):
             if not candidate.is_dir() or candidate.name.startswith(".p-"):
                 continue
@@ -291,16 +324,20 @@ class BatchCheckpointStore:
                     expected_model_fps=model_fps,
                     expected_jobs_by_tool=expected_by_tool,
                 )
-                for key, _, _ in recovered:
-                    if (tool, key) in seen_global:
-                        raise StorageError("Duplicate extraction checkpoint across batches")
             except (StorageError, OSError, ValueError):
                 record("extraction_checkpoint_rejections")
                 continue
             bucket = resumed.setdefault(tool, {})
             for key, attempt, elements in recovered:
-                seen_global.add((tool, key))
-                bucket[key] = (attempt, elements)
+                if (tool, key) in duplicates:
+                    continue
+                if key in bucket:
+                    bucket.pop(key)
+                    duplicates.add((tool, key))
+                    record("extraction_checkpoint_rejections")
+                else:
+                    bucket[key] = (attempt, elements)
+        resumed = {tool: bucket for tool, bucket in resumed.items() if bucket}
         if resumed:
             record("extraction_checkpoint_jobs_resumed", sum(len(b) for b in resumed.values()))
         return resumed

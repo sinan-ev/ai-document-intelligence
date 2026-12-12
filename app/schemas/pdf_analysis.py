@@ -10,6 +10,7 @@ from app.schemas.intake import Sha256
 
 Box = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
+REGION_PADDING = {"table": 9, "chart_or_figure": 24}
 Content = Literal["native_text", "raster", "mixed", "blank", "unknown"]
 Tool = Literal["PyMuPDF", "PaddleOCR", "PP-StructureV3", "Docling", "PaddleOCR-VL", "Tesseract"]
 

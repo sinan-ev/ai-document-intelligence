@@ -77,6 +77,7 @@ def execute_batch(
     decoded_cache: dict,
     worker_reused: bool,
 ) -> tuple[dict, int, int, bool]:
+    decoded_cache.clear()
     outputs = {}
     metrics = dict(inference_ms=0, image_decode_ms=0, image_verify_ms=0, ocr_calls=0, vision_calls=0)
     for job in request["jobs"]:
@@ -91,6 +92,9 @@ def execute_batch(
                 metrics["inference_ms"] += (perf_counter() - then) * 1000
             else:
                 artifact = job["artifact"]
+                name = artifact["name"]
+                if not re.fullmatch(r"[A-Za-z0-9-]+\.png", name) or Path(name).is_symlink():
+                    raise ValueError("Invalid image artifact path")
                 verified_bytes = None
                 cache_hit = (
                     decoded_cache.get("name") == artifact["name"]
