@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import IndexingError
+from app.core.performance import measured, record
 from app.preprocessing.service import MAX_MANIFEST_BYTES, read_result
 from app.storage.intake import intake_lock
 from app.storage.schema_v1 import chunks, embeddings, jobs
@@ -43,6 +44,7 @@ def embed_local(settings, rows):
     return run_model(settings, "embedding_worker.py", dict(model=str(path), chunks=rows), "embeddings.json")
 
 
+@measured(None, "worker_wall")
 def run_model(settings, worker, payload, output):
     venv = PROJECT_ROOT / ".venv-docling"
     executable = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -59,11 +61,17 @@ def run_model(settings, worker, payload, output):
         if os.name == "nt":
             env["USERPROFILE"] = str(stage)
         try:
+            record("worker_launch_attempts")
             execution = subprocess.run([str(executable), "-I", str(script)], cwd=stage, env=env, input=request,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900, check=False)
             if execution.returncode:
                 raise IndexingError("bge_m3_worker_failed")
-            return json.loads(read_result(stage / output))
+            result = json.loads(read_result(stage / output))
+            metrics = result.pop("performance", {})
+            model = "embedding" if worker == "embedding_worker.py" else "reranking"
+            for field in ("model_init_ms", "inference_ms", "batches", "items", "asset_verify_ms"):
+                record(f"{model}_{field}", metrics.get(field))
+            return result
         except subprocess.TimeoutExpired:
             raise IndexingError("bge_m3_worker_timeout") from None
         except (OSError, ValueError):
@@ -88,6 +96,7 @@ def validate_vectors(result, expected, revision_id):
     return rows
 
 
+@measured(8, "stage")
 def index_revision(engine, settings, revision_id):
     census = index_census(engine, revision_id)
     with engine.connect() as db:
@@ -97,6 +106,7 @@ def index_revision(engine, settings, revision_id):
                                                      chunks.c.body_sha256).where(chunks.c.revision_id == revision_id)
                                                 .order_by(chunks.c.id)).mappings()]
     if state.status == "complete" and census["complete"]:
+        record("checkpoint_hits")
         return {**state.detail, **census}
     expected = {row["id"]: row["body_sha256"] for row in rows}
     try:

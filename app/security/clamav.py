@@ -2,6 +2,7 @@
 
 import re
 import socket
+from app.core.performance import measured, record
 import struct
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -81,7 +82,10 @@ class ClamAV:
             engine_version=match[1], database_version=int(match[2]), database_timestamp=timestamp,
         )
 
+    @measured(2, "scan")
     def scan(self, source: BinaryIO, integrity: Integrity) -> ScanResult:
+        record("scan_calls")
+        record("scan_input_bytes", integrity.size_bytes)
         deadline = monotonic() + self.timeout
         scanner = None
         try:

@@ -1,6 +1,72 @@
-# Document intelligence
+# Autonomous Business Document Intelligence System
 
-Phase 2B enables authorized EML intake, attachment preservation, and a quarantine and scan gate. Extraction and later processing remain pending. See [requirements](REQUIREMENTS.md), [architecture](ARCHITECTURE.md), and [progress](PROGRESS.md).
+An evidence-grounded, security-gated document intelligence system that ingests original `.eml` files, reconstructs email threads, scans MIME attachments with ClamAV before parsing, extracts PDF text/tables/charts/visual relationships, indexes semantic chunks into PostgreSQL (`pgvector` + full-text) and Neo4j, plans autonomous business tasks via Groq (`openai/gpt-oss-120b`), executes validated `Decimal` calculations, verifies claims with source-coordinate previews, and supports contextual follow-up Q&A and offline evaluation.
+
+See [requirements](REQUIREMENTS.md), [architecture](ARCHITECTURE.md), [progress](PROGRESS.md), and [performance benchmark procedure](scripts/PERFORMANCE_BENCHMARK.md).
+
+## Architecture and features (13-stage pipeline)
+
+| Stage | Responsibility | Key technologies |
+|---|---|---|
+| 1. Secure EML intake | Conversation reconstruction, MIME extraction, SHA-256 & type verification | Python `email`/MIME, `hashlib`, `python-magic`, `pathlib` |
+| 2. Malware scanning | Fail-closed attachment & nested-EML scanning before downstream access | ClamAV, FreshClam (loopback TCP `3310`) |
+| 3. PDF analysis & preprocessing | Physical page inventory, native/raster classification, affine coordinate maps | PyMuPDF, OpenCV, NumPy |
+| 4. Adaptive extraction | Native-first routing + OCR, layout/tables, conditional visual reasoning | PyMuPDF, PaddleOCR, PP-StructureV3, Docling, conditional PaddleOCR-VL |
+| 5. Cross-validation & reconstruction | Selective conflicting/empty cell verification, table/footnote/chronology linking | Tesseract, Python, Pydantic |
+| 6. Semantic chunking | Structure-aware chunking with token-budget and character-ownership checks | Docling `HybridChunker`, BGE-M3 tokenizer |
+| 7. Durable storage & findings | Transactional persistence, immutable source bytes, revisions, idempotent readback | PostgreSQL, SQLAlchemy, Psycopg, Alembic |
+| 8. Hybrid indexing & graph | Dense vectors, lexical search, and evidence-backed entity/relationship projection | BGE-M3 (`FlagEmbedding`), `pgvector`, PostgreSQL FTS, Neo4j |
+| 9. Autonomous task planning | Conversation-driven business task extraction with prompt-injection protection | Groq (`openai/gpt-oss-120b`), structured Pydantic outputs |
+| 10. Retrieval & reranking | Hybrid SQL + vector + FTS + graph retrieval, RRF, reranking, context expansion | Reciprocal Rank Fusion, BGE Reranker v2 M3 |
+| 11. Deterministic calculations | Validated operation registry with period, unit, currency, sign, and scope checks | Python `Decimal`, approved operation registry |
+| 12. Verification & verdict | Evidence-grounded claim verification, abstention on unsupported claims, citations | Deterministic Python verifier + bounded AI |
+| 13. Independent evaluation | Offline scoring, coverage, retrieval checks, timing, RAM, and token/cost telemetry | `pytest`, Pandas, `psutil`, `app/core/performance.py` |
+
+Frontend: Streamlit (`frontend/streamlit_app.py`) with 6 pages (`Home`, `Process Email`, `AI Analysis`, `Ask AI`, `Document History`, `Evaluation`), inline claim-level PDF coordinate previews, and 4 access modes (`local`, `trusted`, `demo`, `hosted`).
+
+## Quick application startup
+
+Always use the pinned project virtual environment (`.venv\Scripts\python.exe`), not global Python.
+
+1. **Start infrastructure services** (from the project root, with `.env` populated):
+```powershell
+docker compose --env-file .env up -d postgres
+docker compose --env-file .env --profile scanner up -d --no-deps clamav
+# Optional on-demand graph service:
+docker compose --env-file .env --profile graph up -d --no-deps neo4j
+```
+Verify container health with `docker compose --env-file .env --profile '*' ps`.
+
+2. **Start FastAPI backend and Streamlit frontend** (two separate terminals, or use the startup helper):
+
+Backend:
+```powershell
+.\.venv\Scripts\python.exe -B -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+Frontend:
+```powershell
+.\.venv\Scripts\python.exe -B -m streamlit run frontend/streamlit_app.py --server.address 127.0.0.1 --server.port 8501
+```
+Or launch both with environment, venv, restricted-mode, and health checks via:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start_app.ps1
+```
+Pass `-DryRun` to inspect commands without starting processes, or `-FrontendMode trusted` when running under the restricted Windows runtime account (`*\DocIntelRuntime`).
+
+3. **Verify service health**:
+- FastAPI: `GET http://127.0.0.1:8000/health` returns `{"status":"ok","scope":"application"}` (allow ~7–10 s for cold module import).
+- Streamlit: `GET http://127.0.0.1:8501/_stcore/health` returns HTTP 200; UI opens at `http://127.0.0.1:8501`.
+
+### Required environment variables
+
+Copy [.env.example](.env.example) to `.env` and set required secrets (`POSTGRES_PASSWORD`, `NEO4J_PASSWORD`, `INTAKE_API_KEY`, `GROQ_API_KEY`). Portable defaults live in `.env.example` (`DATA_DIR=data`, `POSTGRES_PORT=5432`, `CLAMAV_TIMEOUT_SECONDS=120`, `PADDLE_VL_ENABLED=false`, `DOCINTEL_FRONTEND_MODE=local`).
+
+Example local assessment-laptop overrides (set in shell or `.env` as appropriate; not hardcoded defaults):
+- `DATA_DIR=D:\DocIntelRuntimeData`
+- `POSTGRES_PORT=15432`
+- `CLAMAV_TIMEOUT_SECONDS=420`
+- `PADDLE_VL_ENABLED=true`
+- `DOCINTEL_FRONTEND_MODE=trusted` (requires direct loopback access under `SINAN\DocIntelRuntime` and matching `Host`/`Origin` headers)
 
 ## Local Windows setup
 
@@ -17,15 +83,6 @@ py -3.12 -m venv .venv
 The libmagic provisioner verifies the pinned [MSYS2 packages](https://packages.msys2.org/packages/mingw-w64-x86_64-libmagic), installs their DLLs and magic database within the virtual environment, and checks a synthetic PDF signature through `python-magic`. It does not require a global install. For later Windows ingestion integration, load the DLLs from `.venv/libmagic/bin` and select `.venv/libmagic/share/misc/magic.mgc` explicitly. On Linux the binding requires the platform's libmagic and database.
 
 Use [.env.example](.env.example) as a template. The application reads the existing project `.env`, with nonblank file values taking precedence over process settings for local runs. Explicit constructor values take precedence in tests. Secrets are optional for the health check. Storage defaults to the five configured children of `data/`, and child paths must remain separate and under that root. The application rejects roots overlapping the assessment and evaluation references. The defaults use CPU, one document worker, and small independent model batches. Request and scan timeouts and input size limits are listed in the template.
-
-Open separate terminals for the two local processes.
-
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-.\.venv\Scripts\python.exe -m streamlit run frontend/streamlit_app.py --server.address 127.0.0.1
-```
-
-`GET http://127.0.0.1:8000/health` returns `{"status":"ok","scope":"application"}`. Startup does not require external services. The evaluation reference stays outside the runtime build context and approved intake directories.
 
 ## Restricted runtime browser review
 
@@ -48,24 +105,30 @@ Streamlit session:
 Set-Location 'D:\email - task'
 whoami
 $env:DATA_DIR = 'D:\DocIntelRuntimeData'
-.\.venv\Scripts\python.exe -B -m streamlit run frontend/streamlit_app.py --server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false
+.\.venv\Scripts\python.exe -B -m streamlit run frontend/streamlit_app.py --server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false --theme.base light --theme.primaryColor '#174EBE'
 ```
 
 Open [Streamlit](http://127.0.0.1:8501). In another trusted PowerShell terminal under the runtime account, set the same workspace and `DATA_DIR`, then paste the approval command shown in your own browser tab. Click **Confirm local approval** in that tab. The displayed request ID is public. The command reads the API credential from the private configuration, creates a short-lived one-use approval, and never prints the credential. A browser session expires after one hour or on sign-out. Keep both servers on loopback with the default CORS and XSRF protection enabled.
 
 The frontend entry point is `frontend/streamlit_app.py`. Its distinct name lets Streamlit resolve imports from the backend `app` package when running a browser session.
 
-Choose **Processing History** and select the saved synthetic company review for its verdict. Open **Document Intelligence** for extracted evidence and source previews. Viewing saved evidence requires neither an upload nor cloud consent. Page 1 has a table and exact citation previews. Page 2 retains an unclassified visual region. **Evaluation** shows execution evidence. The independent evaluator still scores accuracy offline. **Ask AI** accepts follow-up questions about a selected indexed attachment after explicit Groq consent. It uses the committed revision and leaves the original verdict unchanged. Live follow-up inference awaits separate approval.
+See the [performance benchmark procedure](scripts/PERFORMANCE_BENCHMARK.md) for opt-in stage telemetry and the reproducible 254-page synthetic fixture.
+
+For a read-only local demo, set `DOCINTEL_FRONTEND_MODE=demo`, `DOCINTEL_DEMO_RUN_ID` and `DOCINTEL_DEMO_EMAIL_SHA256` in the Streamlit terminal before running the same command. Use the run ID and original EML hash from the approved saved synthetic intake receipt. Open the exact loopback URL above. The demo opens Home directly and only permits authenticated reads for that review. Use the authenticated `local` mode for uploads, resume and Ask AI. Do not put the demo behind a proxy or expose its port.
+
+For an interactive walkthrough on the trusted assessment laptop, set `$env:DOCINTEL_FRONTEND_MODE = 'trusted'` before the Streamlit launch under `SINAN\DocIntelRuntime`. Open exactly `http://127.0.0.1:8501`. This mode skips the terminal approval screen and gives the direct local browser the authorized workspace. It requires matching loopback Host and Origin headers, CORS and XSRF protection, and rejects forwarding headers and non-loopback connections. Keep the listener off proxies and tunnels. Upload and Ask AI still require explicit cloud consent, and attachments still go through the API scanner.
+
+Choose **Document History** and select a saved synthetic review. Search the displayed history page by email subject, attachment filename, status or run ID. Open **AI Analysis** for the verdict, extracted evidence and original source previews. Viewing saved evidence requires neither an upload nor cloud consent. **Evaluation** shows measured execution evidence and labels unmeasured values. Independent accuracy and regression results remain offline. **Ask AI** accepts follow-up questions about a selected indexed attachment after explicit Groq consent. It uses the committed revision and preserves the original verdict.
 
 Open **Claim evidence** below a finding for a cited original PDF page. Calculations have their own **Calculation operand evidence**, including original cells behind derived operands. The interface labels reconstructed values and generated charts separately. When the source page is verified but a precise outline is unavailable, it shows the unmarked page and explains the limitation. A figure-level outline identifies only the entire region.
 
 See [frontend deployment](frontend/DEPLOYMENT.md) for Community Cloud configuration, hosted authorization gates, and the follow-up integration contract. The sidebar API status check is also available directly at [FastAPI health](http://127.0.0.1:8000/health).
 
-Use **Process Email** only for an authorized new EML. Streamlit may stage a selected file locally. FastAPI intake starts only when you click **Process Email** with the consent checkbox selected. A new Groq call may consume quota or incur charges. If the API restarts, reopen the saved review from **Processing History** and resume only when needed. Committed verdicts are read back from PostgreSQL. A preview renders a bounded PNG from the verified original PDF and outlines the selected citation box. Page and document JSON retain raw evidence and limitations.
+Use **Process Email** only for an authorized new EML. Streamlit may stage a selected file locally. FastAPI intake starts only when you click **Process Email** with the consent checkbox selected. A new Groq call may consume quota or incur charges. If the API restarts, reopen the saved review from **Document History** and resume only when needed. Committed verdicts are read back from PostgreSQL. A preview renders a bounded PNG from the verified original PDF and outlines the selected citation box. Page and document JSON retain raw evidence and limitations.
 
 ## Authorized EML intake
 
-Set a private, random `INTAKE_API_KEY` in the local .env before opening intake. Keep both application services on loopback. Enter the same token in the Streamlit form. API clients send the original EML bytes to `POST /intake/eml` with a Bearer token, `Content-Type: message/rfc822`, and `X-EML-Filename` containing the percent-encoded EML basename. The API enforces the configured limits on actual received bytes and MIME contents. With no token configured, intake is closed.
+Set a private, random `INTAKE_API_KEY` in the local .env before opening intake. Keep both application services on loopback. Streamlit reads the credential server-side after local browser approval. API clients send the original EML bytes to `POST /intake/eml` with a Bearer token, `Content-Type: message/rfc822`, and `X-EML-Filename` containing the percent-encoded EML basename. The API enforces the configured limits on actual received bytes and MIME contents. With no token configured, intake is closed.
 
 The API returns HTTP 201 for a scan-cleared intake, 422 for an invalid EML, and 423 for a held run. A receipt includes run and attachment IDs, SHA-256 hashes, sizes, and scan results. Email text and user-provided attachment names stay in the private manifest. Bytes remain under a generated run directory in quarantine until all attachments have verified clean results. The application publishes the run by moving the completed directory to managed originals. Downstream callers use `open_clean_attachment`, which checks the published receipt and verifies the stored bytes before yielding a handle.
 
@@ -197,4 +260,23 @@ Keep `POSTGRES_PASSWORD` and `NEO4J_PASSWORD` in the private `.env`. The project
 docker compose --env-file .env --profile '*' config --quiet
 ```
 
-PostgreSQL with pgvector is the default service. ClamAV with FreshClam uses the `scanner` profile, and Neo4j Community uses the `graph` profile. Mappings bind only to loopback and use named volumes. PostgreSQL startup, pgvector extension activation, and Neo4j access remain deferred.
+PostgreSQL with pgvector is the default service. ClamAV with FreshClam uses the `scanner` profile, and Neo4j Community uses the `graph` profile. Mappings bind only to loopback and use named volumes.
+
+## Verification and performance evidence
+
+- **Frozen verified candidate (`a4bd976`)**: Previously reported 154 passed and 39 skipped tests on its recorded synthetic/offline scope, plus 130 live synthetic regression tests and 4/4 live synthetic follow-up checks.
+- **Submission candidate (`perf/instrumentation-and-benchmark`)**:
+  - **Verified offline suite**: `168 passed, 0 failed, 39 skipped` (`pytest -q`, including unit, security, frontend evidence, Streamlit WebSocket/entrypoint, performance instrumentation, and native-geometry routing tests; live DB/ClamAV/Groq/`STEP04_TEST_DATA` tests skipped).
+  - **Added capabilities**: Opt-in stage telemetry (`DOCINTEL_PERFORMANCE_TRACE=1` in `app/core/performance.py`), reproducible 254-page synthetic benchmark harness (`scripts/performance_benchmark.py`, `tests/fixture_generators/generate_scale_benchmark.py`), conservative native vector table/bar-chart geometry routing (`app/extraction/native_geometry.py`, `resolve_native_jobs`), updated 6-page UI with `trusted` and `demo` modes, and startup helper (`scripts/start_app.ps1`).
+  - **Measured synthetic baseline (prior baseline; unoptimized path)**: 20-page mixed document took 269.4 s for analysis and extraction (5.13 s analysis + 264.28 s extraction); CPU visual inference measured 35.40–46.47 s per job (5.52–5.70 s model load); query embedding measured 13.59 s (11.39 s in a later synthetic run); document embedding 17.80 s; reranking 55.21–85.95 s. Extrapolated document-stage estimate for 254 mixed pages is 72–92 minutes.
+  - **Pending / unverified**: Full-scale 254-page synthetic benchmark execution, persistent model workers, batched embeddings/reranking, the 5–15 minute end-to-end target, live Docker/ClamAV/PostgreSQL/Neo4j integration on this branch, and independent financial accuracy grading all remain pending.
+
+## Security controls and known limitations
+
+- **Fail-closed malware gate**: ClamAV/FreshClam scans all decoded MIME attachments and nested messages before parsing or rendering. Unsafe, encrypted, limit-exceeded, or unscannable inputs are held in quarantine without downstream access.
+- **Access & isolation**: Bearer token authentication is required on all intake, workflow, evidence, and Ask AI endpoints (`INTAKE_API_KEY`). `DOCINTEL_FRONTEND_MODE=trusted` is restricted to direct loopback access under `SINAN\DocIntelRuntime`; `hosted` mode requires OIDC and run-owner authorization; `demo` mode is strictly read-only for one explicitly configured synthetic run. Email/PDF content and model outputs are treated as untrusted data.
+- **Confidentiality & evaluation isolation**: `.env`, `assessment/`, `tests/references/`, `.venv*`, `.cache/`, `data/`, and `logs/` are excluded from Git and Docker build contexts. Independent reference material must never enter runtime inputs or external AI requests.
+- **Known limitations**:
+  - Full financial assessment accuracy has **not** been independently established or claimed. The registered financial EML completed malware-scanned intake (HTTP 201, verified hashes); downstream revision and verdict creation remain pending separate authorization and an independently frozen grading population.
+  - Cold FastAPI import (`app.main`) takes ~7 s on the local CPU environment; allow up to 15–30 s before polling `/health`.
+  - Unclassified visual regions and fine-grained chart bar/arrow-edge coordinates without independent native grounding remain explicitly flagged as partial/blocked or region-scoped.

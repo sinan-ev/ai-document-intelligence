@@ -1,0 +1,166 @@
+"""Opt-in local performance summaries. Only numeric metrics and fixed labels leave a span."""
+
+import json
+import logging
+import math
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+from threading import Event, Thread
+from time import perf_counter
+from uuid import uuid4
+
+STAGES = (
+    "intake", "security", "preprocessing", "extraction", "reconstruction", "chunking",
+    "storage", "indexing", "planning", "retrieval", "reasoning", "verification", "evaluation",
+)
+TRACE = ContextVar("performance_trace", default=None)
+CURRENT = ContextVar("performance_stage", default=0)
+
+
+def enabled():
+    return os.environ.get("DOCINTEL_PERFORMANCE_TRACE") == "1"
+
+
+def record(metric, value=1, *, stage=None):
+    trace = TRACE.get()
+    if trace is None or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return
+    number = CURRENT.get() if stage is None else stage
+    # 00 is shared infrastructure outside a specific stage. It is never attributed to a stage.
+    data = trace["stages"][f"{number:02d}"]["metrics"].setdefault(metric, {"count": 0, "sum": 0, "max": 0})
+    data["count"] += 1
+    data["sum"] += value
+    data["max"] = max(value, data["max"])
+
+
+@contextmanager
+def span(stage, metric):
+    if TRACE.get() is None:
+        yield
+        return
+    token = CURRENT.set(stage) if stage is not None else None
+    started = perf_counter()
+    try:
+        yield
+    except BaseException:
+        record(metric + "_errors")
+        raise
+    finally:
+        record(metric + "_ms", (perf_counter() - started) * 1000)
+        if token is not None:
+            CURRENT.reset(token)
+
+
+def measured(stage, metric):
+    def decorate(function):
+        @wraps(function)
+        def call(*args, **kwargs):
+            with span(stage, metric):
+                return function(*args, **kwargs)
+        return call
+    return decorate
+
+
+class TreeMemory:
+    """Sample summed RSS for the process and descendants, excluding external services."""
+
+    def __init__(self):
+        self.stop = Event()
+        self.peak = None
+        self.samples = 0
+        self.incomplete_samples = 0
+        self.thread = Thread(target=self.sample, daemon=True, name="performance-memory")
+
+    def sample(self):
+        import psutil
+
+        root = psutil.Process()
+        while not self.stop.is_set():
+            total = 0
+            incomplete = False
+            for process in (root, *root.children(recursive=True)):
+                try:
+                    total += process.memory_info().rss
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    incomplete = True
+            self.peak = max(self.peak or 0, total)
+            self.samples += 1
+            self.incomplete_samples += incomplete
+            self.stop.wait(.25)
+
+
+@contextmanager
+def trace_attempt(root, kind):
+    if not enabled() or TRACE.get() is not None:
+        yield
+        return
+    trace = {"version": 1, "kind": kind, "outcome": "returned",
+             "stages": {f"{index:02d}": {"name": name, "metrics": {}}
+                        for index, name in enumerate(("shared", *STAGES))}}
+    token = TRACE.set(trace)
+    memory = TreeMemory()
+    started = perf_counter()
+    memory.thread.start()
+    try:
+        yield
+    except BaseException:
+        trace["outcome"] = "raised"
+        raise
+    finally:
+        TRACE.reset(token)
+        trace["wall_ms"] = (perf_counter() - started) * 1000
+        memory.stop.set()
+        memory.thread.join(timeout=1)
+        trace["memory"] = {"peak_sampled_tree_rss_bytes": memory.peak, "samples": memory.samples,
+                           "incomplete_samples": memory.incomplete_samples}
+        publish(root, trace)
+
+
+def publish(root, trace):
+    from app.core.exceptions import StorageError
+    from app.storage.intake import check_path, write_artifact
+
+    try:
+        target = root / "performance"
+        check_path(target)
+        target.mkdir(parents=True, exist_ok=True)
+        draft = target / f"{uuid4().hex}.pending"
+        write_artifact(draft, [json.dumps(trace, allow_nan=False, separators=(",", ":")).encode()])
+        draft.replace(draft.with_suffix(".json"))
+    except (OSError, StorageError, ValueError):
+        logging.getLogger(__name__).warning("Performance summary could not be saved.")
+
+
+def instrument_database(engine):
+    """Capture query counts and timing without reading SQL, parameters or result rows."""
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def before(connection, cursor, statement, parameters, context, executemany):
+        if TRACE.get() is not None:
+            context.docintel_perf_start = perf_counter()
+            record("db_batch_statements" if executemany else "db_single_statements")
+
+    def finish(context):
+        started = getattr(context, "docintel_perf_start", None)
+        if started is not None:
+            record("db_execution_ms", (perf_counter() - started) * 1000)
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def after(connection, cursor, statement, parameters, context, executemany):
+        finish(context)
+
+    @event.listens_for(engine, "handle_error")
+    def failure(exception_context):
+        finish(exception_context.execution_context)
+        record("db_errors")
+
+    @event.listens_for(engine, "commit")
+    def commit(connection):
+        record("db_commit_attempts")
+
+    @event.listens_for(engine, "rollback")
+    def rollback(connection):
+        record("db_rollback_attempts")

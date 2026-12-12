@@ -49,8 +49,9 @@ def native_reader(document):
                                   hidden_layer=hidden)
                 reading["supporting"] = hidden
                 readings.append(reading)
+        drawings = page.get_drawings() if job.get("figure_boxes") or job.get("native_regions") else []
         if job.get("figure_boxes"):
-            for drawing in page.get_drawings()[:2000]:
+            for drawing in drawings[:2000]:
                 if drawing.get("fill") is None or len(drawing["items"]) != 1 or drawing["items"][0][0] != "re":
                     continue
                 box = drawing["rect"]
@@ -59,6 +60,10 @@ def native_reader(document):
                 ):
                     continue
                 readings.append(element("chart_or_figure", rectangle(box), None, "vector_bar_candidate"))
+        if job.get("native_regions"):
+            from app.extraction.native_geometry import native_regions
+
+            readings.extend(native_regions(page, job["native_regions"], readings, drawings))
         return readings
 
     return read

@@ -21,6 +21,7 @@ from app.core.config import load_settings
 from app.ingestion.service import IntakeService
 from app.main import create_app
 from app.schemas.intake import ScanResult, ScanVerdict
+from frontend.access import ApiSession, browser_is_direct_loopback
 
 
 FIXTURE = Path("tests/fixtures/synthetic/business_review.eml")
@@ -47,13 +48,106 @@ def open_ui(monkeypatch, settings):
 
 
 def test_browser_sign_out_clears_workspace_access(monkeypatch, settings):
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(
+        *a, **kw, transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"items": [], "more": False}),
+        ),
+    ))
     ui = open_ui(monkeypatch, settings)
     assert list(ui.sidebar.radio[0].options) == [
-        "Home", "Process Email", "Document Intelligence", "Ask AI", "Processing History", "Evaluation",
+        "Home", "Process Email", "AI Analysis", "Ask AI", "Document History", "Evaluation",
     ]
     next(item for item in ui.sidebar.button if item.label == "Sign out").click().run()
     assert not ui.sidebar.radio and not ui.get("file_uploader")
     assert any(item.value == "Approve this browser" for item in ui.subheader)
+
+
+@pytest.mark.parametrize("address,headers,ip,expected", [
+    ("127.0.0.1", {"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"}, None, True),
+    ("0.0.0.0", {"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"}, None, False),
+    ("127.0.0.1", {"Host": "example.test", "Origin": "https://example.test"}, None, False),
+    ("127.0.0.1", {"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501", "Forwarded": "for=test"},
+     None, False),
+    ("127.0.0.1", {"Host": "127.0.0.1:8501", "Origin": "https://example.test"}, None, False),
+    ("127.0.0.1", {"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"}, "192.0.2.1", False),
+])
+def test_demo_requires_direct_loopback(address, headers, ip, expected):
+    assert browser_is_direct_loopback(address, 8501, headers, remote_ip=ip, embedded=False) is expected
+
+
+def test_demo_opens_home_and_only_uses_authorized_synthetic_reads(monkeypatch, settings):
+    import streamlit as st
+
+    run = "00000000-0000-4000-8000-000000000001"
+    digest = "a" * 64
+    monkeypatch.setenv("DOCINTEL_FRONTEND_MODE", "demo")
+    monkeypatch.setenv("DOCINTEL_DEMO_RUN_ID", run)
+    monkeypatch.setenv("DOCINTEL_DEMO_EMAIL_SHA256", digest)
+    get_option = st.get_option
+    monkeypatch.setattr(st, "get_option", lambda name: "127.0.0.1" if name == "server.address" else get_option(name))
+    monkeypatch.setattr(st, "context", SimpleNamespace(
+        headers={"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"},
+        ip_address=None, is_embedded=False,
+    ))
+    monkeypatch.setattr("app.core.config.load_settings", lambda: settings)
+    calls = []
+    client = httpx.Client
+
+    def respond(request):
+        assert request.method == "GET" and request.headers["Authorization"] == f"Bearer {TOKEN}"
+        calls.append(request.url.path)
+        if request.url.path == f"/intake/{run}":
+            return httpx.Response(200, json={"run_id": run, "status": "accepted", "email": {"sha256": digest},
+                                             "email_metadata": {"subject": ["Synthetic review"]}, "attachments": []})
+        assert request.url.path == f"/workflow/{run}"
+        return httpx.Response(200, json={"verdict_id": "demo-verdict", "documents": []})
+
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
+    ui = AppTest.from_file(FRONTEND).run()
+    assert not ui.exception and not ui.error and ui.sidebar.radio[0].value == "Home"
+    assert not ui.code and not ui.text_input
+    assert any(metric.label == "Saved demo reviews" and metric.value == "1" for metric in ui.metric)
+    ui.sidebar.radio[0].set_value("Process Email").run()
+    assert not ui.get("file_uploader") and not ui.checkbox
+    ui.sidebar.radio[0].set_value("Ask AI").run()
+    assert not ui.exception and not ui.chat_input and not ui.checkbox
+    assert set(calls) == {f"/intake/{run}", f"/workflow/{run}"}
+    scoped = ApiSession(TOKEN, demo_run=run)
+    assert not scoped.permits("GET", "/intake/history")
+    assert not scoped.permits("GET", "/workflow/another-run")
+    assert not scoped.permits("POST", f"/workflow/{run}/questions")
+    monkeypatch.setenv("DOCINTEL_DEMO_EMAIL_SHA256", "b" * 64)
+    rejected = AppTest.from_file(FRONTEND).run()
+    assert not rejected.exception and not rejected.sidebar.radio
+    assert any("did not match" in error.value for error in rejected.error)
+
+
+def test_dashboard_metrics_and_attachment_search_use_authorized_receipts(monkeypatch, settings):
+    run = "00000000-0000-4000-8000-000000000001"
+    entry = {"run_id": run, "status": "held", "subject": "Daily review", "recorded_at": "2026-01-01T00:00:00Z"}
+    calls = []
+    client = httpx.Client
+
+    def respond(request):
+        assert request.method == "GET" and request.headers["Authorization"] == f"Bearer {TOKEN}"
+        calls.append(request.url.path)
+        if request.url.path == "/intake/history":
+            return httpx.Response(200, json={"items": [entry], "more": False})
+        assert request.url.path == f"/intake/{run}"
+        return httpx.Response(200, json={"run_id": run, "status": "held", "attachments": [
+            {"display_name": "records.pdf", "scan": {"verdict": "infected"}},
+        ]})
+
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
+    ui = open_ui(monkeypatch, settings)
+    assert {m.label: m.value for m in ui.metric} == {"Saved intakes": "1", "Scan cleared": "0", "Quarantined": "1"}
+    ui.sidebar.radio[0].set_value("Document History").run()
+    ui.text_input[0].set_value("records.pdf")
+    next(button for button in ui.button if button.label == "Search this page").click().run()
+    assert not ui.exception and any("1 matching" in c.value for c in ui.caption)
+    assert any("records.pdf" in text.value for text in ui.text)
+    assert set(calls) == {"/intake/history", f"/intake/{run}"}
 
 
 def test_hosted_mode_fails_closed_without_run_authorization(monkeypatch):
@@ -82,7 +176,8 @@ def test_hosted_mode_fails_closed_without_run_authorization(monkeypatch):
     assert seen == [("GET", "api.example.test", "/v1/session")]
 
 
-def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings):
+@pytest.mark.parametrize("mode", ["local", "trusted"])
+def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings, mode):
     original = FIXTURE.read_bytes()
     upload = BytesIO(original)
     upload.name, upload.size = FIXTURE.name, len(original)
@@ -92,6 +187,8 @@ def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings):
     def respond(request):
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         seen.append((request.method, request.url.path))
+        if request.url.path == "/intake/history":
+            return httpx.Response(200, json={"items": [], "more": False})
         if request.url.path == "/intake/eml":
             assert request.read() == original
             assert request.headers["Content-Type"] == "message/rfc822"
@@ -106,7 +203,29 @@ def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings):
     client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
     monkeypatch.setattr("streamlit.file_uploader", lambda *a, **kw: upload)
-    ui = open_ui(monkeypatch, settings)
+    if mode == "local":
+        ui = open_ui(monkeypatch, settings)
+    else:
+        import streamlit as st
+
+        monkeypatch.setenv("DOCINTEL_FRONTEND_MODE", "trusted")
+        get_option = st.get_option
+        monkeypatch.setattr(st, "get_option", lambda name: "127.0.0.1" if name == "server.address" else get_option(name))
+        origin = {"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"}
+        monkeypatch.setattr(st, "context", SimpleNamespace(headers=origin, ip_address=None, is_embedded=False))
+        monkeypatch.setattr("app.core.config.load_settings", lambda: settings)
+        monkeypatch.setattr("frontend.access.is_restricted_windows_runtime", lambda: False)
+        denied = AppTest.from_file(FRONTEND).run()
+        assert not denied.sidebar.radio and not seen
+        monkeypatch.setattr("frontend.access.is_restricted_windows_runtime", lambda: True)
+        origin["Origin"] = "http://untrusted.example"
+        denied = AppTest.from_file(FRONTEND).run()
+        assert not denied.sidebar.radio and not seen
+        origin["Origin"] = "http://127.0.0.1:8501"
+        ui = AppTest.from_file(FRONTEND).run()
+        assert not ui.exception and not ui.code and ui.sidebar.radio[0].value == "Home"
+    assert seen == [("GET", "/intake/history")]
+    seen.clear()
     ui.sidebar.radio[0].set_value("Process Email").run()
     assert seen == []
     next(item for item in ui.button if item.label == "Process Email").click().run()
@@ -263,7 +382,8 @@ def test_saved_synthetic_api_and_streamlit_replay(monkeypatch, settings):
 
         monkeypatch.setattr(httpx, "Client", frontend_client)
         ui = open_ui(monkeypatch, settings)
-        ui.sidebar.radio[0].set_value("Processing History").run()
+        ui.session_state["active_review"] = run
+        ui.sidebar.radio[0].set_value("Document History").run()
         assert not ui.exception and not ui.error
         assert not ui.checkbox and not ui.get("file_uploader")
         assert {"Intake and scan", "Business verdict", "Autonomous answers"} <= {item.value for item in ui.subheader}
@@ -275,7 +395,7 @@ def test_saved_synthetic_api_and_streamlit_replay(monkeypatch, settings):
         next(item for item in ui.button if item.label == "Preview original evidence").click().run()
         assert not ui.exception and previews[-2:] == [("citation", 200), ("preview", 200)], (
             previews, [item.value for item in ui.warning])
-        ui.sidebar.radio[0].set_value("Document Intelligence").run()
+        ui.sidebar.radio[0].set_value("AI Analysis").run()
         assert not ui.exception and not ui.error
         assert any("2 of 2 physical pages" in item.value for item in ui.text)
         assert any("Reconstructed table" in item.value for item in ui.markdown)

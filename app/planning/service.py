@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import PipelineError
 from app.core.logging import Event, Stage
+from app.core.performance import measured, record
 from app.reconstruction.document import email_units
 from app.schemas.intake import IntakeManifest
 from app.storage.document import digest
@@ -158,6 +159,7 @@ def commit_plan(engine, result):
     return read_plan(engine, result["revision_id"], result["plan_id"])
 
 
+@measured(9, "stage")
 def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
     if not cloud_authorized:
         raise PlanningError("cloud_processing_not_authorized")
@@ -279,6 +281,8 @@ def structured_call(settings, revision_id, stage, request, accept, *, attempts=N
         raise PlanningError(f"groq_{audit['outcome']}") from None
     finally:
         audit.setdefault("duration_ms", round((perf_counter() - started) * 1000, 2))
+        record("provider_call_ms", audit["duration_ms"])
+        record("provider_total_tokens", (audit.get("usage") or {}).get("total_tokens"))
         if not completed and audit["outcome"] == "complete":
             audit["outcome"] = "invalid_or_uncommitted_result"
         if attempts is not None:

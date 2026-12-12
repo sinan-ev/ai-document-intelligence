@@ -49,6 +49,7 @@ def main():
         return 2
     outputs = {}
     verified = set()
+    metrics = dict(inference_ms=0, image_decode_ms=0, image_verify_ms=0, ocr_calls=0, vision_calls=0)
     with ExitStack() as stack:
         from app.extraction.visual_vl import VisualInitializationError
 
@@ -72,20 +73,34 @@ def main():
                 if reader is None:
                     result["error"] = init_error
                 elif request["tool"] == "PyMuPDF":
+                    then = perf_counter()
                     result["elements"] = reader(job)
+                    metrics["inference_ms"] += (perf_counter()-then)*1000
                 else:
                     artifact = job["artifact"]
                     if artifact["name"] not in verified:
+                        then = perf_counter()
                         if sha256(Path(artifact["name"]).read_bytes()).hexdigest() != artifact["sha256"]:
                             raise ValueError("Image integrity failed")
                         verified.add(artifact["name"])
+                        metrics["image_verify_ms"] += (perf_counter()-then)*1000
+                    then = perf_counter()
                     image, mapping = adapters.image_scope(job)
+                    metrics["image_decode_ms"] += (perf_counter()-then)*1000
                     if request["tool"] in {"PaddleOCR", "Tesseract"}:
                         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                         if int(gray.max()) - int(gray.min()) <= 5:
                             result["status"] = "blank"
                     if result["status"] != "blank":
-                        result["elements"] = reader(image, job if request["tool"] == "PaddleOCR-VL" else mapping)
+                        then = perf_counter()
+                        try:
+                            if request["tool"] == "PaddleOCR-VL":
+                                result["elements"] = reader(image, job, metrics)
+                            else:
+                                metrics["ocr_calls"] += 1
+                                result["elements"] = reader(image, mapping)
+                        finally:
+                            metrics["inference_ms"] += (perf_counter()-then)*1000
                 if reader is not None and result["status"] != "blank":
                     result["status"] = "extracted" if result["elements"] else "empty"
             except Exception:
@@ -95,7 +110,7 @@ def main():
     own_peak = getattr(psutil.Process().memory_info(), "peak_wset", None)
     peaks = [source.get("attributes", {}).get("worker_peak_bytes") for result in outputs.values()
              for source in result["elements"]]
-    summary = dict(results=outputs, initialization_ms=init_ms, version=build,
+    summary = dict(results=outputs, initialization_ms=init_ms, version=build, performance=metrics,
                    peak_working_set_bytes=max((v for v in [own_peak, *peaks] if v is not None), default=None))
     with Path("worker-result.json").open("x", encoding="utf-8") as output:
         json.dump(summary, output, ensure_ascii=False, allow_nan=False)

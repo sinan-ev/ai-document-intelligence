@@ -103,7 +103,7 @@ def open_reader(root, stack):
             "visual_engine_exited" if proc.poll() is not None else "visual_engine_not_ready"
         )
 
-    def read(image, job):
+    def read(image, job, metrics=None):
         h, w = image.shape[:2]
         if max(h, w) > 960:
             factor = 960/max(h, w)
@@ -114,6 +114,8 @@ def open_reader(root, stack):
         data_url = "data:image/png;base64," + base64.b64encode(encoded).decode("ascii")
 
         def infer(prompt):
+            if metrics is not None:
+                metrics["vision_calls"] += 1
             content = [{"type": "image_url", "image_url": {"url": data_url}}, {"type": "text", "text": prompt}]
             query = {"messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": 384}
             with local.open(Request(origin + "/v1/chat/completions", headers=headers,

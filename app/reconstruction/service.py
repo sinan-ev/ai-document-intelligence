@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
+from app.core.performance import measured, record
 from app.extraction.service import PdfExtractionService, choose_artifact, extraction_revision, run_jobs
 from app.preprocessing.service import (
     MAX_MANIFEST_BYTES, PdfAnalysisService, analysis_request, analysis_revision,
@@ -97,6 +98,7 @@ class PreparedDocumentService:
     def __init__(self, settings):
         self.settings = settings
 
+    @measured(5, "stage")
     def reconstruct(self, run_id, document_id, options=None):
         settings = self.settings
         extraction = PdfExtractionService(settings).extract(run_id, document_id, options)
@@ -125,6 +127,8 @@ class PreparedDocumentService:
         with intake_lock(root / f"{revision}.lock"):
             check_path(published)
             exists = published.exists()
+            if exists:
+                record("checkpoint_hits")
             if exists:
                 result = checked_model(published, Reconstruction)
             else:
@@ -157,6 +161,7 @@ class PreparedDocumentService:
                 break
         if not work:
             return {}
+        record("selective_recheck_jobs", len(work))
         with intake_lock(self.settings.processed_dir / "pdf-analysis/.worker.lock"):
             with TemporaryDirectory(prefix=".review-", dir=root) as temporary:
                 stage = Path(temporary)
@@ -170,6 +175,7 @@ class PreparedDocumentService:
                       "attempt": attempt.model_dump(mode="json")}
                 for key, (attempt, readings) in done.items()}
 
+    @measured(6, "stage")
     def chunks(self, run_id, document_id, options=None, budget=512):
         if not 64 <= budget <= 8192:
             raise ValueError("Chunk budget outside BGE-M3 limits")
@@ -183,6 +189,7 @@ class PreparedDocumentService:
         with intake_lock(root / f"{revision}.lock"):
             check_path(published)
             if published.exists():
+                record("checkpoint_hits")
                 result = checked_model(published, ChunkReceipt)
                 self.verify_chunks(result, reconstruction, reconstruction_hash, budget)
                 return result
@@ -213,6 +220,7 @@ class PreparedDocumentService:
             raise StorageError("Chunk receipt does not reconcile") from None
 
 
+@measured(6, "worker_wall")
 def chunk_in_worker(stage, reconstruction, reconstruction_hash, budget):
     venv = PROJECT_ROOT / ".venv-docling"
     interpreter = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -230,6 +238,7 @@ def chunk_in_worker(stage, reconstruction, reconstruction_hash, budget):
     if len(request) > MAX_MANIFEST_BYTES:
         raise ExtractionError("chunk_input_limit")
     script = PROJECT_ROOT / "app/chunking/document_worker.py"
+    record("worker_launch_attempts")
     try:
         completed = subprocess.run([str(interpreter), "-I", str(script)], input=request, cwd=stage,
                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -237,6 +246,9 @@ def chunk_in_worker(stage, reconstruction, reconstruction_hash, budget):
         if completed.returncode:
             raise ExtractionError("chunk_worker_failed")
         output = json.loads(read_result(stage / "chunks.json"))
+        metrics = output.pop("performance", {})
+        record("chunk_tokenizer_init_ms", metrics.get("tokenizer_init_ms"))
+        record("chunk_partition_ms", metrics.get("partition_ms"))
         output["failures"].extend(dict(source_id=key, reason=reason) for key, reason in withheld.items())
         return output
     except subprocess.TimeoutExpired:

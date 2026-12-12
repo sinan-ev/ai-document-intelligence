@@ -4,6 +4,7 @@ from neo4j import GraphDatabase
 from sqlalchemy import select
 
 from app.core.exceptions import IndexingError
+from app.core.performance import measured, record
 from app.indexing.vector_index import mark_job
 from app.storage.document import digest
 from app.storage.schema_v1 import jobs, links, records
@@ -39,6 +40,7 @@ def graph_snapshot(engine, revision_id):
 
 def project(tx, revision_id, nodes, edges):
     for start in range(0, len(nodes), 300):
+        record("graph_write_batches")
         tx.run("""
             UNWIND $rows AS row
             MERGE (n:DIEntity {key: row.key})
@@ -46,6 +48,7 @@ def project(tx, revision_id, nodes, edges):
                 n.page = row.page, n.fingerprint = row.fingerprint
         """, rows=nodes[start:start+300], revision=revision_id).consume()
     for start in range(0, len(edges), 300):
+        record("graph_write_batches")
         tx.run("""
             UNWIND $rows AS row
             MATCH (a:DIEntity {key: row.source}), (b:DIEntity {key: row.target})
@@ -54,6 +57,7 @@ def project(tx, revision_id, nodes, edges):
         """, rows=edges[start:start+300], revision=revision_id).consume()
 
 
+@measured(None, "graph_readback")
 def reconcile(tx, revision_id, nodes, edges):
     actual_nodes = tx.run("""
         MATCH (n:DIEntity {revision: $revision})
@@ -68,6 +72,7 @@ def reconcile(tx, revision_id, nodes, edges):
     return {"nodes": len(nodes), "edges": len(edges), "complete": True}
 
 
+@measured(8, "graph_projection")
 def sync_graph(engine, settings, revision_id):
     nodes, edges = graph_snapshot(engine, revision_id)
     if not nodes:

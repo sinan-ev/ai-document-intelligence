@@ -7,6 +7,7 @@ from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.exceptions import IndexingError, SecurityError, StorageError
+from app.core.performance import measured, record, trace_attempt
 from app.generation.verdict import citation, reason, with_comparison_margins
 from app.indexing.graph import sync_graph
 from app.indexing.vector_index import index_revision
@@ -69,6 +70,7 @@ def read_verdict(engine, run_id, *, request_key=None, verdict_id=None):
     return {"verdict_id": row.id, **row.payload}
 
 
+@measured(12, "commit_verdict")
 def commit_verdict(engine, run_id, request_key, plan, payload):
     identifier = verdict_digest(payload)
     with engine.begin() as db:
@@ -82,19 +84,25 @@ def commit_verdict(engine, run_id, request_key, plan, payload):
     return read_verdict(engine, run_id, request_key=request_key)
 
 
+@measured(9, "plan_lookup")
 def existing_plan(engine, revision):
     with engine.connect() as db:
         plan_id = db.scalar(select(plans.c.id).where(plans.c.revision_id == revision)
                             .order_by(plans.c.created_at.desc(), plans.c.id.desc()).limit(1))
-    return read_plan(engine, revision, plan_id) if plan_id else None
+    if plan_id:
+        record("checkpoint_hits")
+        return read_plan(engine, revision, plan_id)
+    return None
 
 
+@measured(10, "stage")
 def retrieve_checkpoint(engine, settings, revision, plan):
     root = settings.processed_dir / "verdict-retrieval"
     root.mkdir(parents=True, exist_ok=True)
     key = digest(["retrieval-v1", revision, plan["plan_id"]])
     folder = root / key
     if folder.exists():
+        record("checkpoint_hits")
         return read_checkpoint(folder, key, revision)
     result = retrieve_plan(engine, settings, revision, plan["plan"])
     if (result["reranker_status"] in {"complete", "no_candidates"}
@@ -182,7 +190,7 @@ def execute_workflow(engine, settings, receipt, *, cloud_authorized=False, progr
     run_id = receipt.run_id
     work = settings.processed_dir
     work.mkdir(parents=True, exist_ok=True)
-    with intake_lock(work / ".verdict-worker.lock"):
+    with trace_attempt(work, "workflow"), intake_lock(work / ".verdict-worker.lock"):
         return _execute(engine, settings, receipt, run_id, started, cloud_authorized, progress or (lambda stage: None))
 
 

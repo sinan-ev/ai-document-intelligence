@@ -12,6 +12,7 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from app.core.exceptions import SecurityError, StorageError
+from app.core.performance import measured, record, span
 from app.schemas.intake import Attachment, Integrity, IntakeManifest, IntakeStatus, ScanVerdict
 
 CHUNK_SIZE = 64 * 1024
@@ -39,6 +40,7 @@ def intake_lock(path: Path):
         yield
 
 
+@measured(None, "artifact_write_and_verify")
 def write_artifact(path: Path, blocks: Iterable[bytes]) -> Integrity:
     check_path(path)
     digest = sha256()
@@ -51,6 +53,7 @@ def write_artifact(path: Path, blocks: Iterable[bytes]) -> Integrity:
             size += len(block)
         output.flush()
         os.fsync(output.fileno())
+    record("artifact_write_bytes", size)
     integrity = Integrity(sha256=digest.hexdigest(), size_bytes=size)
     with verified_artifact(path, integrity):
         pass
@@ -61,14 +64,16 @@ def write_artifact(path: Path, blocks: Iterable[bytes]) -> Integrity:
 def verified_artifact(path: Path, integrity: Integrity) -> Iterator[BinaryIO]:
     check_path(path)
     with path.open("rb") as source:
-        if os.fstat(source.fileno()).st_size != integrity.size_bytes:
-            raise SecurityError("Artifact size differs from its receipt")
-        digest = sha256()
-        while block := source.read(CHUNK_SIZE):
-            digest.update(block)
-        if digest.hexdigest() != integrity.sha256:
-            raise SecurityError("Artifact digest differs from its receipt")
-        source.seek(0)
+        with span(None, "artifact_read_and_verify"):
+            if os.fstat(source.fileno()).st_size != integrity.size_bytes:
+                raise SecurityError("Artifact size differs from its receipt")
+            digest = sha256()
+            while block := source.read(CHUNK_SIZE):
+                digest.update(block)
+            record("artifact_verified_bytes", integrity.size_bytes)
+            if digest.hexdigest() != integrity.sha256:
+                raise SecurityError("Artifact digest differs from its receipt")
+            source.seek(0)
         yield source
 
 

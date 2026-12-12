@@ -13,6 +13,7 @@ from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 from app.core.config import Settings
 from app.core.exceptions import SecurityError, StorageError
 from app.core.logging import Event, Stage, log_event
+from app.core.performance import measured, record, trace_attempt
 from app.ingestion.eml import InvalidEmail, parse_into, valid_filename
 from app.ingestion.file_types import mime_detector
 from app.schemas.intake import (
@@ -40,6 +41,11 @@ class IntakeService:
         return root
 
     def ingest(self, source: BinaryIO, filename: str) -> IntakeReceipt:
+        with trace_attempt(self.settings.processed_dir, "intake"):
+            return self._ingest(source, filename)
+
+    @measured(1, "stage")
+    def _ingest(self, source: BinaryIO, filename: str) -> IntakeReceipt:
         if not valid_filename(filename) or not filename.lower().endswith(".eml"):
             raise InvalidEmail("unsafe_eml_filename")
         start = monotonic()
@@ -61,6 +67,7 @@ class IntakeService:
         try:
             existing = self.status(run_id)
             if existing is not None:
+                record("checkpoint_hits")
                 if existing.email != expected:
                     raise SecurityError("Intake receipt digest mismatch")
                 return existing
@@ -213,6 +220,7 @@ class IntakeService:
             manifest.status = IntakeStatus.REJECTED
             manifest.reason = "malformed_eml"
 
+    @measured(2, "stage")
     def _scan(self, run: Path, manifest: IntakeManifest) -> None:
         if not manifest.attachments:
             manifest.reason = "no_attachments"

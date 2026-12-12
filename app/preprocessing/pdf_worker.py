@@ -190,12 +190,14 @@ class RenderFailure(Exception):
 
 
 class Images:
-    def __init__(self, root, options):
+    def __init__(self, root, options, metrics=None):
         self.root = root
         self.options = options
         self.total = 0
+        self.metrics = metrics
 
     def save(self, name, pixels, mapping, operations):
+        started = perf_counter() if self.metrics is not None else None
         ok, encoded = cv2.imencode(".png", pixels)
         if not ok:
             raise RenderFailure
@@ -203,11 +205,18 @@ class Images:
         if self.total + len(data) > self.options.max_artifact_bytes:
             raise RenderBudgetError
         self.total += len(data)
+        if self.metrics is not None:
+            self.metrics["png_encode_ms"] += (perf_counter()-started)*1000
+            started = perf_counter()
         with (self.root / name).open("xb") as output:
             if output.write(data) != len(data):
                 raise RenderFailure
             output.flush()
             os.fsync(output.fileno())
+        if self.metrics is not None:
+            self.metrics["png_write_ms"] += (perf_counter()-started)*1000
+            self.metrics["png_write_bytes"] += len(data)
+            self.metrics["png_artifacts"] += 1
         height, width = pixels.shape[:2]
         return dict(name=name, width=width, height=height, size_bytes=len(data), sha256=sha256(data).hexdigest(),
                     source_to_image=matrix_tuple(mapping), image_to_source=invert(mapping),
@@ -380,13 +389,13 @@ def analyze_page(page, row, images, options):
     row["plan"] = plan(route, sparse=chars < options.min_native_chars)
 
 
-def analyze(source, request, root):
+def analyze(source, request, root, metrics=None):
     started = perf_counter()
     options = AnalysisOptions.model_validate(request["options"])
     report = dict(run_id=request["run_id"], document_id=request["document_id"], sha256=request["sha256"],
                   status="failed", options=options, pages=[])
     document_id = request["document_id"].replace("-", "")
-    images = Images(root, options)
+    images = Images(root, options, metrics)
     try:
         document = fitz.open(stream=source, filetype="pdf")
     except (RuntimeError, ValueError):
@@ -443,8 +452,16 @@ def main():
     source = (root / "source.pdf").read_bytes()
     if sha256(source).hexdigest() != request["sha256"]:
         return 2
-    result = analyze(source, request, root)
+    import os
+    metrics = (dict(png_encode_ms=0, png_write_ms=0, png_write_bytes=0, png_artifacts=0)
+               if os.environ.get("DOCINTEL_PERFORMANCE_TRACE") == "1" else None)
+    result = analyze(source, request, root, metrics)
     (root / "worker.json").write_text(result.model_dump_json(), encoding="utf-8")
+    if metrics is not None:
+        try:
+            (root / "worker-performance.json").write_text(json.dumps(metrics), encoding="ascii")
+        except OSError:
+            pass
     return 0
 
 

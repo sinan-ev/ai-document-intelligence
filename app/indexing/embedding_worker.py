@@ -23,6 +23,7 @@ def main():
     root = Path(request["model"])
     if root.name != REVISION:
         raise ValueError("Incorrect model revision")
+    started = perf_counter()
     for name in FILES:
         verify(name, (root / name).read_bytes())
     for name, (size, fingerprint) in WEIGHTS.items():
@@ -30,6 +31,7 @@ def main():
         with path.open("rb") as asset:
             if path.stat().st_size != size or hashlib.file_digest(asset, "sha256").hexdigest() != fingerprint:
                 raise ValueError("BGE-M3 asset verification failed")
+    asset_verify_ms = (perf_counter() - started) * 1000
     torch.set_num_threads(2)
     torch.set_num_interop_threads(1)
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
@@ -42,10 +44,15 @@ def main():
         lengths.append(len(encoded))
     started = perf_counter()
     model = BGEM3FlagModel(str(root), devices="cpu", use_fp16=False, normalize_embeddings=True)
-    vectors = model.encode([row["body"] for row in rows], batch_size=2, max_length=max(lengths),
+    initialized = perf_counter()
+    batch_size = 2
+    vectors = model.encode([row["body"] for row in rows], batch_size=batch_size, max_length=max(lengths),
                            return_dense=True, return_sparse=False, return_colbert_vecs=False)
     response = {
         "model_revision": REVISION, "duration_ms": (perf_counter()-started)*1000,
+        "performance": {"model_init_ms": (initialized-started)*1000, "inference_ms": (perf_counter()-initialized)*1000,
+                        "batches": (len(rows)+batch_size-1)//batch_size, "items": len(rows),
+                        "asset_verify_ms": asset_verify_ms},
         "peak_working_set_bytes": getattr(psutil.Process().memory_info(), "peak_wset", None),
         "vectors": [dict(id=row["id"], value=vector.tolist()) for row, vector in zip(rows, vectors["dense_vecs"], strict=True)],
     }

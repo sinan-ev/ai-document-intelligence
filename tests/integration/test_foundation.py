@@ -25,6 +25,6 @@ def test_streamlit_fails_closed_without_explicit_loopback():
     page = AppTest.from_file(str(PROJECT_ROOT / "frontend" / "streamlit_app.py")).run()
 
     assert not page.exception
-    assert page.title[0].value == "Autonomous Business Document Intelligence System"
+    assert page.title[0].value == "AI Document Intelligence"
     assert not page.get("file_uploader") and not page.text_input
     assert any("private loopback" in item.value for item in page.error)

@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
+from app.core.performance import TRACE, measured, record, span
 from app.preprocessing.service import (
     PdfAnalysisService, analysis_request, analysis_revision, read_checked_manifest, read_result, stage_manifest,
 )
@@ -26,7 +27,7 @@ from app.schemas.pdf_analysis import AnalysisOptions
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 5
+EXTRACTION_REVISION = 6
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -95,6 +96,7 @@ def run_visual_process(command, env, stage, request, timeout):
         return process.returncode
 
 
+@measured(None, "worker_wall")
 def run_extraction_worker(tool, stage, jobs, source_hash, timeout):
     worker, cache = ENGINE_LOCATIONS[tool]
     venv = PROJECT_ROOT / f".venv-{worker}"
@@ -112,6 +114,7 @@ def run_extraction_worker(tool, stage, jobs, source_hash, timeout):
         env["PATH"] = os.pathsep.join((str(executable.parent), str(Path(env["SystemRoot"]) / "System32")))
     request = dict(version=1, tool=tool, cache=str(cache), jobs=jobs, sha256=source_hash)
     output = stage / "worker-result.json"
+    record("worker_launch_attempts")
     try:
         command = [str(executable), "-I", str(Path(__file__).with_name("pdf_worker.py"))]
         payload = json.dumps(request).encode()
@@ -143,7 +146,14 @@ def run_jobs(stage, pending, source_hash, timeout):
             batch = jobs[start:start+batch_size]
             by_key = {job["key"]: job for job in batch}
             try:
-                outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
+                record("worker_batch_items", len(batch))
+                with span(None, "engine_batch"):
+                    outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
+                if TRACE.get() is not None:
+                    record(f"{tool}_init_ms", outcome.get("initialization_ms"))
+                    metrics = outcome.get("performance") or {}
+                    for key in ("inference_ms", "image_decode_ms", "image_verify_ms", "ocr_calls", "vision_calls"):
+                        record(f"{tool}_{key}", metrics.get(key))
                 validated = {}
                 for key, item in outcome["results"].items():
                     job = by_key[key]
@@ -182,8 +192,14 @@ def plan_jobs(analysis, *, enable_visual=False):
                 region_id=page.page_id, bbox=page.source_box, planned_tool="PyMuPDF",
                 status="failed", reason="native_text_pending",
             )
+            figures = [r for r in page.regions if r.kind in {"chart_or_figure", "image", "unknown"}]
+            native_regions = [dict(id=r.region_id, bbox=r.bbox, kind=r.kind) for r in page.regions
+                              if page.content == "native_text" and (
+                                  r.kind == "table" and "intersecting_vector_grid_candidate" in r.uncertainty
+                                  or r.kind == "chart_or_figure" and len(figures) == 1)]
             pending["PyMuPDF"].append(dict(key=page.page_id, region=page.page_id, page_number=page.page_number,
-                                           figure_boxes=[r.bbox for r in page.regions if r.kind == "chart_or_figure"]))
+                                           figure_boxes=[r.bbox for r in figures if r.kind == "chart_or_figure"],
+                                           native_regions=native_regions))
         table_scopes = {}
         for region in page.regions:
             if region.kind == "table":
@@ -457,10 +473,46 @@ def finish_pages(analysis, pages):
     return finished
 
 
+def resolve_native_jobs(stage, jobs, records, source_hash, timeout):
+    """Run verified native readings first and keep every unproven model job."""
+    native_jobs = {"PyMuPDF": jobs.pop("PyMuPDF")} if jobs.get("PyMuPDF") else {}
+    if not native_jobs:
+        return
+    readings = run_jobs(stage, native_jobs, source_hash, timeout)
+    materialize(readings, records, native_jobs)
+    satisfied = set()
+    for job in native_jobs["PyMuPDF"]:
+        page = records[job["region"]]
+        permitted = {r["id"]: r["kind"] for r in job["native_regions"]}
+        for candidate in page.elements.copy():
+            target = candidate.attributes.get("native_region_id")
+            if target is None:
+                continue
+            page.elements.remove(candidate)
+            if target not in permitted or target in satisfied or permitted[target] != candidate.kind:
+                continue
+            if candidate.kind == "chart_or_figure":
+                corroborate_visual_text(candidate, page.elements, page.region_id)
+                if not candidate.attributes.get("verified_bar_rows"):
+                    continue
+            elif table_geometry_error(candidate.model_dump()):
+                continue
+            region = records[target]
+            region.elements.append(candidate)
+            region.attempts.append(page.attempts[-1].model_copy(update={"scope_id": target, "scope_bbox": region.bbox}))
+            region.planned_tool = "PyMuPDF"
+            region.status, region.reason = "extracted", "verified_native_geometry"
+            satisfied.add(target)
+    for tool, items in jobs.items():
+        jobs[tool] = [job for job in items if job["region"] not in satisfied]
+        record("native_jobs_avoided", len(items)-len(jobs[tool]))
+
+
 class PdfExtractionService:
     def __init__(self, settings: Settings):
         self.settings = settings
 
+    @measured(4, "stage")
     def extract(self, run_id: UUID, document_id: UUID, options: AnalysisOptions | None = None) -> ExtractedPdf:
         started = perf_counter()
         settings = self.settings
@@ -484,6 +536,7 @@ class PdfExtractionService:
             with intake_lock(root / f"{revision}.lock"):
                 check_path(published)
                 if published.exists():
+                    record("checkpoint_hits")
                     try:
                         result = ExtractedPdf.model_validate_json(read_checked_manifest(published))
                     except ValidationError:
@@ -499,6 +552,8 @@ class PdfExtractionService:
                         if write_artifact(stage / "source.pdf", iter(lambda: source.read(CHUNK_SIZE), b"")) != receipt.integrity:
                             raise SecurityError("PDF changed after scan verification")
                         pages, jobs = plan_jobs(analysis, enable_visual=settings.paddle_vl_enabled)
+                        records = {key: value for page in pages.values() for key, value in page.items()}
+                        resolve_native_jobs(stage, jobs, records, analysis.sha256, settings.pdf_extraction_timeout_seconds)
                         staged = set()
                         for group in jobs.values():
                             for job in group:
@@ -511,10 +566,10 @@ class PdfExtractionService:
                                     if write_artifact(stage / name, iter(lambda: handle.read(CHUNK_SIZE), b"")) != integrity:
                                         raise SecurityError("Analysis image changed while staging")
                                 staged.add(name)
-                        records = {key: value for page in pages.values() for key, value in page.items()}
                         results = run_jobs(stage, jobs, analysis.sha256, settings.pdf_extraction_timeout_seconds)
                         retry = materialize(results, records, jobs)
                         if retry:
+                            record("fallback_jobs", sum(len(group) for group in retry.values()))
                             alternates = run_jobs(stage, retry, analysis.sha256, settings.pdf_extraction_timeout_seconds)
                             materialize(alternates, records, retry, fallback=True)
                         completed = finish_pages(analysis, pages)

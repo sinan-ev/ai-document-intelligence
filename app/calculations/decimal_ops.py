@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, Inexact, localcontext
 from typing import Literal
+from app.core.performance import measured
 
 Operation = Literal["sum", "mean", "difference", "absolute_change", "percent_change",
                     "ratio", "share_percent", "compare", "percentage_point_difference"]
@@ -56,6 +57,7 @@ def period_key(period):
     return int(years[0]) if len(years) == 1 else None
 
 
+@measured(11, "decimal_calculation")
 def calculate(operation: Operation, operands: list[Operand], *, annual=False):
     if not 2 <= len(operands) <= 32 or (operation not in {"sum", "mean"} and len(operands) != 2):
         raise VerificationError("operation_arity")

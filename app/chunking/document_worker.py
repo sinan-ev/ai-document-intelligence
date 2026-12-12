@@ -138,10 +138,14 @@ def main():
     tokenizer_root = Path(request["tokenizer_root"])
     for name in FILES:
         verify(name, (tokenizer_root / name).read_bytes())
+    started = perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_root, local_files_only=True, use_fast=True, trust_remote_code=False)
     if not tokenizer.is_fast or tokenizer.model_max_length < request["token_budget"]:
         raise ValueError("Tokenizer cannot verify the requested budget")
+    init_ms = (perf_counter() - started) * 1000
+    started = perf_counter()
     output = partition(request["units"], request["token_budget"], tokenizer, request["reconstruction_sha256"])
+    output["performance"] = dict(tokenizer_init_ms=init_ms, partition_ms=(perf_counter() - started) * 1000)
     Path("chunks.json").write_text(json.dumps(output, ensure_ascii=False, allow_nan=False), encoding="utf-8")
 
 

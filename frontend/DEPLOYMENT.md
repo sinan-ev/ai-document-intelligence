@@ -2,6 +2,8 @@
 
 The local assessment launch remains in the [README](../README.md). Hosted mode needs only the frontend, a configured OIDC provider and an approved HTTPS FastAPI origin. The Windows worker environments, private configuration, Groq key, model weights, databases and evaluator files belong to their existing separate runtimes.
 
+The read-only `demo` mode is reserved for direct loopback access to one approved saved synthetic review. The interactive `trusted` mode is restricted to the dedicated Windows runtime and a direct loopback browser on the assessment laptop. Keep these modes off public deployments, proxies and tunnels. Hosted mode always requires OIDC and the backend run-owner authorization contract.
+
 ## Community Cloud setup
 
 Use Python 3.12, the entry point `frontend/streamlit_app.py` and the sibling `requirements.txt`. Provision a private deployment source containing only approved frontend files. Configure secrets in the platform's secret manager. The following names describe the contract and use placeholders:

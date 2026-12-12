@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
+from app.core.performance import TRACE, measured, record
 from app.schemas.intake import Integrity
 from app.schemas.pdf_analysis import AnalysisOptions, PdfAnalysis
 from app.storage.intake import (
@@ -50,10 +51,12 @@ def stage_manifest(stage: Path, data: bytes) -> None:
     write_artifact(stage / "manifest.sha256", [sha256(data).hexdigest().encode("ascii")])
 
 
+@measured(None, "artifact_manifest_read")
 def read_result(path: Path) -> bytes:
     check_path(path)
     with path.open("rb") as handle:
         data = handle.read(MAX_MANIFEST_BYTES + 1)
+    record("artifact_manifest_read_bytes", len(data))
     if len(data) > MAX_MANIFEST_BYTES:
         raise StorageError("Analysis manifest exceeds its limit")
     return data
@@ -71,11 +74,15 @@ def verify_images(root: Path, result: PdfAnalysis) -> None:
                 pass
 
 
+@measured(3, "worker_wall")
 def run_worker(stage: Path, request: dict, timeout: float) -> PdfAnalysis:
     venv = PROJECT_ROOT / ".venv-paddle"
     interpreter = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     script = Path(__file__).with_name("pdf_worker.py")
     env = {key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP") if key in os.environ}
+    if TRACE.get() is not None:
+        env["DOCINTEL_PERFORMANCE_TRACE"] = "1"
+    record("worker_launch_attempts")
     try:
         completed = subprocess.run(
             [str(interpreter), "-I", str(script)], cwd=stage, env=env,
@@ -89,7 +96,23 @@ def run_worker(stage: Path, request: dict, timeout: float) -> PdfAnalysis:
     if completed.returncode:
         raise ExtractionError("pdf_worker_failed")
     try:
-        return PdfAnalysis.model_validate_json(read_result(stage / "worker.json"))
+        result = PdfAnalysis.model_validate_json(read_result(stage / "worker.json"))
+        if TRACE.get() is not None:
+            for page in result.pages:
+                if page.render_ms > 0:
+                    record("render_ms", page.render_ms)
+            metrics_path = stage / "worker-performance.json"
+            try:
+                metrics = json.loads(read_result(metrics_path))
+                for key in ("png_write_bytes", "png_encode_ms", "png_write_ms", "png_artifacts"):
+                    record(key, metrics.get(key))
+            except (OSError, ValueError, StorageError, AttributeError):
+                record("worker_metrics_unavailable")
+            try:
+                metrics_path.unlink(missing_ok=True)
+            except OSError:
+                record("worker_metrics_cleanup_errors")
+        return result
     except (OSError, StorageError, ValidationError):
         raise ExtractionError("pdf_worker_invalid_result") from None
 
@@ -98,6 +121,7 @@ class PdfAnalysisService:
     def __init__(self, settings: Settings):
         self.settings = settings
 
+    @measured(3, "stage")
     def analyze(
         self, run_id: UUID, document_id: UUID, options: AnalysisOptions | None = None,
     ) -> PdfAnalysis:
@@ -115,6 +139,7 @@ class PdfAnalysisService:
             with intake_lock(root / f"{revision}.lock"):
                 check_path(folder)
                 if folder.exists():
+                    record("checkpoint_hits")
                     manifest = read_checked_manifest(folder)
                     try:
                         result = PdfAnalysis.model_validate_json(manifest)

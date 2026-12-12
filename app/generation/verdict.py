@@ -13,6 +13,7 @@ from app.calculations.decimal_ops import (
     Operand, Operation, VerificationError, calculate, comparison_metric_terms, metric_terms, read_number,
 )
 from app.core.logging import Stage
+from app.core.performance import measured
 from app.core.exceptions import StorageError
 from app.planning.budget import TOKEN_LIMIT, request_tokens, token_count
 from app.planning.service import MODEL, PlanningError, StrictModel, structured_call
@@ -229,6 +230,7 @@ def source_operand(key, sources, scopes, blocked):
     return Operand(value, (key,), periods, scope_id, metric, unit, currency, scale), context + [anchor]
 
 
+@measured(12, "verify_finding")
 def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, identities, *,
                    verification_scope=None, strict_quotes=False):
     answer = None
@@ -520,6 +522,7 @@ def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected, *, p
     return selected
 
 
+@measured(11, "stage")
 def reason(settings, plan, documents, identities, *, retained=(), strict_quotes=False):
     sources, scopes, eligible, aliases = evidence_catalog(documents)
     blocked = {(doc["revision_id"], issue["unit_id"]) for doc in documents

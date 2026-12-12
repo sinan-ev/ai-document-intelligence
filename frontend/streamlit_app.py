@@ -1,30 +1,41 @@
 import json
 import math
 import os
+import re
 import secrets
 import time
 from urllib.parse import quote
+from uuid import UUID
 
 import httpx
 import streamlit as st
 
-from frontend.access import ApiSession, allows_workspace, hosted_origin
+from frontend.access import (
+    ApiSession, allows_workspace, browser_is_direct_loopback, hosted_origin, is_restricted_windows_runtime,
+)
 
-TITLE = "Autonomous Business Document Intelligence System"
-PAGES = ("Home", "Process Email", "Document Intelligence", "Ask AI", "Processing History", "Evaluation")
+TITLE = "AI Document Intelligence"
+PAGES = ("Home", "Process Email", "AI Analysis", "Ask AI", "Document History", "Evaluation")
 STYLE = """
 <style>
-.stApp { background: linear-gradient(155deg, #eef7f4 0%, #f8f9fc 40%, #f3f5fa 100%); color: #172936; }
-[data-testid="stSidebar"] { background: #15343c; }
-[data-testid="stSidebar"] p { color: #edf9f6; }
-[data-testid="stSidebar"] button p { color: #17323a; }
-[data-testid="stHeader"] { background: transparent; }
-div.block-container { max-width: 1220px; padding-top: 2.75rem; }
-[data-testid="stMetric"] { background: #fff; border: 1px solid #dfe9e8; border-radius: 14px;
-  padding: 14px 18px; }
-.di-hero { background: #123b42; color: #fff; border-radius: 22px; padding: 2.2rem 2.3rem; margin-bottom: 1.2rem; }
-.di-hero h2 { color: #fff; font-size: clamp(1.65rem, 4vw, 2.4rem); margin: 0 0 .35rem; }
-.di-hero p { color: #dbeee9; margin: 0; max-width: 44rem; }
+.stApp { background: #ffffff; color: #141414; font-family: "Segoe UI", system-ui, sans-serif; }
+[data-testid="stSidebar"] { background: #f7f8fa; border-right: 1px solid #e3e6eb; }
+[data-testid="stHeader"] { background: #ffffff; }
+div.block-container { max-width: 1180px; padding: 3rem clamp(1rem, 4vw, 3.5rem) 4rem; }
+[data-testid="stMetric"] { background: #ffffff; border: 1px solid #e3e6eb; border-radius: 13px; padding: 1rem; }
+[data-testid="stFileUploaderDropzone"] { border: 1px dashed #a8b9d6; border-radius: 13px; background: #f6f9ff; }
+button[kind="primary"] { background: #174ebe; border-color: #174ebe; color: white; }
+button[kind="primary"]:hover { background: #123e98; border-color: #123e98; color: white; }
+button:focus-visible { outline: 2px solid #174ebe; outline-offset: 3px; }
+.di-hero { background: #f6f9ff; border: 1px solid #dbe5fa; border-radius: 18px;
+  padding: clamp(1.15rem, 4vw, 2.4rem); margin: .4rem 0 1rem; }
+.di-hero h2 { color: #141414; font-size: clamp(1.6rem, 4vw, 2.6rem); letter-spacing: -.035em; margin: 0 0 .4rem; }
+.di-hero p { color: #3f4652; margin: 0; max-width: 42rem; }
+@media (max-width: 640px) {
+  div.block-container { padding-top: 2.5rem; }
+  div[data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
+  div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: min(100%, 15rem); }
+}
 </style>
 """
 STAGES = {
@@ -45,6 +56,8 @@ STAGES = {
 def request(token, method, path, **kwargs):
     if not path.startswith("/") or path.startswith("//"):
         raise ValueError("Expected an API-relative path")
+    if not token.permits(method, path):
+        raise ValueError("Request is outside the demo scope")
     headers = {**kwargs.pop("headers", {}), "Authorization": f"Bearer {token.token}"}
     with httpx.Client(base_url=token.origin, timeout=httpx.Timeout(120, connect=5),
                       trust_env=False, follow_redirects=False) as client:
@@ -53,7 +66,11 @@ def request(token, method, path, **kwargs):
 
 def payload(response, purpose):
     if response.is_success:
-        return response.json()
+        data = response.json()
+        if isinstance(data, dict):
+            return data
+        st.error(f"{purpose}: unexpected response format.")
+        return None
     st.error(f"{purpose} (HTTP {response.status_code}).")
 
 
@@ -70,7 +87,8 @@ def display_receipt(receipt):
     for index, attachment in enumerate(receipt.get("attachments", []), 1):
         scan = attachment["scan"]
         scanner = scan.get("scanner") or {}
-        st.text(f"Attachment {index} · {attachment.get('detected_type') or 'Unverified type'} · "
+        name = attachment.get("display_name") or f"Attachment {index}"
+        st.text(f"{name} · {attachment.get('detected_type') or 'Unverified type'} · "
                 f"{scan['verdict'].title()}")
         if scanner:
             st.caption(f"ClamAV {scanner['engine_version']} · signatures {scanner['database_version']}")
@@ -186,7 +204,7 @@ def display_finding(finding, token, run_id, documents, key):
         st.json({"citations": finding["citations"], "calculations": finding["calculations"]}, expanded=False)
 
 
-def display_verdict(verdict, token, run_id):
+def display_verdict(verdict, token, run_id, *, searchable=False):
     st.subheader("Business verdict")
     st.text(verdict["objective"])
     st.caption(f"Executive summary · {verdict['status'].replace('_', ' ').capitalize()}")
@@ -202,8 +220,16 @@ def display_verdict(verdict, token, run_id):
             st.json(instruction["citation"], expanded=False)
     st.subheader("Autonomous answers")
     documents = {document["revision_id"]: document for document in verdict["documents"]}
+    query = st.text_input("Search findings in this verdict", key=f"search-{run_id}") if searchable else ""
+    query = query.strip().casefold()
+    matches = 0
     for index, finding in enumerate(findings):
+        if query and query not in json.dumps(finding, ensure_ascii=False).casefold():
+            continue
+        matches += 1
         display_finding(finding, token, run_id, documents, f"verdict-{verdict['verdict_id']}-{index}")
+    if query and not matches:
+        st.info("No findings match that search. The saved verdict and download are unchanged.")
     if verdict["limitations"] or verdict["planning_uncertainties"]:
         st.warning("The verdict contains unresolved evidence or planning limitations.")
     with st.expander("Limitations and run evidence"):
@@ -332,11 +358,15 @@ def start(run_id, token):
     response = request(token, "POST", f"/workflow/{run_id}/start", params={"cloud_authorized": "true"})
     if payload(response, "Could not start the workflow") is not None:
         st.session_state.processing = True
+        st.session_state.processing_clock = (run_id, time.monotonic())
 
 
 @st.fragment(run_every="2s")
 def progress(run_id, token):
-    if (token.hosted and not st.user.is_logged_in) or (
+    if token.trusted:
+        if not direct_loopback_session() or not is_restricted_windows_runtime():
+            st.rerun()
+    elif (token.hosted and not st.user.is_logged_in) or (
             not token.hosted and time.time() >= st.session_state.get("access_until", 0)):
         st.rerun()
     try:
@@ -344,10 +374,18 @@ def progress(run_id, token):
         if status is None:
             return
         if status["status"] == "running":
-            st.info(STAGES[status["stage"]])
+            st.info(STAGES.get(status["stage"], "Processing"))
+            clock = st.session_state.get("processing_clock")
+            if clock and clock[0] == run_id:
+                elapsed = int(max(0, time.monotonic() - clock[1]))
+                st.caption(f"Elapsed since this session started processing · {elapsed // 60}m {elapsed % 60:02d}s")
+            else:
+                st.caption("Processing began outside this browser session. Start time is unavailable.")
             return
         st.session_state.processing = False
-        st.session_state.workflow_notice = " · ".join(filter(None, (STAGES[status["stage"]], status.get("detail"))))
+        st.session_state.workflow_notice = " · ".join(filter(None, (
+            STAGES.get(status["stage"], "Processing status unavailable"), status.get("detail"),
+        )))
         if status["status"] == "complete":
             st.session_state.verdict = payload(request(token, "GET", f"/workflow/{run_id}"), "Verdict unavailable")
             st.session_state.active_review = run_id
@@ -393,11 +431,20 @@ def navigate(page):
     st.session_state.navigation = page
 
 
-def home():
+def home(token):
     st.markdown(
         '<section class="di-hero"><h2>From email to evidence-backed decisions</h2>'
         '<p>Review the conversation, follow the findings to their source, and see what the evidence can establish.</p>'
         '</section>', unsafe_allow_html=True)
+    if token.demo_run:
+        st.caption("Local demo · saved synthetic evidence · read-only")
+        if item := demo_activity(token):
+            received, cleared = st.columns(2)
+            received.metric("Saved demo reviews", 1)
+            cleared.metric("Scan-cleared demo reviews", int(item["status"] == "accepted"))
+            st.dataframe([activity_row(item)], hide_index=True, width="stretch")
+        st.button("Open AI Analysis", type="primary", on_click=navigate, args=("AI Analysis",))
+        return
     new, saved = st.columns(2)
     with new, st.container(border=True):
         st.subheader("Start a review")
@@ -406,11 +453,49 @@ def home():
     with saved, st.container(border=True):
         st.subheader("Revisit a review")
         st.write("Open a saved run to inspect its verdict, calculations and source pages.")
-        st.button("Browse saved reviews", on_click=navigate, args=("Processing History",))
+        st.button("Browse saved reviews", on_click=navigate, args=("Document History",))
+    try:
+        response = request(token, "GET", "/intake/history", params={"limit": 25}, timeout=8)
+    except httpx.HTTPError:
+        st.warning("Recent activity is unavailable. Check API status before submitting an email.")
+        return
+    result = payload(response, "Recent activity unavailable")
+    if not result or "items" not in result:
+        return
+    items = result["items"]
+    st.subheader("Workspace activity")
+    st.caption("Based on up to 25 most recent intake receipts.")
+    received, cleared, held = st.columns(3)
+    received.metric("Saved intakes", len(items))
+    cleared.metric("Scan cleared", sum(item["status"] == "accepted" for item in items))
+    held.metric("Quarantined", sum(item["status"] == "held" for item in items))
+    st.subheader("Recent emails")
+    if items:
+        st.dataframe([activity_row(item) for item in items[:5]], hide_index=True, width="stretch")
+    else:
+        st.info("New intake receipts will appear here after submission.")
+
+
+def activity_row(item):
+    return {"Email": item["subject"] or "Untitled email", "Intake status": item["status"].title(),
+            "Recorded (UTC)": item["recorded_at"].replace("T", " ")[:19]}
+
+
+def demo_activity(token):
+    receipt = payload(request(token, "GET", f"/intake/{token.demo_run}"), "Demo receipt unavailable")
+    if receipt is None:
+        return None
+    scan_times = [a["scan"]["checked_at"] for a in receipt.get("attachments", [])
+                  if a["scan"].get("checked_at")]
+    return {"run_id": token.demo_run, "status": receipt["status"], "recorded_at": max(scan_times, default="Unavailable"),
+            "subject": next(iter((receipt.get("email_metadata") or {}).get("subject", [])), "")}
 
 
 def process_email(token):
     st.header("Process Email")
+    if token.demo_run:
+        st.info("Uploads and processing are available in the authenticated local workspace.")
+        return
     receipt = st.session_state.get("receipt")
     if receipt:
         display_receipt(receipt)
@@ -418,8 +503,8 @@ def process_email(token):
             progress(receipt["run_id"], token)
             return
         if st.session_state.get("verdict"):
-            st.success("The verdict is ready in Processing History.")
-            st.button("View the verdict", on_click=navigate, args=("Processing History",))
+            st.success("The verdict is ready in AI Analysis.")
+            st.button("View the verdict", on_click=navigate, args=("AI Analysis",))
         elif receipt["status"] == "accepted":
             st.info(st.session_state.get("workflow_notice") or STAGES["scan_cleared"])
             with st.form("resume_processing"):
@@ -447,13 +532,21 @@ def process_email(token):
     st.session_state.workflow_notice = None
     upload.seek(0)
     with st.spinner("Uploading the email and scanning attachments"):
-        response = request(token, "POST", "/intake/eml",
-                           timeout=httpx.Timeout(1800, connect=5),
-                           headers={"Content-Type": "message/rfc822", "Content-Length": str(upload.size),
-                                    "X-EML-Filename": quote(upload.name, safe="")},
-                           content=iter(lambda: upload.read(64 * 1024), b""))
-    result = response.json()
-    if "run_id" not in result:
+        try:
+            response = request(token, "POST", "/intake/eml",
+                               timeout=httpx.Timeout(1800, connect=5),
+                               headers={"Content-Type": "message/rfc822", "Content-Length": str(upload.size),
+                                        "X-EML-Filename": quote(upload.name, safe="")},
+                               content=iter(lambda: upload.read(64 * 1024), b""))
+        except httpx.HTTPError:
+            st.error("No intake receipt was received. Check Document History before submitting the EML again.")
+            return
+    try:
+        result = response.json()
+    except ValueError:
+        st.error(f"Intake returned HTTP {response.status_code} without a readable receipt. Check Document History.")
+        return
+    if not isinstance(result, dict) or "run_id" not in result:
         st.error(f"Intake failed (HTTP {response.status_code}).")
         return
     st.session_state.receipt = result
@@ -470,6 +563,12 @@ def process_email(token):
 
 
 def select_review(token, page):
+    if token.demo_run:
+        item = demo_activity(token)
+        if item:
+            st.caption(item["subject"] or "Saved synthetic review")
+            return token.demo_run
+        return None
     offset = st.session_state.get("history_offset", 0)
     result = payload(request(token, "GET", "/intake/history", params={"offset": offset}), "History unavailable")
     if result is None:
@@ -481,7 +580,28 @@ def select_review(token, page):
     if following.button("More reviews", disabled=not result["more"], key=f"more-{page}"):
         st.session_state.history_offset = offset + 25
         st.rerun()
-    items = {item["run_id"]: item for item in result["items"]}
+    current = result["items"]
+    if page == "history":
+        with st.form("history-filter", border=False):
+            query = st.text_input("Search email subject, attachment name, status or run ID")
+            st.form_submit_button("Search this page")
+        normalized = query.strip().casefold()
+        if normalized:
+            filtered = []
+            for item in current:
+                if normalized in " ".join((item["subject"] or "", item["status"], item["run_id"])).casefold():
+                    filtered.append(item)
+                    continue
+                response = request(token, "GET", f"/intake/{item['run_id']}")
+                detail = payload(response, "Attachment search incomplete")
+                if detail and any(normalized in (attachment.get("display_name") or "").casefold()
+                                  for attachment in detail.get("attachments", [])):
+                    filtered.append(item)
+            current = filtered
+            st.caption(f"{len(current)} matching reviews on this history page.")
+        if current:
+            st.dataframe([activity_row(item) for item in current], hide_index=True, width="stretch")
+    items = {item["run_id"]: item for item in current}
     if not items:
         st.info("There are no saved reviews on this page.")
         return
@@ -507,7 +627,7 @@ def read_saved_verdict(token, run_id):
 
 
 def processing_history(token):
-    st.header("Processing History")
+    st.header("Document History")
     run_id = select_review(token, "history")
     if run_id is None:
         return
@@ -520,6 +640,8 @@ def processing_history(token):
     response = request(token, "GET", f"/workflow/{run_id}")
     if response.status_code == 404:
         st.info("A verdict has not been committed for this review.")
+        if token.demo_run:
+            return
         if st.button("Continue this review"):
             state = payload(request(token, "GET", f"/workflow/{run_id}/progress"), "Progress unavailable")
             st.session_state.receipt = receipt
@@ -531,15 +653,19 @@ def processing_history(token):
         return
     verdict = payload(response, "Verdict unavailable")
     if verdict:
-        display_verdict(verdict, token, run_id)
-        st.button("Explore document evidence", type="primary", on_click=navigate, args=("Document Intelligence",))
+        display_verdict(verdict, token, run_id, searchable=True)
+        st.button("Explore document evidence", type="primary", on_click=navigate, args=("AI Analysis",))
 
 
 def document_intelligence(token):
-    st.header("Document Intelligence")
+    st.header("AI Analysis")
     run_id = select_review(token, "document")
     if run_id and (verdict := read_saved_verdict(token, run_id)):
-        document_panel(token, run_id, verdict)
+        summary, evidence = st.tabs(("Business analysis", "Documents and original evidence"))
+        with summary:
+            display_verdict(verdict, token, run_id)
+        with evidence:
+            document_panel(token, run_id, verdict)
 
 
 def ask_ai(token):
@@ -551,6 +677,10 @@ def ask_ai(token):
     verdict = read_saved_verdict(token, run_id)
     if verdict is None:
         return
+    if token.demo_run:
+        st.info("Ask AI questions are available in the authenticated workspace.")
+        st.button("Open saved answers", on_click=navigate, args=("AI Analysis",))
+        return
     documents = {item["revision_id"]: item for item in verdict["documents"]}
     labels = {revision: f"Attachment {index}" for index, revision in enumerate(documents, 1)}
     revision = st.selectbox("Indexed document", list(documents), format_func=labels.get)
@@ -560,7 +690,7 @@ def ask_ai(token):
         st.session_state.ask_turns = []
         st.session_state.ask_context = None
         st.session_state.ask_number = 0
-    st.button("Open document evidence", on_click=navigate, args=("Document Intelligence",))
+    st.button("Open document evidence", on_click=navigate, args=("AI Analysis",))
     if st.button("Start a new conversation"):
         st.session_state.ask_turns = []
         st.session_state.ask_context = None
@@ -612,20 +742,68 @@ def evaluation(token):
     chunks.metric("Committed chunks", sum(document["chunks"] for document in documents))
     duration = verdict.get("duration_ms")
     timing.metric("Recorded workflow time", f"{duration / 1000:.1f} s" if duration is not None else "Unavailable")
+    st.caption("Recorded attempt duration. Recovery history can include additional time.")
+    st.subheader("Security, indexing and retrieval")
+    st.dataframe([
+        {"Document": f"Attachment {i}", "Malware scan": (doc.get("scan") or {}).get("verdict", "Unmeasured"),
+         "Vector coverage": (doc.get("vector") or {}).get("complete", "Unmeasured"),
+         "Graph reconciled": (doc.get("graph") or {}).get("complete", "Unmeasured"),
+         "Reranker": (doc.get("retrieval") or {}).get("reranker", "Unmeasured")}
+        for i, doc in enumerate(documents, 1)
+    ], hide_index=True)
     audit = verdict.get("ai_audit", [])
     if audit:
         st.subheader("Provider usage")
         st.dataframe([{"Model": call.get("model"), "Status": call.get("http_status"),
                        "Tokens": (call.get("usage") or {}).get("total_tokens"),
                        "Estimated USD": call.get("estimated_usd")} for call in audit], hide_index=True)
+    else:
+        st.caption("Provider usage and estimated cost are unmeasured for this receipt.")
+    st.subheader("Stage evidence")
+    for i, doc in enumerate(documents, 1):
+        with st.expander(f"Attachment {i} · timing, RAM and page coverage"):
+            timing = (doc.get("retrieval") or {}).get("timing") or {}
+            vector = doc.get("vector") or {}
+            st.dataframe([worker_measurement(name, duration, peak) for name, duration, peak in (
+                ("Malware scan", (doc.get("scan") or {}).get("duration_ms"), None),
+                ("Vector indexing", vector.get("duration_ms"), vector.get("peak_working_set_bytes")),
+                ("Retrieval embedding", timing.get("embedding_ms"), timing.get("embedding_peak_bytes")),
+                ("Reranking", timing.get("reranker_ms"), timing.get("reranker_peak_bytes")),
+            )], hide_index=True)
+            if st.button("Load recorded extraction coverage", key=f"evaluation-extraction-{i}"):
+                path = f"/workflow/{run_id}/documents/{doc['attachment_id']}/{doc['revision_id']}"
+                detail = payload(request(token, "GET", path, params={"view": "export"}), "Extraction evidence unavailable")
+                if detail:
+                    show_extraction_metrics(detail.get("manifests", {}))
     if verdict["limitations"] or verdict["planning_uncertainties"]:
         st.warning("This review has recorded evidence or planning limitations.")
         st.json({"limitations": verdict["limitations"], "planning_uncertainties": verdict["planning_uncertainties"]},
                 expanded=False)
-    st.caption("Independent accuracy scores are produced offline by the evaluator. This view shows execution evidence.")
+    st.subheader("Independent assessment")
+    st.caption("Accuracy and regression results are not available through this API. The independent evaluator records them offline.")
     download("Download execution evidence", {"documents": documents, "duration_ms": duration, "ai_audit": audit,
              "limitations": verdict["limitations"], "planning_uncertainties": verdict["planning_uncertainties"]},
              "execution-evidence.json", "evaluation-download")
+
+
+def worker_measurement(stage, duration_ms, peak_bytes):
+    return {"Stage": stage, "Recorded time": f"{duration_ms / 1000:.2f} s" if duration_ms is not None else "Unmeasured",
+            "Peak worker RAM": f"{peak_bytes / (1024**2):.0f} MiB" if peak_bytes is not None else "Unmeasured"}
+
+
+def show_extraction_metrics(manifests):
+    extraction = manifests.get("extraction", {})
+    pages = extraction.get("pages")
+    if pages is None:
+        st.caption("Committed extraction coverage is unavailable.")
+        return
+    st.dataframe([{"Physical page": page["page_number"], "Extraction status": page["status"]} for page in pages],
+                 hide_index=True)
+    attempts = [attempt for page in pages for region in page["regions"] for attempt in region["attempts"]]
+    peaks = [attempt["peak_working_set_bytes"] for attempt in attempts
+             if attempt.get("peak_working_set_bytes") is not None]
+    st.dataframe([worker_measurement("Extraction", extraction.get("duration_ms"), max(peaks, default=None))],
+                 hide_index=True)
 
 
 def system_status(token):
@@ -634,7 +812,7 @@ def system_status(token):
         st.success("API reachable")
 
 
-def local_session():
+def local_session(*, trusted=False):
     from app.core.browser_access import private_listener
     from app.core.config import load_settings
     from app.core.exceptions import PipelineError
@@ -642,6 +820,9 @@ def local_session():
     if not private_listener(st.get_option("server.address"), st.get_option("server.enableXsrfProtection"),
                             st.get_option("server.enableCORS")):
         st.error("Start Streamlit on the private loopback address using the documented command.")
+        return None
+    if trusted and (not direct_loopback_session() or not is_restricted_windows_runtime()):
+        st.error("Trusted mode requires a direct loopback browser and the restricted Windows runtime account.")
         return None
     try:
         settings = load_settings()
@@ -652,7 +833,45 @@ def local_session():
     if not key:
         st.error("Private intake authorization is unavailable.")
         return None
-    return ApiSession(key) if browser_access(settings, key) else None
+    return ApiSession(key, trusted=trusted) if trusted or browser_access(settings, key) else None
+
+
+def direct_loopback_session():
+    return browser_is_direct_loopback(st.get_option("server.address"), st.get_option("server.port"),
+                                      st.context.headers, remote_ip=st.context.ip_address,
+                                      embedded=st.context.is_embedded)
+
+
+def demo_session():
+    from app.core.browser_access import private_listener
+    from app.core.config import load_settings
+    from app.core.exceptions import PipelineError
+
+    address = st.get_option("server.address")
+    if (not private_listener(address, st.get_option("server.enableXsrfProtection"), st.get_option("server.enableCORS"))
+            or not direct_loopback_session()):
+        st.error("Demo mode requires a direct, protected loopback browser connection.")
+        return None
+    run = os.getenv("DOCINTEL_DEMO_RUN_ID", "")
+    expected = os.getenv("DOCINTEL_DEMO_EMAIL_SHA256", "")
+    try:
+        if str(UUID(run)) != run or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("Missing demo identity")
+        settings = load_settings()
+    except (ValueError, PipelineError):
+        st.error("Configure the saved synthetic run and its EML hash before starting demo mode.")
+        return None
+    key = settings.intake_api_key.get_secret_value() if settings.intake_api_key else ""
+    if not key:
+        st.error("Private API authorization is unavailable.")
+        return None
+    session = ApiSession(key, demo_run=run)
+    receipt = payload(request(session, "GET", f"/intake/{run}"), "Demo receipt unavailable")
+    if (not receipt or receipt.get("run_id") != run or receipt.get("status") != "accepted"
+            or (receipt.get("email") or {}).get("sha256") != expected):
+        st.error("The selected demo run did not match the scan-cleared receipt and configured EML hash.")
+        return None
+    return session
 
 
 def hosted_session():
@@ -697,14 +916,19 @@ def main():
     st.title(TITLE)
     try:
         mode = os.getenv("DOCINTEL_FRONTEND_MODE", "local")
-        sessions = {"local": local_session, "hosted": hosted_session}
+        sessions = {"local": local_session, "hosted": hosted_session, "demo": demo_session,
+                    "trusted": lambda: local_session(trusted=True)}
         if mode not in sessions:
             st.error("Frontend deployment mode is unavailable.")
             return
         token = sessions[mode]()
         if token is None:
             return
-        if st.sidebar.button("Sign out"):
+        if token.demo_run:
+            st.sidebar.caption("Local demo · read-only")
+        elif mode == "trusted":
+            st.sidebar.caption("Trusted local workspace")
+        elif st.sidebar.button("Sign out"):
             st.session_state.clear()
             if token.hosted:
                 st.logout()
@@ -716,10 +940,10 @@ def main():
             navigate(st.session_state.pop("next_page"))
         page = st.sidebar.radio("Workspace", PAGES, key="navigation")
         if page == "Home":
-            home()
+            home(token)
         else:
-            panels = {"Process Email": process_email, "Document Intelligence": document_intelligence,
-                      "Ask AI": ask_ai, "Processing History": processing_history, "Evaluation": evaluation}
+            panels = {"Process Email": process_email, "AI Analysis": document_intelligence,
+                      "Ask AI": ask_ai, "Document History": processing_history, "Evaluation": evaluation}
             panels[page](token)
     except (httpx.HTTPError, ValueError, OSError):
         st.error("The application could not complete this request.")

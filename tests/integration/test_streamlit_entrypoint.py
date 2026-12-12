@@ -81,7 +81,7 @@ def test_streamlit_cli_runs_frontend_in_browser_session(tmp_path):
                 assert not element.HasField("exception"), element.exception.message
                 if element.HasField("radio") and element.radio.label == "Workspace":
                     assert tuple(element.radio.options) == (
-                        "Home", "Process Email", "Document Intelligence", "Ask AI", "Processing History", "Evaluation",
+                        "Home", "Process Email", "AI Analysis", "Ask AI", "Document History", "Evaluation",
                     )
                     return
             raise AssertionError("The live browser session did not render the authenticated navigation")
@@ -90,6 +90,6 @@ def test_streamlit_cli_runs_frontend_in_browser_session(tmp_path):
             # The Windows venv launcher can have a separate Python server child.
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], check=False,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif process.poll() is None:
-            process.terminate()
+        if process.poll() is None:
+            process.kill()
         process.wait(timeout=10)

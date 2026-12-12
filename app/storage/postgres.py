@@ -6,6 +6,7 @@ from sqlalchemy import URL, create_engine
 
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import ConfigurationError
+from app.core.performance import enabled, instrument_database
 
 
 def open_engine(settings):
@@ -16,7 +17,10 @@ def open_engine(settings):
         password=settings.postgres_password.get_secret_value(), host=settings.postgres_host,
         port=settings.postgres_port, database=settings.postgres_db,
     )
-    return create_engine(url, pool_pre_ping=True, hide_parameters=True, connect_args={"connect_timeout": 8})
+    engine = create_engine(url, pool_pre_ping=True, hide_parameters=True, connect_args={"connect_timeout": 8})
+    if enabled():
+        instrument_database(engine)
+    return engine
 
 
 def migrate(engine):

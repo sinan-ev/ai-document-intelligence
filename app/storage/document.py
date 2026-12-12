@@ -12,6 +12,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.exceptions import SecurityError, StorageError
+from app.core.performance import measured, record, span
 from app.extraction.service import PdfExtractionService
 from app.preprocessing.service import PdfAnalysisService, analysis_request, analysis_revision, read_result
 from app.reconstruction.service import PreparedDocumentService
@@ -145,24 +146,29 @@ def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, f
     return Snapshot(revision, sources, list(items.values()), list(relations.values()), indexable)
 
 
+@measured(7, "stage")
 def put_snapshot(engine, snapshot):
     revision_id = snapshot.revision["id"]
     with engine.begin() as db:
         for fingerprint, (path, integrity) in sorted(snapshot.sources.items()):
             with verified_artifact(path, integrity) as source:
-                content = source.read()
+                with span(None, "blob_source_read"):
+                    content = source.read()
+            record("db_blob_bytes_submitted", len(content))
             db.execute(insert(blobs).values(sha256=fingerprint, content=content, size_bytes=integrity.size_bytes)
                        .on_conflict_do_nothing())
         new = db.execute(insert(revisions).values(snapshot.revision).on_conflict_do_nothing().returning(revisions.c.id)).scalar()
         if new:
             for table, rows in ((records, snapshot.records), (links, snapshot.links), (chunks, snapshot.chunks)):
                 if rows:
+                    record("db_evidence_rows_submitted", len(rows))
                     db.execute(insert(table), rows)
             db.execute(insert(jobs), [dict(revision_id=revision_id, stage=stage, status="pending", detail={})
                                       for stage in ("graph", "vector")])
     return readback(engine, snapshot, created=bool(new))
 
 
+@measured(7, "committed_readback")
 def readback(engine, snapshot, *, created=False):
     """Verify committed data using a fresh transaction and exact populations."""
     revision_id = snapshot.revision["id"]
@@ -185,6 +191,7 @@ def readback(engine, snapshot, *, created=False):
         for fingerprint, (_, integrity) in snapshot.sources.items():
             content = db.execute(select(blobs.c.content).where(and_(blobs.c.sha256 == fingerprint,
                                                                   blobs.c.size_bytes == integrity.size_bytes))).scalar_one()
+            record("db_blob_bytes_read", len(content))
             if sha256(content).hexdigest() != fingerprint:
                 raise StorageError("Committed source readback failed")
         result["blobs"] = len(snapshot.sources)
