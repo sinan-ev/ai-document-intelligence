@@ -12,6 +12,7 @@ param(
     [switch]$SkipGraph,
     [int]$ApiPort = 8000,
     [int]$UiPort = 8501,
+    [switch]$CheckOnly,
     [switch]$DryRun
 )
 
@@ -64,6 +65,24 @@ if ($requiresOverride) {
     $timeoutVal = 0.0
     if (-not $env:CLAMAV_TIMEOUT_SECONDS -or -not [double]::TryParse($env:CLAMAV_TIMEOUT_SECONDS, [ref]$timeoutVal) -or $timeoutVal -lt 420) {
         throw "CLAMAV_TIMEOUT_SECONDS must be at least 420 when the financial scanner override is required (current: '$($env:CLAMAV_TIMEOUT_SECONDS)')."
+    }
+    $requiredClamDirectives = @(
+        "MaxScanTime 360000", "MaxScanSize 1024M", "StreamMaxLength 64M", "MaxFileSize 64M",
+        "AlertExceedsMax yes", "AlertEncryptedArchive yes", "AlertEncryptedDoc yes"
+    )
+    $composeOverrideText = Get-Content $ScannerOverrideCompose -Raw
+    if ($composeOverrideText -notmatch "target:\s*/etc/clamav/clamd\.conf" -or $composeOverrideText -notmatch "read_only:\s*true") {
+        throw "Scanner override Compose file mismatch: expected read-only mount to /etc/clamav/clamd.conf in '$ScannerOverrideCompose'."
+    }
+    $overrideConfPath = Join-Path (Split-Path $ScannerOverrideCompose -Parent) "clamd.conf"
+    if (-not (Test-Path $overrideConfPath)) {
+        throw "Approved scanner override clamd.conf not found at '$overrideConfPath'."
+    }
+    $overrideConfText = Get-Content $overrideConfPath -Raw
+    foreach ($requiredDirective in $requiredClamDirectives) {
+        if ($overrideConfText -notmatch "(?m)^$([regex]::Escape($requiredDirective))\s*$") {
+            throw "Scanner override file mismatch: missing '$requiredDirective' in '$overrideConfPath'."
+        }
     }
 }
 
@@ -118,6 +137,7 @@ if ($DryRun) {
     exit 0
 }
 
+$dockerVerified = $false
 if (-not $SkipDocker) {
     $dockerAvailable = $false
     $prevPref = $ErrorActionPreference
@@ -189,10 +209,7 @@ if (-not $SkipDocker) {
                     throw "Active ClamAV container mount mismatch: '$clamMount'. Expected read-only approved override ($ScannerOverrideCompose). Recreate only with explicit approval."
                 }
                 $clamConfText = (& docker exec $clamCid.Trim() cat /etc/clamav/clamd.conf) -join "`n"
-                foreach ($requiredDirective in @(
-                    "MaxScanTime 360000", "MaxScanSize 1024M", "StreamMaxLength 64M", "MaxFileSize 64M",
-                    "AlertExceedsMax yes", "AlertEncryptedArchive yes", "AlertEncryptedDoc yes"
-                )) {
+                foreach ($requiredDirective in $requiredClamDirectives) {
                     if ($clamConfText -notmatch "(?m)^$([regex]::Escape($requiredDirective))\s*$") {
                         throw "Active ClamAV configuration mismatch: missing '$requiredDirective' inside running container."
                     }
@@ -200,9 +217,14 @@ if (-not $SkipDocker) {
                 Write-Host "ClamAV override verified: MaxScanTime 360000, MaxScanSize 1024M, fail-closed limits active."
             }
         }
+        $dockerVerified = $true
     } else {
         Write-Host "Docker Engine CLI unavailable in this session; verifying pre-started loopback services..."
     }
+}
+
+if ($requiresOverride -and -not $dockerVerified) {
+    Write-Host "ClamAV override file verified ($overrideConfPath, CLAMAV_TIMEOUT_SECONDS=$($env:CLAMAV_TIMEOUT_SECONDS)); Docker CLI unavailable so container mount must be pre-verified from a Docker-authorized shell."
 }
 
 if (-not (Test-LoopbackPort $pgPortNum)) {
@@ -217,8 +239,17 @@ if ((-not $SkipGraph) -and (-not (Test-LoopbackPort $neoPortNum))) {
 
 Write-Host "Service check - PostgreSQL (127.0.0.1:$pgPortNum): reachable"
 Write-Host "Service check - ClamAV (127.0.0.1:$clamPortNum): reachable"
+& $VenvPython -B -c "from app.core.config import load_settings; from app.security.clamav import ClamAV; s = load_settings(); r = ClamAV(s.clamav_host, s.clamav_port, s.clamav_timeout_seconds, s.clamav_max_signature_age_hours).readiness(); print(f'ClamAV readiness verified: {r.engine_version} db={r.database_version} timeout={s.clamav_timeout_seconds}s')"
+if ($LASTEXITCODE -ne 0) {
+    throw "ClamAV readiness or signature freshness check failed."
+}
 if (-not $SkipGraph) {
     Write-Host ("Service check - Neo4j Bolt (127.0.0.1:{0}): {1}" -f $neoPortNum, $(if (Test-LoopbackPort $neoPortNum) { "reachable" } else { "not listening" }))
+}
+
+if ($CheckOnly) {
+    Write-Host "CheckOnly complete: all service and scanner override checks passed."
+    exit 0
 }
 
 if (Test-LoopbackPort $ApiPort) {
