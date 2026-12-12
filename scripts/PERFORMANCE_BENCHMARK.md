@@ -133,3 +133,53 @@ Run `.\.venv\Scripts\python.exe -m scripts.parallel_verification_benchmark`. The
 The low-memory control reported one byte below the 1,536 MiB admission floor. It verified 56/56 artifacts in 0.514 s with zero parallel waves. These timings measure artifact verification in a warm filesystem cache. System CPU and RAM include concurrent services.
 
 The PDF worker must finish rendering before a fresh analysis verifies its generated files. At that point the orchestrator still holds the cross-process worker slot. Verification can admit at most two readers for a manifest of at least 4 MiB, on two available CPU cores and with at least 1,536 MiB host headroom. It rechecks admission before each pair and drains the current pair before falling back to sequential reads. Cache hit verification, malware scanning, inference, and publication retain their existing execution order.
+
+## Offline 254-page synthetic benchmark
+
+Use the existing fixture generator to create two attempts with identical PDF bytes and separate synthetic reference directories. The local runner uses a fresh ignored runtime root per attempt, requires live ClamAV and enables PaddleOCR-VL. It calls production document preparation, durable storage, BGE indexing, Neo4j projection, hybrid retrieval, reranking, and the deterministic finding verifier. Authored planning and proposal controls execute only in the benchmark process. The runner clears the Groq key, and it publishes benchmark evidence without committing a production verdict. The production cloud-authorization requirement remains in effect.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.offline_scale_benchmark cold <cold-input-dir> .cache/phase11-cold
+.\.venv\Scripts\python.exe -B -m scripts.offline_scale_benchmark warm <warm-input-dir> .cache/phase11-warm
+.\.venv\Scripts\python.exe -B -m scripts.performance_benchmark score --reference-dir <synthetic-reference-dir> --run-dir .cache/phase11-cold --output <synthetic-score-file>
+```
+
+The scorer runs separately and receives the generated synthetic reference. The runner receives only the authored EML and identity manifest. Local timings include the authored controls and exclude provider inference, independent scoring and database migration. The warm attempt uses a fresh Python process and distinct source and evidence identities against the warmed host and database. It performs full processing again. Committed evidence readback is timed separately in each run.
+
+If the full-population offline reasoning control abstains on the authored request for the summary exhibit, replay that explicit scope separately. The replay verifies only the two calculation tasks on the retrieved summary exhibit and retains the original whole-document decision result. It writes a separate benchmark-only verdict. It never changes published retrieval, the original control result, or fresh-run timings.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.offline_scale_benchmark replay-summary .cache/phase11-cold
+.\.venv\Scripts\python.exe -B -m scripts.performance_benchmark score --summary-replay --reference-dir <synthetic-reference-dir> --run-dir .cache/phase11-cold --output <summary-score-file>
+```
+
+### Measured Phase 11 results
+
+| Local wall-clock component | Cold | Warm |
+|---|---:|---:|
+| Intake with live ClamAV | 16.91 s | 0.66 s |
+| Prepare document through chunking | 628.44 s | 609.61 s |
+| Commit and read back storage | 75.85 s | 11.48 s |
+| Vector indexing | 219.22 s | 194.60 s |
+| Neo4j projection and reconciliation | 10.52 s | 9.48 s |
+| Offline planning control | 0.61 s | 0.55 s |
+| Retrieval, reranking and checkpoint readback | 110.76 s | 101.25 s |
+| Offline verification control | 2.61 s | 2.86 s |
+| Additional committed evidence readback | 5.71 s | 5.67 s |
+| **Fresh local run with offline controls** | **17 min 56.29 s** | **15 min 42.15 s** |
+| Peak sampled process-tree RSS | 3,142 MiB | 3,140 MiB |
+
+Both runs matched 2,243/2,243 independently specified fields with verified chunk ownership. They accounted for 254/254 pages, 52/52 tables, 51/51 chart structures, 360/360 lexical entries and vectors, and 8,375 Neo4j nodes plus 11,860 edges. Each run reported zero failed extraction attempts, reconstruction gaps, source exceptions and chunking failures. The 203 native and 51 raster pages went through normal routing. Verified native proofs satisfied 103 table and chart jobs. Each run initialized its analysis worker, PyMuPDF worker, PaddleOCR model, chunk tokenizer and reranker once. BGE-M3 initialized once for indexing and once for queries.
+
+The main bottlenecks were PaddleOCR inference at 505.06 s cold and 525.77 s warm, BGE-M3 indexing inference at 168.16 s and 155.95 s, and retrieval at 110.76 s and 101.25 s inclusive. Extraction receipts took 555.63 s cold and 582.36 s warm, inclusive of analysis. The chunk worker took 68.98 s and 22.44 s. Nested worker spans overlap the wall-clock rows above. The fresh local runs exceeded the 15-minute ceiling by 176.29 s cold and 42.15 s warm. Provider latency and autonomous provider answer quality were outside these measurements.
+
+Original retrieval Recall@16 was 1.00 cold and 0.67 warm over three authored tasks. Summary-evidence ranks were 2/1/2 cold and 20/1/2 warm. The explicit summary-scope verification replays independently passed all four answer checks in 1.29 s cold and 1.18 s warm. Full-population calculation abstentions remain in the original artifacts, and the decision abstention was verified over the complete retrieval output.
+
+A separate retrieval replay added the authored Exhibit 001 and WS-0001 locators to the two tasks whose original email requests the summary exhibit. The original runs and their timings were preserved. The replay took 106.47 s cold and 116.75 s warm against the committed indexes. Both scored Recall@16 of 1.00 with summary-evidence ranks 1/1/2.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.offline_scale_benchmark replay-retrieval .cache/phase11-warm
+.\.venv\Scripts\python.exe -B -m scripts.performance_benchmark score --retrieval-replay --summary-replay --reference-dir <synthetic-reference-dir> --run-dir .cache/phase11-warm --output <control-score-file>
+```
+
+Recorded benchmark output directories are `.cache/phase11-live-vl`, `.cache/phase11-offline-cold`, and `.cache/phase11-offline-warm`. The independent scores and generated references remain outside the candidate runtime directories.

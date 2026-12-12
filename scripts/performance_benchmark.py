@@ -134,16 +134,42 @@ def covers_offsets(ranges, length):
     return offset == length
 
 
-def score(reference_dir, run_dir):
+def benchmark_retrieval_quality(results, chunking, units, expected_page, focus_terms):
+    """Measure whether each authored task retrieved its scoped evidence at K=16."""
+    chunks = {chunk["id"]: chunk for chunk in chunking["chunks"]}
+    if len(results) != len(focus_terms):
+        return []
+    quality = []
+    for task, terms in zip(results, focus_terms, strict=True):
+        order = task.get("reranked", task["rrf"])
+        relevant = set()
+        for key, chunk in chunks.items():
+            text = normalized(chunk["text"])
+            if any(normalized(term) in text for term in terms) and any(
+                units.get(fragment["unit_id"], {}).get("page") == expected_page for fragment in chunk["fragments"]
+            ):
+                relevant.add(key)
+        ranks = [rank for rank, key in enumerate(order, 1) if key in relevant]
+        hits = set(order[:16]) & relevant
+        quality.append({"relevant_chunks": len(relevant), "hits_at_16": len(hits), "first_rank": min(ranks, default=None),
+                        "recall_at_16": len(hits)/len(relevant) if relevant else None})
+    return quality
+
+
+def score(reference_dir, run_dir, *, summary_replay=False, retrieval_replay=False):
     started = perf_counter()
     truth_bytes = (reference_dir / "expected.json").read_bytes()
     if sha256(truth_bytes).hexdigest() != (reference_dir / "expected.sha256").read_text().strip():
         raise ValueError("The independent reference hash differs.")
     truth = json.loads(truth_bytes)
     intake = load(run_dir / "intake.json")
-    verdict = load(run_dir / "verdict.json")
+    verdict = load(run_dir / ("summary-verdict.json" if summary_replay else "verdict.json"))
+    if summary_replay and (not verdict.get("benchmark_only") or verdict.get("verification_scope") != "summary exhibit"):
+        raise ValueError("Expected an isolated summary verification control.")
     doc = load(run_dir / "document.json")
-    retrieval = load(run_dir / "retrieval.json")
+    retrieval = load(run_dir / ("retrieval-anchored.json" if retrieval_replay else "retrieval.json"))
+    if retrieval_replay and (not verdict.get("benchmark_only") or not retrieval.get("summary_locator_control")):
+        raise ValueError("Expected an isolated retrieval locator control.")
     manifests = doc["manifests"]
     pages = {page["page_number"]: page for page in manifests["extraction"]["pages"]}
     units = {unit["id"]: unit for unit in manifests["reconstruction"]["units"]}
@@ -199,7 +225,21 @@ def score(reference_dir, run_dir):
         )
     decisions = [f for f in verdict["findings"] if "weekend" in f["objective"].lower()]
     answers["weekend_expansion"] = bool(decisions) and all(f["status"] == "abstained" for f in decisions)
-    instructions = {normalized(item["request"]): item["status"] for item in verdict["instructions"]}
+    instructions = [(normalized(item["request"]), item["status"]) for item in verdict["instructions"]]
+
+    def disposition(field, expected_status):
+        expected = normalized(truth[field])
+        matching = [status for text, status in instructions if expected in text]
+        return matching == [expected_status]
+    quality = []
+    if verdict.get("benchmark_only"):
+        summary_page, = [item for item in truth["page_population"] if item["kind"] == "summary"]
+        quality = benchmark_retrieval_quality(
+            retrieval["results"], manifests["chunking"], units, want["source_page"],
+            [summary_page["table_rows"][1][1:],
+             [item["text"] for item in summary_page["fields"] if "growth target" in item["text"].casefold()],
+             [item["text"] for item in summary_page["fields"] if "remains under review" in item["text"].casefold()]],
+        )
     return {
         "stage": "13_evaluation", "wall_ms": (perf_counter()-started)*1000,
         "integrity": (intake["status"] == "accepted" and intake["email"]["sha256"] == truth["eml_sha256"]
@@ -207,14 +247,15 @@ def score(reference_dir, run_dir):
                       and len(intake["attachments"]) == 1
                       and intake["attachments"][0]["integrity"]["sha256"] == truth["pdf_sha256"]
                       and intake["attachments"][0]["scan"]["verdict"] == "clean"),
-        "chronology": (instructions.get(normalized(truth["latest_instruction"])) == "applicable"
-                       and instructions.get(normalized(truth["superseded_instruction"])) == "superseded"),
+        "chronology": (disposition("latest_instruction", "applicable")
+                       and disposition("superseded_instruction", "superseded")),
         "physical_pages_expected": truth["pages"], "physical_pages_accounted": len(pages),
         "page_status": {number: page["status"] for number, page in pages.items()},
         "missing_physical_pages": sorted(set(range(1, truth["pages"]+1))-pages.keys()),
         "expected_fields": fields, "matched_fields": fields-len(missing), "chunk_covered_fields": covered,
         "missing_fields": missing, "structure_checks": structures, "answer_checks": answers,
         "retrieval_tasks": len(retrieval["results"]), "reranker": retrieval["reranker_status"],
+        "offline_retrieval_quality": quality,
         "remaining_evaluator_checks": ["Claim completeness and exact operand citations",
                                        "Committed storage and index reconciliation", "A05 negative controls"],
     }
@@ -233,12 +274,15 @@ def main():
     grade.add_argument("--reference-dir", type=Path, required=True)
     grade.add_argument("--run-dir", type=Path, required=True)
     grade.add_argument("--output", type=Path, required=True)
+    grade.add_argument("--summary-replay", action="store_true")
+    grade.add_argument("--retrieval-replay", action="store_true")
     args = parser.parse_args()
     if args.action == "run":
         run_benchmark(args.input_dir, args.output, args.profile, args.allow_cloud,
                       pause_after_intake=args.pause_after_intake)
     else:
-        save(args.output, score(args.reference_dir, args.run_dir))
+        save(args.output, score(args.reference_dir, args.run_dir, summary_replay=args.summary_replay,
+                                retrieval_replay=args.retrieval_replay))
 
 
 if __name__ == "__main__":
