@@ -6,6 +6,7 @@ param(
     [string]$PostgresPort = $env:POSTGRES_PORT,
     [string]$ClamavTimeoutSeconds = $env:CLAMAV_TIMEOUT_SECONDS,
     [string]$PaddleVlEnabled = $env:PADDLE_VL_ENABLED,
+    [string]$ScannerOverrideCompose = $env:DOCINTEL_SCANNER_COMPOSE,
     [switch]$SkipDocker,
     [switch]$SkipGraph,
     [int]$ApiPort = 8000,
@@ -45,6 +46,16 @@ if ($FrontendMode -eq "trusted") {
     }
 }
 
+if (-not $ScannerOverrideCompose -and $env:DATA_DIR) {
+    $candidateOverride = Join-Path $env:DATA_DIR "evidence\financial-scanner-preflight\compose.scanner.yaml"
+    if (Test-Path $candidateOverride) {
+        $ScannerOverrideCompose = $candidateOverride
+    }
+}
+if ($ScannerOverrideCompose -and -not (Test-Path $ScannerOverrideCompose)) {
+    throw "Configured scanner override Compose file was not found: $ScannerOverrideCompose"
+}
+
 function Test-LoopbackPort {
     param([int]$Port)
     $client = New-Object System.Net.Sockets.TcpClient
@@ -66,7 +77,11 @@ $pgPortNum = if ($env:POSTGRES_PORT) { [int]$env:POSTGRES_PORT } else { 5432 }
 $clamPortNum = if ($env:CLAMAV_PORT) { [int]$env:CLAMAV_PORT } else { 3310 }
 $neoPortNum = if ($env:NEO4J_BOLT_PORT) { [int]$env:NEO4J_BOLT_PORT } else { 7687 }
 
-$composeArgs = @("compose", "--env-file", $EnvFile, "--profile", "scanner")
+$composeArgs = @("compose", "--env-file", $EnvFile, "-f", (Join-Path $RepoRoot "compose.yaml"))
+if ($ScannerOverrideCompose) {
+    $composeArgs += @("-f", $ScannerOverrideCompose)
+}
+$composeArgs += @("--profile", "scanner")
 if (-not $SkipGraph) {
     $composeArgs += @("--profile", "graph")
 }
@@ -85,7 +100,7 @@ $frontendArgs = @(
 
 if ($DryRun) {
     if (-not $SkipDocker) {
-        Write-Host "DryRun - Docker command: docker $($composeArgs -join ' ') up -d"
+        Write-Host "DryRun - Docker command (missing services only, --no-recreate): docker $($composeArgs -join ' ') up -d --no-recreate <missing-services>"
     }
     Write-Host "DryRun - Backend command: $VenvPython $($backendArgs -join ' ')"
     Write-Host "DryRun - Frontend command: $VenvPython $($frontendArgs -join ' ')"
@@ -106,17 +121,34 @@ if (-not $SkipDocker) {
     }
 
     if ($dockerAvailable) {
-        Write-Host "Starting Docker services ($($requiredServices -join ', '))..."
-        & docker @composeArgs up -d
-        if ($LASTEXITCODE -ne 0) {
-            throw "docker compose up -d failed with exit code $LASTEXITCODE."
+        $toStart = @()
+        foreach ($svc in $requiredServices) {
+            $cid = (& docker @composeArgs ps -q $svc | Select-Object -First 1)
+            if ($cid) { $cid = $cid.Trim() }
+            if ($cid) {
+                $running = (& docker inspect --format "{{.State.Running}}" $cid).Trim()
+                if ($running -eq "true") {
+                    Write-Host "Docker service '$svc' is already running (preserved without recreating)."
+                    continue
+                }
+            }
+            $toStart += $svc
+        }
+
+        if ($toStart.Count -gt 0) {
+            Write-Host "Starting stopped/missing Docker services ($($toStart -join ', '))..."
+            & docker @composeArgs up -d --no-recreate @toStart
+            if ($LASTEXITCODE -ne 0) {
+                throw "docker compose up -d --no-recreate failed with exit code $LASTEXITCODE."
+            }
         }
 
         $deadline = (Get-Date).AddSeconds(180)
         while ($true) {
             $unhealthy = @()
             foreach ($svc in $requiredServices) {
-                $cid = (& docker @composeArgs ps -q $svc | Select-Object -First 1).Trim()
+                $cid = (& docker @composeArgs ps -q $svc | Select-Object -First 1)
+                if ($cid) { $cid = $cid.Trim() }
                 if (-not $cid) {
                     $unhealthy += "${svc}:missing"
                     continue
@@ -135,9 +167,23 @@ if (-not $SkipDocker) {
             Start-Sleep -Seconds 3
         }
         Write-Host "Docker services healthy ($($requiredServices -join ', '))."
+
+        $clamCid = (& docker @composeArgs ps -q clamav | Select-Object -First 1)
+        if ($clamCid) {
+            $clamMounts = (& docker inspect --format '{{range .Mounts}}{{.Destination}}={{.Source}}|{{end}}' $clamCid.Trim())
+            $clamMount = ($clamMounts -split '\|' | Where-Object { $_ -like '/etc/clamav/clamd.conf=*' } | Select-Object -First 1) -replace '^/etc/clamav/clamd\.conf=', ''
+            Write-Host "ClamAV active config mount: $clamMount"
+            if ($ScannerOverrideCompose -and ($clamMount -notmatch "financial-scanner-preflight")) {
+                Write-Warning "Running ClamAV container does not use the approved financial scanner override mount ($ScannerOverrideCompose). Recreate only with explicit approval."
+            }
+        }
     } else {
         Write-Host "Docker Engine CLI unavailable in this session; verifying pre-started loopback services..."
     }
+}
+
+if ($ScannerOverrideCompose -and (-not $env:CLAMAV_TIMEOUT_SECONDS -or [double]$env:CLAMAV_TIMEOUT_SECONDS -lt 360)) {
+    Write-Warning "Scanner override is present, but CLAMAV_TIMEOUT_SECONDS ($($env:CLAMAV_TIMEOUT_SECONDS)) is under 360s. Pass -ClamavTimeoutSeconds 420."
 }
 
 if (-not (Test-LoopbackPort $pgPortNum)) {
