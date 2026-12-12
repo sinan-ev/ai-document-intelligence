@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import load_settings
@@ -18,7 +18,7 @@ from app.indexing.graph import compare_evidence_neighbors, graph_snapshot, sync_
 from app.indexing.vector_index import index_census, index_probe, index_revision
 from app.storage.document import Finding, admit_snapshot, digest, put_snapshot, readback
 from app.storage.postgres import migrate, open_engine
-from app.storage.schema_v1 import jobs, records, revisions
+from app.storage.schema_v1 import embeddings, jobs, records, revisions
 from tests.integration.test_pdf_extraction import pre_scanned
 
 
@@ -145,11 +145,34 @@ def test_failed_embedding_no_partial_vectors(database, business, monkeypatch):
         assert db.execute(select(jobs.c.status).where(jobs.c.revision_id == revision,
                                                      jobs.c.stage == "vector")).scalar_one() == "failed"
 
+    calls = []
+
+    def recover(_, rows):
+        from scripts.fetch_bge_m3_tokenizer import REVISION
+        calls.append([row["id"] for row in rows])
+        return {"model_revision": REVISION, "duration_ms": 1,
+                "vectors": [dict(id=row["id"], value=[1.0, *([0.0] * 1023)]) for row in reversed(rows)]}
+
+    monkeypatch.setattr("app.indexing.vector_index.embed_local", recover)
+    assert index_revision(engine, settings, revision)["complete"]
+    missing = calls[0][0]
+    with engine.begin() as db:
+        db.execute(delete(embeddings).where(embeddings.c.revision_id == revision, embeddings.c.chunk_id == missing))
+    repaired = index_revision(engine, settings, revision)
+    assert repaired["complete"] and calls[1] == [missing]
+    assert index_census(engine, revision)["vectors"] == 9
+    assert index_revision(engine, settings, revision) == repaired
+    assert len(calls) == 2
+
+
 
 @pytest.mark.skipif(os.environ.get("STEP08_BGE") != "1", reason="requires the staged BGE-M3 weights")
 def test_live_bge_fts_and_vector_readback(database, business):
-    engine, settings, _ = database
-    revision = put_snapshot(engine, business)["revision_id"]
+    engine, settings, identities = database
+    evidence = next(row["payload"]["id"] for row in business.records if row["kind"] == "unit")
+    fresh = Finding(text=f"Synthetic live vector control {uuid4()}.", status="uncertain", evidence=[evidence])
+    snapshot = admit_snapshot(settings, *identities["business"], budget=64, findings=[fresh])
+    revision = put_snapshot(engine, snapshot)["revision_id"]
     result = index_revision(engine, settings, revision)
     assert index_census(engine, revision) == {"eligible": 9, "fts": 9, "vectors": 9, "complete": True}
     assert index_revision(engine, settings, revision) == result

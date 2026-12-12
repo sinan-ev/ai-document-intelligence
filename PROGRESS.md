@@ -624,3 +624,10 @@ The ignored manifest `.cache/assessment-preflight.json` records SHA-256 and byte
 - The ClamAV-cleared synthetic route comparison matched 4/4 pages and 47/47 evidence records, including table cells. Elapsed time was 78.67 s for the previous route and 70.35 s for Phase 5. Peak sampled process-tree RAM was 1,466 MiB and 1,507 MiB, respectively. [Benchmark and reproduction commands](scripts/PERFORMANCE_BENCHMARK.md)
 - Focused regression passed 162 tests with one skip and one deliberate deselection. The live scan, extraction, artifact tampering and restart controls used synthetic inputs.
 - Live PaddleOCR-VL multi-batch validation remains deferred. The existing 3,072 MiB admission guard and 3,328 MiB benchmark threshold remain in effect.
+
+## Runtime optimization Phase 6
+
+- BGE-M3 reuses one verified CPU FP32 model across bounded batches of unique texts. Per-input token validation remains in force. Narrower batches retry allocation errors, and stable IDs receive vectors in their original mapping.
+- Indexing serializes writers per revision and commits vector repairs and completion together. Failed requests preserve the previously committed population. Retry embeds only missing or incompatible vectors and verifies complete vector and lexical coverage.
+- The deterministic low-memory PaddleOCR-VL refusal and the public synthetic fixture's table cells, coordinates, footnote and rotated provenance passed. The evaluator-reference test remains outside this run.
+- The Phase 6 CPU control matched all four rankings and all 28 vectors within 7.45e-8 maximum absolute coordinate error. Inference took 6.78 s on the baseline and 2.07 s on Phase 6. [Benchmark results](scripts/PERFORMANCE_BENCHMARK.md)

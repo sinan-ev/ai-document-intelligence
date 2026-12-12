@@ -144,19 +144,28 @@ def test_persistent_worker_rejects_artifact_tampering_between_batches(tmp_path):
 
 
 def test_paddle_vl_ram_guard_preserved_in_persistent_worker(tmp_path):
-    analysis = _prepare_synthetic_stage(tmp_path, page_count=4)
-    scan_page = analysis["pages"][3]
-    art = next(a for a in scan_page["artifacts"] if a["name"].endswith(("-upright.png", "-raw.png")))
-    job = dict(key="vl-1", region="r-vl", page_number=4, bbox=scan_page["source_box"],
-               figure_bbox=scan_page["source_box"], artifact=art)
-    import psutil
-    if psutil.virtual_memory().available >= 3 * 1024**3:
-        pytest.skip("Host currently has >= 3 GiB free RAM; guard refusal tested when < 3 GiB.")
-    with PersistentWorkerSession("PaddleOCR-VL", tmp_path, analysis["sha256"], 30) as worker:
-        outcome = worker.execute([job])
-        assert outcome["results"]["vl-1"]["status"] == "failed"
-        assert outcome["results"]["vl-1"]["error"] == "visual_insufficient_available_ram"
-        assert worker.process is None
+    from app.core.config import PROJECT_ROOT
+
+    # Exercise the same worker initialization path at one byte below the guard,
+    # regardless of the current host state. The real approved assets are verified.
+    program = """
+import sys
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import patch
+from app.extraction import pdf_worker
+from app.extraction.visual_vl import MIN_AVAILABLE_BYTES
+assert MIN_AVAILABLE_BYTES == 3072 * 1024**2
+with patch('psutil.virtual_memory', return_value=SimpleNamespace(available=MIN_AVAILABLE_BYTES-1)):
+    with ExitStack() as stack:
+        reader, build, _, error = pdf_worker.init_engine(
+            {'tool': 'PaddleOCR-VL', 'cache': sys.argv[1]}, stack,
+        )
+assert reader is None and build is None and error == 'visual_insufficient_available_ram', error
+"""
+    python = PROJECT_ROOT / ".venv-paddle/Scripts/python.exe"
+    cache = PROJECT_ROOT / ".cache/paddle-vl-scale"
+    subprocess.run([str(python), "-B", "-c", program, str(cache)], check=True, timeout=60)
 
 
 def test_persistent_worker_timeout_cleans_up_child_processes(tmp_path, monkeypatch):

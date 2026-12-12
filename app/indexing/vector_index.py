@@ -1,5 +1,6 @@
 """Transactional BGE-M3 indexing and exact PostgreSQL readback."""
 
+from hashlib import sha256
 import json
 import os
 import subprocess
@@ -27,9 +28,13 @@ def mark_job(engine, revision_id, stage, status, detail):
 
 def index_census(engine, revision_id):
     with engine.connect() as db:
-        eligible = db.execute(select(chunks.c.id, chunks.c.body_sha256, chunks.c.lexical).where(
-            chunks.c.revision_id == revision_id)).all()
-        actual = db.execute(select(embeddings.c.chunk_id, embeddings.c.input_sha256, embeddings.c.model_revision)
+        return _index_census(db, revision_id)
+
+
+def _index_census(db, revision_id):
+    eligible = db.execute(select(chunks.c.id, chunks.c.body_sha256, chunks.c.lexical).where(
+        chunks.c.revision_id == revision_id)).all()
+    actual = db.execute(select(embeddings.c.chunk_id, embeddings.c.input_sha256, embeddings.c.model_revision)
                             .where(embeddings.c.revision_id == revision_id)).all()
     expected = {(item.id, item.body_sha256, REVISION) for item in eligible}
     lexical = {item.id for item in eligible if item.lexical is not None}
@@ -41,7 +46,7 @@ def embed_local(settings, rows):
     path = PROJECT_ROOT / ".cache/bge-m3-model" / REVISION
     if not (path / "pytorch_model.bin").is_file():
         raise IndexingError("bge_m3_weights_unavailable")
-    return run_model(settings, "embedding_worker.py", dict(model=str(path), chunks=rows), "embeddings.json")
+    return run_model(settings, "embedding_worker.py", dict(model=str(path), chunks=rows, batch_size=settings.embedding_batch_size), "embeddings.json")
 
 
 @measured(None, "worker_wall")
@@ -69,7 +74,7 @@ def run_model(settings, worker, payload, output):
             result = json.loads(read_result(stage / output))
             metrics = result.pop("performance", {})
             model = "embedding" if worker == "embedding_worker.py" else "reranking"
-            for field in ("model_init_ms", "inference_ms", "batches", "items", "asset_verify_ms"):
+            for field in ("model_init_ms", "inference_ms", "batches", "batch_retries", "items", "unique_items", "model_initializations", "asset_verify_ms"):
                 record(f"{model}_{field}", metrics.get(field))
             return result
         except subprocess.TimeoutExpired:
@@ -98,42 +103,48 @@ def validate_vectors(result, expected, revision_id):
 
 @measured(8, "stage")
 def index_revision(engine, settings, revision_id):
-    census = index_census(engine, revision_id)
-    with engine.connect() as db:
-        state = db.execute(select(jobs.c.status, jobs.c.detail).where(
-            jobs.c.revision_id == revision_id, jobs.c.stage == "vector")).one()
-        rows = [dict(row) for row in db.execute(select(chunks.c.id, chunks.c.body, chunks.c.tokens,
-                                                     chunks.c.body_sha256).where(chunks.c.revision_id == revision_id)
-                                                .order_by(chunks.c.id)).mappings()]
-    if state.status == "complete" and census["complete"]:
-        record("checkpoint_hits")
-        return {**state.detail, **census}
-    expected = {row["id"]: row["body_sha256"] for row in rows}
-    try:
-        output = embed_local(settings, rows) if rows else dict(model_revision=REVISION, vectors=[], duration_ms=0)
-        values = validate_vectors(output, expected, revision_id)
-        with engine.begin() as db:
-            db.execute(select(jobs.c.revision_id).where(
-                jobs.c.revision_id == revision_id, jobs.c.stage == "vector").with_for_update())
-            if values:
-                statement = insert(embeddings)
-                db.execute(statement.on_conflict_do_update(
-                    index_elements=[embeddings.c.revision_id, embeddings.c.chunk_id],
-                    set_={column: getattr(statement.excluded, column) for column in ("value", "model_revision", "input_sha256")},
-                ), values)
-        checked = index_census(engine, revision_id)
-        if not checked["complete"]:
-            raise IndexingError("committed_index_population_mismatch")
-    except (IndexingError, OSError, ValueError, KeyError, TypeError) as exc:
-        code = str(exc) if isinstance(exc, IndexingError) else "embedding_worker_or_payload_invalid"
-        mark_job(engine, revision_id, "vector", "failed", {"error": code})
-        raise IndexingError(code) from None
-    except Exception:
-        mark_job(engine, revision_id, "vector", "failed", {"error": "embedding_transaction_failed"})
-        raise IndexingError("embedding_transaction_failed") from None
-    detail = {**checked, "model_revision": REVISION, "duration_ms": output["duration_ms"],
-              "peak_working_set_bytes": output.get("peak_working_set_bytes")}
-    mark_job(engine, revision_id, "vector", "complete", detail)
+    error = None
+    with engine.begin() as db:
+        job = (jobs.c.revision_id == revision_id, jobs.c.stage == "vector")
+        state = db.execute(select(jobs.c.status, jobs.c.detail).where(*job).with_for_update()).one()
+        census = _index_census(db, revision_id)
+        if state.status == "complete" and census["complete"]:
+            record("checkpoint_hits")
+            return {**state.detail, **census}
+        try:
+            with db.begin_nested():
+                rows = [dict(row) for row in db.execute(select(
+                    chunks.c.id, chunks.c.body, chunks.c.tokens, chunks.c.body_sha256,
+                ).where(chunks.c.revision_id == revision_id).order_by(chunks.c.id)).mappings()]
+                existing = {chunk_id: digest for chunk_id, digest in db.execute(select(
+                    embeddings.c.chunk_id, embeddings.c.input_sha256,
+                ).where(embeddings.c.revision_id == revision_id, embeddings.c.model_revision == REVISION))}
+                if any(sha256(row["body"].encode()).hexdigest() != row["body_sha256"] for row in rows):
+                    raise IndexingError("stored_chunk_digest_mismatch")
+                pending = [row for row in rows if existing.get(row["id"]) != row["body_sha256"]]
+                record("embedding_chunks_reused", len(rows) - len(pending))
+                output = (embed_local(settings, pending) if pending else
+                          dict(model_revision=REVISION, vectors=[], duration_ms=0))
+                values = validate_vectors(output, {row["id"]: row["body_sha256"] for row in pending}, revision_id)
+                if values:
+                    statement = insert(embeddings)
+                    db.execute(statement.on_conflict_do_update(
+                        index_elements=[embeddings.c.revision_id, embeddings.c.chunk_id],
+                        set_={key: getattr(statement.excluded, key) for key in ("value", "model_revision", "input_sha256")},
+                    ), values)
+                checked = _index_census(db, revision_id)
+                if not checked["complete"]:
+                    raise IndexingError("committed_index_population_mismatch")
+                detail = {**checked, "model_revision": REVISION, "duration_ms": output["duration_ms"],
+                          "peak_working_set_bytes": output.get("peak_working_set_bytes")}
+        except (IndexingError, OSError, ValueError, KeyError, TypeError) as exc:
+            error = str(exc) if isinstance(exc, IndexingError) else "embedding_worker_or_payload_invalid"
+        except Exception:
+            error = "embedding_transaction_failed"
+        db.execute(update(jobs).where(*job).values(status="failed" if error else "complete",
+                   detail={"error": error} if error else detail, updated_at=func.now()))
+    if error:
+        raise IndexingError(error)
     return detail
 
 

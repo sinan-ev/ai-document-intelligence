@@ -68,3 +68,19 @@ The local control compares the previous routing policy with Phase 5 in the same 
 Both runs produced identical source boxes, polygons, text and table cells. Each recovered six OCR lines from the embedded image and six from the full-page scan, the raster table caption and six cells including `-24.50`, and the chart footnote and grounded April 93, May 113 and June 103 mark relationships. The control included 90° and 270° PDF rotations. The chart resolved through the existing native proof. A focused test exercised the full-page visual retry with simulated model output.
 
 This sequential pair ran 8.32 s faster with a 41 MiB higher sampled RSS peak. Wall time includes preprocessing, artifact checks and worker startup and excludes intake and scanning. Process-tree RSS was sampled every 250 ms and excludes Docker services. These measurements represent one baseline-first pair. The retained receipts are under `.cache/phase5-baseline-final` and `.cache/phase5-regions-final`. PaddleOCR-VL live multi-batch inference remains deferred with the 3,072 MiB admission guard and 3,328 MiB benchmark threshold.
+
+## Phase 6 BGE-M3 benchmark
+
+Run `.\.venv\Scripts\python.exe -m scripts.embedding_benchmark` from the checkout. The harness compares the worker at `cb88663` with the current worker in separate offline CPU processes using the same pinned weights. The 28 authored inputs comprise eight distinct texts and 20 repeats. Four queries rank four authored topics by cosine similarity.
+
+| Measure | Baseline | Phase 6 |
+|---|---:|---:|
+| Worker wall time including startup and verification | 48.48 s | 47.29 s |
+| Inference time | 6.78 s | 2.07 s |
+| Model initializations | 1 | 1 |
+| Inference batches reported | 14 | 2 |
+| Peak sampled process-tree RSS | 2,292 MiB | 2,299 MiB |
+| Peak worker working set | 2,234 MiB | 2,237 MiB |
+| Correct top-ranked topics | 4/4 | 4/4 |
+
+All rankings matched. Across 28 normalized 1,024-dimensional vectors the maximum absolute coordinate difference was 7.45e-8, within the 1e-5 allowance for FP32 rounding across batch layouts. Peak RAM was slightly higher in this baseline-first pair. The duplicate-heavy workload measures the benefit of exact deduplication alongside removal of the discarded probe forward and memory-aware batching. The worker releases the single resident model when the request ends.

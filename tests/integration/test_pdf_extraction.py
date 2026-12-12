@@ -200,3 +200,28 @@ def test_failed_publication_restarts_without_duplicate_receipts(pre_scanned, mon
     result = extractor.extract(run, document, options)
     assert result.status == "partial" and result.pages[0].status == "failed"
     assert len(set(root.glob("*/manifest.json")) - snapshots) == 1
+
+def test_public_synthetic_table_and_coordinates(pre_scanned):
+    """Verify the public generator's layout without reading evaluator material."""
+    settings, receipts = pre_scanned
+    result = service.PdfExtractionService(settings).extract(*receipts["business"])
+    assert result.page_count == 2
+    readings = list(all_elements(result.pages[0]))
+    table, = [e for e in readings if e.kind == "table" and not e.supporting]
+    expected = [
+        ["Metric", "FY 2024", "FY 2025"], ["Company revenue [1]", "1,000", "1,200"],
+        ["Company profit", "200", "250"], ["Revenue growth target", "N/A", "15%"],
+    ]
+    row_edges = [167, 200, 233, 266, 299]
+    column_edges = [54, 330, 444, 558]
+    positions = {(cell.attributes["row"], cell.attributes["column"]) for cell in table.cells}
+    assert len(table.cells) == 12 and positions == {(r, c) for r in range(4) for c in range(3)}
+    for cell in table.cells:
+        row, col = cell.attributes["row"], cell.attributes["column"]
+        authored = expected[row][col]
+        assert normalized(cell.raw_text).replace(" ", "") == authored.replace(" ", "")
+        x0, y0, x1, y1 = cell.bbox
+        assert row_edges[row] < (y0+y1)/2 < row_edges[row+1]
+        assert column_edges[col] < (x0+x1)/2 < column_edges[col+1]
+    assert any(e.raw_text and e.raw_text.startswith("[1] Revenue excludes VAT") for e in readings)
+    assert any(e.raw_text == "Packet provenance" for e in all_elements(result.pages[1]))
