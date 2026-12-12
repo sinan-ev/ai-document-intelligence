@@ -117,3 +117,19 @@ Run `.\.venv\Scripts\python.exe -m scripts.retrieval_io_benchmark` with the exis
 | Correct top-ranked chunks | 12/12 | 12/12 |
 
 Every returned ranking, evidence row, provenance link and protected set matched. The timing includes the retrieval completeness check, checkpoint publication and a verified readback. Disk figures count application file reads and logical bytes, including checksum sidecars. Peak RAM excludes PostgreSQL and Neo4j. This was a single baseline-first paired run.
+
+## Phase 9 bounded artifact verification
+
+Run `.\.venv\Scripts\python.exe -m scripts.parallel_verification_benchmark`. The control warms a fixed set of 56 authored PNGs, then alternates three sequential and three controlled trials using the same 176,446,119 bytes and expected SHA-256 values. Each trial verifies every artifact exactly once. Wall time and CPU use are medians. Peak RAM is the highest sampled system usage across all trials in each mode.
+
+| Measure | Sequential | Controlled |
+|---|---:|---:|
+| Verification wall time | 0.513 s | 0.289 s |
+| Process CPU use, with one core at 100% | 94.8% | 167.0% |
+| System CPU use | 50.6% | 61.6% |
+| Peak system RAM in use | 12,979 MiB | 12,990 MiB |
+| Artifacts verified per trial | 56/56 | 56/56 |
+
+The low-memory control reported one byte below the 1,536 MiB admission floor. It verified 56/56 artifacts in 0.514 s with zero parallel waves. These timings measure artifact verification in a warm filesystem cache. System CPU and RAM include concurrent services.
+
+The PDF worker must finish rendering before a fresh analysis verifies its generated files. At that point the orchestrator still holds the cross-process worker slot. Verification can admit at most two readers for a manifest of at least 4 MiB, on two available CPU cores and with at least 1,536 MiB host headroom. It rechecks admission before each pair and drains the current pair before falling back to sequential reads. Cache hit verification, malware scanning, inference, and publication retain their existing execution order.

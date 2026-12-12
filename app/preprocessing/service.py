@@ -1,5 +1,7 @@
 """Admit only published PDF attachments and atomically publish analysis receipts."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 import subprocess
@@ -8,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
+import psutil
 from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT, Settings
@@ -65,16 +68,58 @@ def read_result(path: Path) -> bytes:
     return data
 
 
-def verify_images(root: Path, result: PdfAnalysis) -> None:
-    total = 0
-    for page in result.pages:
-        for image in page.artifacts:
-            total += image.size_bytes
-            if total > result.options.max_artifact_bytes:
-                raise StorageError("Artifact budget exceeded")
-            integrity = Integrity(sha256=image.sha256, size_bytes=image.size_bytes)
-            with verified_artifact(root / image.name, integrity):
-                pass
+MIN_PARALLEL_VERIFY_BYTES = 1536 * 1024**2
+MIN_PARALLEL_ARTIFACT_BYTES = 4 * 1024**2
+VERIFY_WORKERS = 2
+
+
+def verification_headroom():
+    try:
+        affinity = getattr(psutil.Process(), "cpu_affinity", None)
+        return ((psutil.cpu_count(logical=False) or 1) >= VERIFY_WORKERS
+                and (affinity is None or len(affinity()) >= VERIFY_WORKERS)
+                and psutil.virtual_memory().available >= MIN_PARALLEL_VERIFY_BYTES)
+    except (OSError, psutil.Error):
+        return False
+
+
+def verify_image(root, image):
+    integrity = Integrity(sha256=image.sha256, size_bytes=image.size_bytes)
+    with verified_artifact(root / image.name, integrity):
+        pass
+
+
+@measured(None, "artifact_verification")
+def verify_images(root: Path, result: PdfAnalysis, *, parallel=False) -> None:
+    """Verify files in manifest order. The caller must hold the worker slot to opt in."""
+    images = [image for page in result.pages for image in page.artifacts]
+    total = sum(image.size_bytes for image in images)
+    if total > result.options.max_artifact_bytes:
+        raise StorageError("Artifact budget exceeded")
+    remaining = iter(images)
+    if parallel and len(images) >= VERIFY_WORKERS and total >= MIN_PARALLEL_ARTIFACT_BYTES:
+        with ExitStack() as stack:
+            pool = None
+            for offset in range(0, len(images) - 1, VERIFY_WORKERS):
+                if not verification_headroom():
+                    record("artifact_verify_resource_fallback")
+                    break
+                if pool is None:
+                    pool = stack.enter_context(ThreadPoolExecutor(max_workers=VERIFY_WORKERS,
+                                                                  thread_name_prefix="artifact-verify"))
+                pending = [pool.submit(verify_image, root, next(remaining)) for _ in range(VERIFY_WORKERS)]
+                try:
+                    # Resolve in source order so concurrent failures are reported consistently.
+                    for task in pending:
+                        task.result()
+                finally:
+                    for task in pending:
+                        task.cancel()
+                record("artifact_verify_parallel_batches")
+                # Worker threads have no trace context. These bytes were independently verified.
+                record("artifact_verified_bytes", sum(image.size_bytes for image in images[offset:offset+VERIFY_WORKERS]))
+    for image in remaining:
+        verify_image(root, image)
 
 
 @measured(3, "worker_wall")
@@ -162,7 +207,8 @@ class PdfAnalysisService:
                             raise SecurityError("PDF changed after scan verification")
                         result = run_worker(stage, identity, settings.pdf_analysis_timeout_seconds)
                         self.verify_identity(result, identity)
-                        verify_images(stage, result)
+                        # The PDF worker has exited and this process still owns its slot.
+                        verify_images(stage, result, parallel=True)
                         target.unlink()
                         (stage / "worker.json").unlink()
                         data = result.model_dump_json().encode("utf-8")
