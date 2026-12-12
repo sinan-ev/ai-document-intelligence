@@ -6,6 +6,8 @@ param(
     [string]$PostgresPort = $env:POSTGRES_PORT,
     [string]$ClamavTimeoutSeconds = $env:CLAMAV_TIMEOUT_SECONDS,
     [string]$PaddleVlEnabled = $env:PADDLE_VL_ENABLED,
+    [switch]$SkipDocker,
+    [switch]$SkipGraph,
     [int]$ApiPort = 8000,
     [int]$UiPort = 8501,
     [switch]$DryRun
@@ -25,8 +27,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "Virtual environment dependency check failed."
 }
 
-if (-not (Test-Path (Join-Path $RepoRoot ".env"))) {
-    Write-Warning "Local .env file was not found. Copy .env.example to .env and configure required credentials before intake or storage."
+$EnvFile = Join-Path $RepoRoot ".env"
+if (-not (Test-Path $EnvFile)) {
+    throw "Local .env file was not found at $EnvFile. Copy .env.example to .env and configure required credentials first."
 }
 
 if ($DataDir) { $env:DATA_DIR = $DataDir }
@@ -63,9 +66,11 @@ $pgPortNum = if ($env:POSTGRES_PORT) { [int]$env:POSTGRES_PORT } else { 5432 }
 $clamPortNum = if ($env:CLAMAV_PORT) { [int]$env:CLAMAV_PORT } else { 3310 }
 $neoPortNum = if ($env:NEO4J_BOLT_PORT) { [int]$env:NEO4J_BOLT_PORT } else { 7687 }
 
-Write-Host ("Service check - PostgreSQL (127.0.0.1:{0}): {1}" -f $pgPortNum, $(if (Test-LoopbackPort $pgPortNum) { "reachable" } else { "not listening" }))
-Write-Host ("Service check - ClamAV (127.0.0.1:{0}): {1}" -f $clamPortNum, $(if (Test-LoopbackPort $clamPortNum) { "reachable" } else { "not listening" }))
-Write-Host ("Service check - Neo4j Bolt (127.0.0.1:{0}): {1}" -f $neoPortNum, $(if (Test-LoopbackPort $neoPortNum) { "reachable" } else { "not listening" }))
+$composeArgs = @("compose", "--env-file", $EnvFile, "--profile", "scanner")
+if (-not $SkipGraph) {
+    $composeArgs += @("--profile", "graph")
+}
+$requiredServices = if ($SkipGraph) { @("postgres", "clamav") } else { @("postgres", "clamav", "neo4j") }
 
 $backendArgs = @("-B", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$ApiPort", "--workers", "1")
 $frontendArgs = @(
@@ -79,9 +84,83 @@ $frontendArgs = @(
 )
 
 if ($DryRun) {
+    if (-not $SkipDocker) {
+        Write-Host "DryRun - Docker command: docker $($composeArgs -join ' ') up -d"
+    }
     Write-Host "DryRun - Backend command: $VenvPython $($backendArgs -join ' ')"
     Write-Host "DryRun - Frontend command: $VenvPython $($frontendArgs -join ' ')"
     exit 0
+}
+
+if (-not $SkipDocker) {
+    $dockerAvailable = $false
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & docker info *> $null
+        $dockerAvailable = ($LASTEXITCODE -eq 0)
+    } catch {
+        $dockerAvailable = $false
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+
+    if ($dockerAvailable) {
+        Write-Host "Starting Docker services ($($requiredServices -join ', '))..."
+        & docker @composeArgs up -d
+        if ($LASTEXITCODE -ne 0) {
+            throw "docker compose up -d failed with exit code $LASTEXITCODE."
+        }
+
+        $deadline = (Get-Date).AddSeconds(180)
+        while ($true) {
+            $unhealthy = @()
+            foreach ($svc in $requiredServices) {
+                $cid = (& docker @composeArgs ps -q $svc | Select-Object -First 1).Trim()
+                if (-not $cid) {
+                    $unhealthy += "${svc}:missing"
+                    continue
+                }
+                $health = (& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" $cid).Trim()
+                if ($health -ne "healthy" -and $health -ne "running") {
+                    $unhealthy += "${svc}:${health}"
+                }
+            }
+            if ($unhealthy.Count -eq 0) {
+                break
+            }
+            if ((Get-Date) -ge $deadline) {
+                throw "Docker services did not become healthy in time: $($unhealthy -join ', ')"
+            }
+            Start-Sleep -Seconds 3
+        }
+        Write-Host "Docker services healthy ($($requiredServices -join ', '))."
+    } else {
+        Write-Host "Docker Engine CLI unavailable in this session; verifying pre-started loopback services..."
+    }
+}
+
+if (-not (Test-LoopbackPort $pgPortNum)) {
+    throw "PostgreSQL is not reachable on 127.0.0.1:$pgPortNum. Start Docker Compose or set POSTGRES_PORT to the active host port."
+}
+if (-not (Test-LoopbackPort $clamPortNum)) {
+    throw "ClamAV is not reachable on 127.0.0.1:$clamPortNum. Start Docker Compose scanner profile before launching."
+}
+if ((-not $SkipGraph) -and (-not (Test-LoopbackPort $neoPortNum))) {
+    Write-Warning "Neo4j Bolt is not reachable on 127.0.0.1:$neoPortNum. Graph indexing/retrieval requires the graph profile."
+}
+
+Write-Host "Service check - PostgreSQL (127.0.0.1:$pgPortNum): reachable"
+Write-Host "Service check - ClamAV (127.0.0.1:$clamPortNum): reachable"
+if (-not $SkipGraph) {
+    Write-Host ("Service check - Neo4j Bolt (127.0.0.1:{0}): {1}" -f $neoPortNum, $(if (Test-LoopbackPort $neoPortNum) { "reachable" } else { "not listening" }))
+}
+
+if (Test-LoopbackPort $ApiPort) {
+    throw "Port $ApiPort is already in use. Stop the existing FastAPI process or pass -ApiPort."
+}
+if (Test-LoopbackPort $UiPort) {
+    throw "Port $UiPort is already in use. Stop the existing Streamlit process or pass -UiPort."
 }
 
 $apiProcess = Start-Process -FilePath $VenvPython -ArgumentList $backendArgs -WorkingDirectory $RepoRoot -PassThru

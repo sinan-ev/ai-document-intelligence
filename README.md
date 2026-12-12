@@ -47,11 +47,11 @@ Frontend:
 ```powershell
 .\.venv\Scripts\python.exe -B -m streamlit run frontend/streamlit_app.py --server.address 127.0.0.1 --server.port 8501
 ```
-Or launch both with environment, venv, restricted-mode, and health checks via:
+Or launch Docker services (`postgres`, `clamav`, `neo4j`), FastAPI, and Streamlit together with one command:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\start_app.ps1
 ```
-Pass `-DryRun` to inspect commands without starting processes, or `-FrontendMode trusted` when running under the restricted Windows runtime account (`*\DocIntelRuntime`).
+Pass `-DryRun` to inspect commands without starting processes, `-SkipDocker` if containers are already managed by another user session, `-SkipGraph` to omit Neo4j, or `-FrontendMode trusted` when running under the restricted Windows runtime account (`*\DocIntelRuntime`). Local development overrides can be passed via `-DataDir D:\DocIntelRuntimeData -PostgresPort 15432 -ClamavTimeoutSeconds 420 -PaddleVlEnabled true`.
 
 3. **Verify service health**:
 - FastAPI: `GET http://127.0.0.1:8000/health` returns `{"status":"ok","scope":"application"}` (allow ~7–10 s for cold module import).
