@@ -1,0 +1,114 @@
+import json
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from app.core.exceptions import IndexingError
+from app.indexing.reranker_worker import score_pairs
+from app.indexing.vector_index import run_model
+from app.retrieval.service import RERANKER_REVISION, apply_reranking
+
+
+def test_reranker_reuses_pairs_and_preserves_candidates_after_allocation_failure():
+    first = {"query": "pencils", "chunks": [{"id": "a", "body": "4"}, {"id": "b", "body": "2"},
+                                         {"id": "long", "body": "101"}]}
+    second = {"query": "pencils", "chunks": [{"id": "copied", "body": "4"}, {"id": "different", "body": "3"}]}
+    calls = []
+
+    def tokenize(_, body):
+        return {"input_ids": [int(body)] * int(body)}
+
+    def infer(features):
+        calls.append([len(feature["input_ids"]) for feature in features])
+        if len(features) > 1:
+            raise RuntimeError("CPU allocator out of memory")
+        return [float(length) for length in calls[-1]]
+
+    batches, forwards, retries, count = score_pairs([first, second], tokenize, infer, 100, lambda: 2**32, 4)
+    assert (forwards, retries, count) == (3, 1, 4)
+    assert calls == [[4, 3, 2], [4], [3], [2]]
+    assert batches == [{"scores": {"a": 4., "b": 2.}, "unscored": ["long"]},
+                       {"scores": {"copied": 4., "different": 3.}, "unscored": []}]
+
+
+def test_close_pairs_use_singleton_scores_and_ties_keep_candidate_order():
+    batch = {"query": "units", "chunks": [{"id": "b", "body": "b"}, {"id": "a", "body": "a"}]}
+    calls = []
+
+    def tokenize(_, body):
+        return {"input_ids": [body]}
+
+    def infer(features):
+        calls.append(len(features))
+        return [1.0, 1.000001] if len(features) > 1 else [1.0]
+
+    scores, _, _, _ = score_pairs([batch], tokenize, infer, 8, lambda: 2**32, 4)
+    result = {"rrf": ["b", "a", "tail"], "protected_ids": ["tail"]}
+    scores[0]["scores"] = {"a": 1.0, "b": 1.0}
+    apply_reranking([result], [batch], {"revision": RERANKER_REVISION, "batches": scores})
+    assert calls == [2, 1, 1]
+    assert result["reranked"] == ["b", "a", "tail"]
+    assert result["protected_ids"] == ["tail"]
+
+
+def test_incomplete_reranking_keeps_entire_original_result():
+    results = [{"rrf": ["a"]}, {"rrf": ["b"]}]
+    batches = [{"chunks": [{"id": "a"}]}, {"chunks": [{"id": "b"}]}]
+    with pytest.raises(IndexingError, match="invalid_reranker_scores"):
+        apply_reranking(results, batches, {
+            "revision": RERANKER_REVISION,
+            "batches": [{"scores": {"a": 1.0}, "unscored": []}, {"scores": {}, "unscored": []}],
+        })
+    assert results == [{"rrf": ["a"]}, {"rrf": ["b"]}]
+
+
+def test_timed_out_worker_discards_partial_output_and_can_restart(tmp_path, monkeypatch):
+    stages = []
+
+    def worker(command, *, cwd, timeout, **kwargs):
+        stages.append(cwd)
+        output = cwd / "reranking.json"
+        if len(stages) == 1:
+            output.write_text('{"stale": true}')
+            raise subprocess.TimeoutExpired(command, timeout)
+        output.write_text(json.dumps({"revision": RERANKER_REVISION, "batches": []}))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    settings = SimpleNamespace(processed_dir=tmp_path)
+    with pytest.raises(IndexingError, match="bge_m3_worker_timeout"):
+        run_model(settings, "reranker_worker.py", {}, "reranking.json")
+    assert not stages[0].exists()
+    assert run_model(settings, "reranker_worker.py", {}, "reranking.json")["batches"] == []
+    assert stages[0] != stages[1] and not stages[1].exists()
+
+def test_retrieval_timeout_keeps_exact_evidence_and_fusion_order(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    from app.retrieval import service
+
+    model = tmp_path / ".cache/bge-reranker" / RERANKER_REVISION / "model.safetensors"
+    model.parent.mkdir(parents=True)
+    model.touch()
+    monkeypatch.setattr(service, "PROJECT_ROOT", tmp_path)
+    db = SimpleNamespace(execute=lambda *_: SimpleNamespace(scalar_one=lambda: "complete"))
+    engine = SimpleNamespace(connect=lambda: nullcontext(db))
+    monkeypatch.setattr(service, "embed_local", lambda *_: {"duration_ms": 1, "peak_working_set_bytes": 0})
+    monkeypatch.setattr(service, "validate_vectors", lambda *_: [{"chunk_id": "0", "value": [1]}])
+    monkeypatch.setattr(service, "read_evidence", lambda *_: {})
+    evidence = [{"id": "a", "kind": "chunk", "payload": {"text": "Count: 48 pencils", "page": 1}}]
+    monkeypatch.setattr(service, "retrieve_task", lambda *args, **kw: {
+        "rrf": ["a"], "evidence": evidence, "protected_ids": ["a"],
+    })
+
+    def timeout(*_):
+        raise IndexingError("bge_m3_worker_timeout")
+
+    monkeypatch.setattr(service, "run_model", timeout)
+    result = service.retrieve_tasks(engine, SimpleNamespace(reranking_batch_size=4), "revision",
+                                    [SimpleNamespace(objective="Count pencils", search_terms=[])],
+                                    {"chunking": {"source_exceptions": [], "failures": []},
+                                     "reconstruction": {"unresolved": []}})
+    assert result["reranker_status"] == "failed"
+    assert result["results"] == [{"rrf": ["a"], "evidence": evidence, "protected_ids": ["a"]}]

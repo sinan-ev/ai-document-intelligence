@@ -84,3 +84,20 @@ Run `.\.venv\Scripts\python.exe -m scripts.embedding_benchmark` from the checkou
 | Correct top-ranked topics | 4/4 | 4/4 |
 
 All rankings matched. Across 28 normalized 1,024-dimensional vectors the maximum absolute coordinate difference was 7.45e-8, within the 1e-5 allowance for FP32 rounding across batch layouts. Peak RAM was slightly higher in this baseline-first pair. The duplicate-heavy workload measures the benefit of exact deduplication alongside removal of the discarded probe forward and memory-aware batching. The worker releases the single resident model when the request ends.
+
+## Phase 7 BGE reranking benchmark
+
+Run `.\.venv\Scripts\python.exe -m scripts.reranking_benchmark`. The harness sends identical authored inputs to the worker at `bce415f` and the current worker in separate offline CPU processes. Four query groups contain 48 candidate pairs, including 12 exact repeats. Recall and linear-gain nDCG use K=3. MRR uses the full ranking.
+
+| Measure | Baseline | Phase 7 |
+|---|---:|---:|
+| End-to-end reranker wall time | 53.85 s | 42.57 s |
+| Worker time including model initialization | 37.00 s | 24.70 s |
+| Inference time | 20.47 s | 9.23 s |
+| Model initializations | 1 | 1 |
+| Forward passes | 48 | 5 |
+| Peak sampled process-tree RSS | 2,986 MiB | 2,998 MiB |
+| Peak worker working set | 2,859 MiB | 2,853 MiB |
+| Recall@3 / MRR / nDCG@3 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 |
+
+All 48 scores were mapped back to their original candidates. Every ranking matched, and the maximum absolute logit difference was 1.97e-6. This baseline-first pair met the 45-second wall-time target for the authored workload. The earlier four-pair batch cap trial took 48.42 s wall time. The final cap is eight with token budgets based on available RAM and smaller-batch retries on allocation failure. Peak process-tree RAM rose by 12 MiB in the final pair. Model initialization remains once per offline request, and the worker releases the model before the next model stage.

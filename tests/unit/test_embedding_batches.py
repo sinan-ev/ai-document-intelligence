@@ -1,6 +1,6 @@
 import pytest
 
-from app.indexing.embedding_worker import batch_count, encode_batches
+from app.indexing.model_batches import batch_count, infer_batches
 
 
 def test_memory_aware_batches_preserve_ordered_mapping_and_retry_allocation():
@@ -14,7 +14,7 @@ def test_memory_aware_batches_preserve_ordered_mapping_and_retry_allocation():
             return [f"vector {text}" for text in texts]
 
     lengths = {"short": 4, "longest": 90, "middle": 25, "two": 2}
-    vectors, batches, retries = encode_batches(Model().encode, lengths, lambda: 3 * 1024**3, 4)
+    vectors, batches, retries = infer_batches(Model().encode, lengths, lambda: 3 * 1024**3, 4)
     assert vectors == {text: f"vector {text}" for text in lengths}
     assert calls == [("longest", "middle", "short", "two"),
                      ("longest", "middle"), ("short", "two")]
@@ -29,4 +29,4 @@ def test_unrecoverable_failure_is_propagated():
             raise RuntimeError("invalid input")
 
     with pytest.raises(RuntimeError, match="invalid input"):
-        encode_batches(Model().encode, {"text": 2}, lambda: 3 * 1024**3, 4)
+        infer_batches(Model().encode, {"text": 2}, lambda: 3 * 1024**3, 4)

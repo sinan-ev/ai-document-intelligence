@@ -631,3 +631,8 @@ The ignored manifest `.cache/assessment-preflight.json` records SHA-256 and byte
 - Indexing serializes writers per revision and commits vector repairs and completion together. Failed requests preserve the previously committed population. Retry embeds only missing or incompatible vectors and verifies complete vector and lexical coverage.
 - The deterministic low-memory PaddleOCR-VL refusal and the public synthetic fixture's table cells, coordinates, footnote and rotated provenance passed. The evaluator-reference test remains outside this run.
 - The Phase 6 CPU control matched all four rankings and all 28 vectors within 7.45e-8 maximum absolute coordinate error. Inference took 6.78 s on the baseline and 2.07 s on Phase 6. [Benchmark results](scripts/PERFORMANCE_BENCHMARK.md)
+
+## Runtime optimization Phase 7
+
+- The pinned BGE reranker batches length-sorted pairs, reuses exact query and body scores within each request, and preserves original candidate IDs and protected evidence. Near-tied distinct candidates receive singleton scores. Oversized pairs and failed or timed-out runs retain the existing fusion fallback.
+- The 48-pair synthetic comparison preserved every ranking and scored 1.00 for Recall@3, MRR and nDCG@3 in both routes. Wall time fell from 53.85 s to 42.57 s. The focused regression passed 33 tests, including allocation recovery, timeout cleanup and restart, candidate completeness, deterministic ties and exact-evidence fallback. [Benchmark results](scripts/PERFORMANCE_BENCHMARK.md)

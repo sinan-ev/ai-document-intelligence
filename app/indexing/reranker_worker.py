@@ -6,9 +6,62 @@ import sys
 from pathlib import Path
 from time import perf_counter
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from app.indexing.model_batches import infer_batches
 
 from scripts.fetch_bge_reranker import ASSETS, REVISION
+
+
+def score_pairs(batches, tokenize, infer, ceiling, available, cap):
+    """Score identical query/body pairs once and map results back in candidate order."""
+    pairs = {}
+    for batch in batches:
+        for row in batch["chunks"]:
+            pairs.setdefault((batch["query"], row["body"]), None)
+
+    keys = list(pairs)
+    forwards = retries = 0
+    # Bound expanded tokenizer features independently of the request size.
+    for start in range(0, len(keys), 32):
+        features = {}
+        for pair in keys[start:start+32]:
+            tokens = tokenize(*pair)
+            if len(tokens["input_ids"]) <= ceiling:
+                features[pair] = tokens
+        scores, count, failed = infer_batches(
+            lambda items: infer([features[key] for key in items]),
+            {key: len(value["input_ids"]) for key, value in features.items()}, available, cap,
+        )
+        pairs.update(scores)
+        forwards += count
+        retries += failed
+
+    # Float32 padding can perturb close logits. Score those pairs in the original
+    # singleton shape so true ties retain the prior candidate order.
+    close = {}
+    for batch in batches:
+        candidates = [(batch["query"], row["body"]) for row in batch["chunks"]]
+        scored = sorted((pairs[key], key) for key in candidates if pairs[key] is not None)
+        for (left, first), (right, second) in zip(scored, scored[1:]):
+            if first != second and right-left <= 1e-4:
+                close[first] = close[second] = None
+    for key in close:
+        pairs[key], = infer([tokenize(*key)])
+        forwards += 1
+
+    output = []
+    for batch in batches:
+        scores, unscored = {}, []
+        for row in batch["chunks"]:
+            value = pairs[batch["query"], row["body"]]
+            if value is None:
+                unscored.append(row["id"])
+            else:
+                scores[row["id"]] = value
+        output.append({"scores": scores, "unscored": unscored})
+    return output, forwards, retries, len(pairs)
 
 
 def main():
@@ -33,27 +86,31 @@ def main():
         root, local_files_only=True, trust_remote_code=False, use_safetensors=True).eval()
     initialized = perf_counter()
     ceiling = model.config.max_position_embeddings - model.config.pad_token_id - 1
-    batches = []
-    forward_passes = 0
     inference_ms = 0.0
-    with torch.inference_mode():
-        for batch in request["batches"]:
-            scores, unscored = {}, []
-            for row in batch["chunks"]:
-                features = tokenizer(batch["query"], row["body"], truncation=False, return_tensors="pt")
-                if features.input_ids.shape[1] > ceiling:
-                    unscored.append(row["id"])
-                    continue
-                then = perf_counter()
-                scores[row["id"]] = model(**features).logits.item()
-                inference_ms += (perf_counter() - then) * 1000
-                forward_passes += 1
-            batches.append({"scores": scores, "unscored": unscored})
+
+    def tokenize(query, body):
+        return tokenizer(query, body, truncation=False, verbose=False)
+
+    def infer(features):
+        nonlocal inference_ms
+        inputs = tokenizer.pad(features, padding=True, return_tensors="pt")
+        then = perf_counter()
+        with torch.inference_mode():
+            values = model(**inputs).logits.reshape(-1).tolist()
+        inference_ms += (perf_counter() - then) * 1000
+        return values
+
+    batches, forward_passes, retries, unique = score_pairs(
+        request["batches"], tokenize, infer, ceiling, lambda: psutil.virtual_memory().available,
+        min(8, max(1, request.get("batch_size", 8))),
+    )
     Path("reranking.json").write_text(json.dumps({
         "revision": REVISION, "batches": batches,
         "duration_ms": (perf_counter() - started) * 1000,
         "performance": {"model_init_ms": (initialized-started)*1000, "inference_ms": inference_ms,
-                        "batches": forward_passes, "items": forward_passes, "asset_verify_ms": asset_verify_ms},
+                        "batches": forward_passes, "batch_retries": retries, "unique_items": unique,
+                        "items": sum(len(batch["chunks"]) for batch in request["batches"]),
+                        "model_initializations": 1, "asset_verify_ms": asset_verify_ms},
         "peak_working_set_bytes": getattr(psutil.Process().memory_info(), "peak_wset", None),
     }, allow_nan=False), encoding="utf-8")
 

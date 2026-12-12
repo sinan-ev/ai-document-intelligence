@@ -188,7 +188,7 @@ def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph
         else:
             try:
                 output = run_model(settings, "reranker_worker.py", {
-                    "model": str(path), "batches": batches,
+                    "model": str(path), "batches": batches, "batch_size": settings.reranking_batch_size,
                 }, "reranking.json")
                 apply_reranking(results, batches, output)
                 timing["reranker_ms"] = output["duration_ms"]
@@ -207,15 +207,22 @@ def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph
 
 
 def apply_reranking(results, batches, output):
-    if output["revision"] != RERANKER_REVISION or len(output["batches"]) != len(batches):
+    if (output["revision"] != RERANKER_REVISION or not isinstance(output["batches"], list)
+            or len(output["batches"]) != len(batches) or len(results) != len(batches)):
         raise IndexingError("invalid_reranker_population")
+    ranked = []
     for result, batch, ranking in zip(results, batches, output["batches"], strict=True):
         scores, unscored = ranking["scores"], ranking["unscored"]
-        if (set(scores) & set(unscored) or set(scores) | set(unscored) != {row["id"] for row in batch["chunks"]}
+        candidates = [row["id"] for row in batch["chunks"]]
+        if (not isinstance(scores, dict) or not isinstance(unscored, list)
+                or not all(isinstance(key, str) for key in unscored)
+                or len(candidates) != len(set(candidates))
+                or set(scores) & set(unscored) or set(scores) | set(unscored) != set(candidates)
                 or len(set(unscored)) != len(unscored)
                 or not all(type(score) in (float, int) and isfinite(score) for score in scores.values())):
             raise IndexingError("invalid_reranker_scores")
-        result["reranker_scores"] = scores
-        result["reranker_unscored"] = unscored
-        result["reranked"] = sorted(scores, key=lambda key: -scores[key])
-        result["reranked"].extend(key for key in result["rrf"] if key not in scores)
+        order = sorted((key for key in candidates if key in scores), key=lambda key: -scores[key])
+        order.extend(key for key in result["rrf"] if key not in scores)
+        ranked.append(dict(reranker_scores=scores, reranker_unscored=unscored, reranked=order))
+    for result, ranking in zip(results, ranked, strict=True):
+        result.update(ranking)
