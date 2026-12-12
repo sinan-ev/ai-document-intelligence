@@ -21,6 +21,9 @@ from pydantic import ValidationError
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
 from app.core.performance import TRACE, measured, record, span
+from app.extraction.checkpoints import (
+    BatchCheckpointStore, extraction_config_fingerprint, model_fingerprint,
+)
 from app.preprocessing.service import (
     PdfAnalysisService, analysis_request, analysis_revision, read_checked_manifest, read_result, stage_manifest,
 )
@@ -305,13 +308,25 @@ def adaptive_batch_size(
     return min(cap, remaining)
 
 
-def run_jobs(stage, pending, source_hash, timeout):
+def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None):
     reports = {}
+    resumed_by_tool = (
+        checkpoint.load_completed(phase, pending, model_fps or {})
+        if checkpoint is not None
+        else {}
+    )
     # Give the RAM-gated local visual backend first access to the idle host.
     # Workers remain sequential, including the separate fallback pass.
     for tool, jobs in sorted(pending.items(), key=lambda item: item[0] != "PaddleOCR-VL"):
         if not jobs:
             continue
+        resumed = resumed_by_tool.get(tool, {})
+        if resumed:
+            reports.update(resumed)
+        remaining_jobs = [job for job in jobs if job["key"] not in resumed]
+        if not remaining_jobs:
+            continue
+        model_fp = (model_fps or {}).get(tool)
         with PersistentWorkerSession(tool, stage, source_hash, timeout) as worker:
             token = _ACTIVE_WORKER_SESSION.set(worker)
             start = 0
@@ -319,17 +334,17 @@ def run_jobs(stage, pending, source_hash, timeout):
             last_failed = False
             available_bytes = None
             try:
-                while start < len(jobs):
+                while start < len(remaining_jobs):
                     count = adaptive_batch_size(
                         tool,
-                        len(jobs) - start,
+                        len(remaining_jobs) - start,
                         timeout,
                         cold=worker.process is None,
                         last_per_job_ms=last_per_job_ms,
                         last_failed=last_failed,
                         available_bytes=available_bytes,
                     )
-                    batch = jobs[start : start + count]
+                    batch = remaining_jobs[start : start + count]
                     by_key = {job["key"]: job for job in batch}
                     try:
                         record("worker_batch_items", len(batch))
@@ -362,6 +377,8 @@ def run_jobs(stage, pending, source_hash, timeout):
                                 raise ValueError("Worker result status mismatch")
                             validated[key] = attempt, item["elements"]
                         reports.update(validated)
+                        if checkpoint is not None and model_fp is not None:
+                            checkpoint.save_batch(phase, tool, batch, validated, model_fp=model_fp)
                     except (ExtractionError, KeyError, TypeError, ValueError) as exc:
                         last_failed = True
                         available_bytes = None
@@ -673,12 +690,12 @@ def finish_pages(analysis, pages):
     return finished
 
 
-def resolve_native_jobs(stage, jobs, records, source_hash, timeout):
+def resolve_native_jobs(stage, jobs, records, source_hash, timeout, *, checkpoint=None, model_fps=None):
     """Run verified native readings first and keep every unproven model job."""
     native_jobs = {"PyMuPDF": jobs.pop("PyMuPDF")} if jobs.get("PyMuPDF") else {}
     if not native_jobs:
         return
-    readings = run_jobs(stage, native_jobs, source_hash, timeout)
+    readings = run_jobs(stage, native_jobs, source_hash, timeout, checkpoint=checkpoint, phase="native", model_fps=model_fps)
     materialize(readings, records, native_jobs)
     satisfied = set()
     for job in native_jobs["PyMuPDF"]:
@@ -706,6 +723,20 @@ def resolve_native_jobs(stage, jobs, records, source_hash, timeout):
     for tool, items in jobs.items():
         jobs[tool] = [job for job in items if job["region"] not in satisfied]
         record("native_jobs_avoided", len(items)-len(jobs[tool]))
+
+
+def verify_extraction_completeness(analysis, completed):
+    if len(completed) != analysis.page_count or [p.page_number for p in completed] != list(range(1, analysis.page_count + 1)):
+        raise StorageError("Incomplete extraction page census")
+    for page in completed:
+        seen_ids = set()
+        for region in page.regions:
+            for element in region.elements:
+                if element.element_id in seen_ids:
+                    raise StorageError("Duplicate extracted element identifier detected")
+                seen_ids.add(element.element_id)
+            if region.status == "extracted" and region.reason in {"native_text_pending", "required_region_pending"}:
+                raise StorageError("Incomplete region marked extracted")
 
 
 class PdfExtractionService:
@@ -747,16 +778,46 @@ class PdfExtractionService:
                         raise StorageError("Extraction provenance differs from its parent")
                     return result
                 with intake_lock(settings.processed_dir / "pdf-analysis/.worker.lock"):
+                    model_fps = {tool: model_fingerprint(tool, ENGINE_LOCATIONS[tool][1]) for tool in ENGINE_LOCATIONS}
+                    config_fp = extraction_config_fingerprint(
+                        settings, run_id, document_id, analysis.sha256, analysis_hash, revision, EXTRACTION_REVISION,
+                    )
+                    checkpoint = BatchCheckpointStore(
+                        root,
+                        revision,
+                        config_fp,
+                        {
+                            "run_id": str(run_id),
+                            "document_id": str(document_id),
+                            "pdf_sha256": analysis.sha256,
+                            "analysis_sha256": analysis_hash,
+                            "revision": revision,
+                        },
+                    )
+                    checkpoint.prepare()
                     with TemporaryDirectory(prefix=".pending-", dir=root) as pending_dir:
                         stage = Path(pending_dir)
-                        if write_artifact(stage / "source.pdf", iter(lambda: source.read(CHUNK_SIZE), b"")) != receipt.integrity:
-                            raise SecurityError("PDF changed after scan verification")
                         pages, jobs = plan_jobs(analysis, enable_visual=settings.paddle_vl_enabled)
                         records = {key: value for page in pages.values() for key, value in page.items()}
-                        resolve_native_jobs(stage, jobs, records, analysis.sha256, settings.pdf_extraction_timeout_seconds)
+                        native_pending = {"PyMuPDF": jobs["PyMuPDF"]} if jobs.get("PyMuPDF") else {}
+                        native_resumed = checkpoint.load_completed("native", native_pending, model_fps).get("PyMuPDF", {})
+                        staged_source = False
+                        if any(job["key"] not in native_resumed for job in native_pending.get("PyMuPDF", ())):
+                            if write_artifact(stage / "source.pdf", iter(lambda: source.read(CHUNK_SIZE), b"")) != receipt.integrity:
+                                raise SecurityError("PDF changed after scan verification")
+                            staged_source = True
+                        resolve_native_jobs(
+                            stage, jobs, records, analysis.sha256, settings.pdf_extraction_timeout_seconds,
+                            checkpoint=checkpoint, model_fps=model_fps,
+                        )
+                        primary_resumed = checkpoint.load_completed("primary", jobs, model_fps)
                         staged = set()
-                        for group in jobs.values():
+                        for tool, group in jobs.items():
+                            resumed_tool = primary_resumed.get(tool, {})
                             for job in group:
+                                resumed_entry = resumed_tool.get(job["key"])
+                                if resumed_entry and resumed_entry[0].status in {"extracted", "blank"}:
+                                    continue
                                 image = job.get("artifact")
                                 if not image or image["name"] in staged:
                                     continue
@@ -766,15 +827,24 @@ class PdfExtractionService:
                                     if write_artifact(stage / name, iter(lambda: handle.read(CHUNK_SIZE), b"")) != integrity:
                                         raise SecurityError("Analysis image changed while staging")
                                 staged.add(name)
-                        results = run_jobs(stage, jobs, analysis.sha256, settings.pdf_extraction_timeout_seconds)
+                        results = run_jobs(
+                            stage, jobs, analysis.sha256, settings.pdf_extraction_timeout_seconds,
+                            checkpoint=checkpoint, phase="primary", model_fps=model_fps,
+                        )
                         retry = materialize(results, records, jobs)
                         if retry:
                             record("fallback_jobs", sum(len(group) for group in retry.values()))
-                            alternates = run_jobs(stage, retry, analysis.sha256, settings.pdf_extraction_timeout_seconds)
+                            alternates = run_jobs(
+                                stage, retry, analysis.sha256, settings.pdf_extraction_timeout_seconds,
+                                checkpoint=checkpoint, phase="fallback", model_fps=model_fps,
+                            )
                             materialize(alternates, records, retry, fallback=True)
                         completed = finish_pages(analysis, pages)
-                        for name in (*staged, "source.pdf"):
+                        verify_extraction_completeness(analysis, completed)
+                        for name in staged:
                             (stage / name).unlink()
+                        if staged_source:
+                            (stage / "source.pdf").unlink()
                         result = ExtractedPdf(
                             run_id=run_id, document_id=document_id, sha256=analysis.sha256, analysis_sha256=analysis_hash,
                             page_count=analysis.page_count, pages=completed, duration_ms=(perf_counter()-started)*1000,
@@ -782,4 +852,5 @@ class PdfExtractionService:
                         )
                         stage_manifest(stage, result.model_dump_json().encode())
                         stage.rename(published)
+                        checkpoint.cleanup()
                         return result

@@ -39,3 +39,8 @@ The private result directory contains measured request times, committed evidence
 ```
 
 This pass checks source integrity, exact physical pages, text containment zones and chunk ownership, table and chart structures, chronology, expected calculation results and retrieval status. Review claim completeness, exact operand citations, committed index reconciliation and negative controls separately. Speed alone does not establish acceptance.
+
+## Deferred live PaddleOCR-VL benchmark
+
+- The isolated two-batch live `PaddleOCR-VL` benchmark on `perf/runtime-optimization` was **deferred due to insufficient host RAM**: after temporarily stopping idle `clamav` and `neo4j` containers, host available memory measured `1972 MiB` (below the `3328 MiB` benchmark threshold and the preserved `3072 MiB` `MIN_AVAILABLE_BYTES` admission guard in `app/extraction/visual_vl.py`).
+- `PaddleOCR-VL` functionality, checksummed asset verification, and the `3072 MiB` admission guard remain preserved unchanged. Complete the live two-batch `PaddleOCR-VL` benchmark once host RAM headroom meets `>= 3328 MiB` and before full-scale 254-page validation.
