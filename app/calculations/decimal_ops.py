@@ -45,6 +45,12 @@ def metric_terms(metric):
     return set(re.findall(r"[^\W\d_]+", metric.casefold())) - qualifiers
 
 
+def comparison_metric_terms(metric):
+    label = re.sub(r"\s*\([^()]+\)\s*$", "", metric)
+    return {word.removesuffix("s") if len(word) > 3 and not word.endswith(("ss", "us", "is")) else word
+            for word in metric_terms(label)}
+
+
 def period_key(period):
     years = re.findall(r"(?<!\d)[12]\d{3}(?!\d)", period)
     return int(years[0]) if len(years) == 1 else None
@@ -69,7 +75,7 @@ def calculate(operation: Operation, operands: list[Operand], *, annual=False):
     elif not equivalent_periods:
         raise VerificationError("incompatible_comparison_periods")
     if operation in {"difference", "compare", "percentage_point_difference"}:
-        left, right = metric_terms(first.metric), metric_terms(last.metric)
+        left, right = comparison_metric_terms(first.metric), comparison_metric_terms(last.metric)
         if not (same_metric or (left and right and (left <= right or right <= left))):
             raise VerificationError("incompatible_comparison_metrics")
     if operation in {"sum", "mean"} and (

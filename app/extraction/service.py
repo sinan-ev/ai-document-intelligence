@@ -2,9 +2,11 @@
 
 import json
 import os
+import re
 import unicodedata
 import subprocess
 from collections import defaultdict
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,7 +26,7 @@ from app.schemas.pdf_analysis import AnalysisOptions
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 3
+EXTRACTION_REVISION = 5
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -133,7 +135,9 @@ def run_extraction_worker(tool, stage, jobs, source_hash, timeout):
 
 def run_jobs(stage, pending, source_hash, timeout):
     reports = {}
-    for tool, jobs in pending.items():
+    # Give the RAM-gated local visual backend first access to the idle host.
+    # Workers remain sequential, including the separate fallback pass.
+    for tool, jobs in sorted(pending.items(), key=lambda item: item[0] != "PaddleOCR-VL"):
         batch_size = BATCH_SIZE.get(tool, 12)
         for start in range(0, len(jobs), batch_size):
             batch = jobs[start:start+batch_size]
@@ -178,7 +182,8 @@ def plan_jobs(analysis, *, enable_visual=False):
                 region_id=page.page_id, bbox=page.source_box, planned_tool="PyMuPDF",
                 status="failed", reason="native_text_pending",
             )
-            pending["PyMuPDF"].append(dict(key=page.page_id, region=page.page_id, page_number=page.page_number))
+            pending["PyMuPDF"].append(dict(key=page.page_id, region=page.page_id, page_number=page.page_number,
+                                           figure_boxes=[r.bbox for r in page.regions if r.kind == "chart_or_figure"]))
         table_scopes = {}
         for region in page.regions:
             if region.kind == "table":
@@ -223,11 +228,19 @@ def plan_jobs(analysis, *, enable_visual=False):
                 continue
             if region.kind == "table":
                 vector = "intersecting_vector_grid_candidate" in region.uncertainty
-                tool = "Docling" if vector and region.plan.alternative == "Docling" else region.plan.primary
+                simple_native_grid = (vector and page.content == "native_text" and
+                                      any(r.kind == "text" and r.bbox[3] < region.bbox[1]
+                                          for r in page.regions) and
+                                      sum(r.kind == "table" for r in page.regions) == 1 and
+                                      sum(r.kind == "text" and area(intersection(r.bbox, region.bbox)) >= .98 * area(r.bbox)
+                                          for r in page.regions) == 2)
+                tool = ("PP-StructureV3" if simple_native_grid else
+                        "Docling" if vector and region.plan.alternative == "Docling" else region.plan.primary)
                 if tool not in {"PP-StructureV3", "Docling"}:
                     record.reason = "invalid_table_plan"
                     continue
-                record.reason = "vector_table_docling" if vector else "raster_table_structure"
+                record.reason = ("compact_native_grid_structure" if simple_native_grid else
+                                 "vector_table_docling" if vector else "raster_table_structure")
                 boxes = [table_scopes[region.region_id]]
             else:
                 tool = "PaddleOCR"
@@ -332,6 +345,40 @@ def corroborate_visual_text(candidate, native, page_id):
             references[label] = {"status": "ambiguous_native_text" if matches else "native_text_not_located"}
     attrs["text_anchors"] = references
     attrs["relationship_coordinates"] = "unverified"
+    attrs.pop("verified_bar_rows", None)
+    if not chart or len(chart["columns"]) != 2:
+        return
+    marks = [item for item in native if item.label == "vector_bar_candidate"
+             and item.bbox and area(item.bbox)
+             and area(intersection(item.bbox, candidate.bbox)) >= .99 * area(item.bbox)]
+    if not 2 <= len(marks) == len(chart["rows"]) <= 32:
+        return
+    if max(mark.bbox[3] for mark in marks) - min(mark.bbox[3] for mark in marks) > 1:
+        return
+    rows = []
+    for label, value in chart["rows"]:
+        if not re.fullmatch(r"\d+(?:\.\d+)?", value):
+            return
+        x, y = references[label], references[value]
+        if "bbox" not in x or "bbox" not in y:
+            return
+        xb, yb = x["bbox"], y["bbox"]
+        matched = [mark for mark in marks if (b := mark.bbox)
+                   and b[0] <= (xb[0]+xb[2])/2 <= b[2] and b[0] <= (yb[0]+yb[2])/2 <= b[2]
+                   and 0 <= xb[1]-b[3] <= 40 and 0 <= b[1]-yb[3] <= 25]
+        if len(matched) != 1:
+            return
+        rows.append({"label": x["source_element_id"], "value": y["source_element_id"],
+                     "mark_bbox": matched[0].bbox, "mark_source": matched[0].element_id})
+    if len({tuple(row["mark_bbox"]) for row in rows}) != len(marks):
+        return
+    heights_by_value = sorted((Decimal(value), row["mark_bbox"][3]-row["mark_bbox"][1])
+                              for (_, value), row in zip(chart["rows"], rows, strict=True))
+    if any((v1 == v2 and abs(h1-h2) > 1) or (v1 < v2 and h2-h1 <= 1)
+           for (v1, h1), (v2, h2) in zip(heights_by_value, heights_by_value[1:])):
+        return
+    attrs["verified_bar_rows"] = rows
+    attrs["relationship_coordinates"] = "vector_bar_and_native_labels"
 
 
 def finish_pages(analysis, pages):
@@ -344,13 +391,19 @@ def finish_pages(analysis, pages):
         text_regions = [r for r in page.regions if r.kind == "text"]
         native_snapshot = list(native.elements) if native and native.planned_tool == "PyMuPDF" else []
         if native and native.planned_tool == "PyMuPDF":
+            relocated = False
             for element in native.elements.copy():
+                if element.kind != "text":
+                    continue
                 candidates = [(area(intersection(element.bbox, region.bbox)), region) for region in text_regions]
                 if candidates and max(score for score, _ in candidates) > 0:
                     _, best = max(candidates, key=lambda pair: pair[0])
                     native.elements.remove(element)
                     pages[page.page_id][best.region_id].elements.append(element)
-            if native.attempts and native.attempts[-1].status == "extracted" and not native.elements:
+                    relocated = True
+            if (relocated and native.attempts and native.attempts[-1].status == "extracted"
+                    and all(element.kind == "chart_or_figure" and element.label == "vector_bar_candidate"
+                            and area(element.bbox) for element in native.elements)):
                 native.status, native.reason = "preserved", "native_readings_assigned_to_regions"
         for record in entries:
             observations = [e for e in record.elements if e.kind in {"text", "table"}]
@@ -392,7 +445,9 @@ def finish_pages(analysis, pages):
             visual = [e for e in record.elements if e.label == "visual_candidate"]
             for candidate in visual:
                 corroborate_visual_text(candidate, native_snapshot, page.page_id)
-            if visual:
+            if visual and all(item.attributes.get("verified_bar_rows") for item in visual):
+                record.status, record.reason = "extracted", "grounded_vector_bar_relationships"
+            elif visual:
                 record.status, record.reason = "blocked", "visual_candidate_needs_grounded_relationships"
         status = (
             "failed" if page.status != "analyzed" else "blank" if page.content == "blank" else

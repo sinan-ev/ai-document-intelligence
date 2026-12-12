@@ -49,6 +49,16 @@ def native_reader(document):
                                   hidden_layer=hidden)
                 reading["supporting"] = hidden
                 readings.append(reading)
+        if job.get("figure_boxes"):
+            for drawing in page.get_drawings()[:2000]:
+                if drawing.get("fill") is None or len(drawing["items"]) != 1 or drawing["items"][0][0] != "re":
+                    continue
+                box = drawing["rect"]
+                if box.width < 4 or box.height < 4 or not any(
+                    fitz.Rect(bounds).contains(box) for bounds in job["figure_boxes"]
+                ):
+                    continue
+                readings.append(element("chart_or_figure", rectangle(box), None, "vector_bar_candidate"))
         return readings
 
     return read

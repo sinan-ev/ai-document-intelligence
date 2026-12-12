@@ -163,7 +163,9 @@ def display_finding(finding, token, run_id, documents, key):
         st.text(finding["reason"].replace("_", " "))
     if finding.get("decision"):
         st.text(f"Documented decision: {finding['decision']}")
-    if finding["status"] == "reported":
+    if finding.get("answer"):
+        st.text(finding["answer"])
+    elif finding["status"] == "reported":
         for citation in finding["citations"]:
             if citation.get("quote"):
                 st.text(citation["quote"])

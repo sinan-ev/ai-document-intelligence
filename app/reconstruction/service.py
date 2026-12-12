@@ -24,7 +24,7 @@ from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, verified_art
 from scripts.fetch_bge_m3_tokenizer import REVISION
 
 VERIFICATION_LIMIT = 6
-RECONSTRUCTION_REVISION = 3
+RECONSTRUCTION_REVISION = 5
 CHUNKING_REVISION = 2
 
 

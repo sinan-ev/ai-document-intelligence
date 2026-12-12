@@ -6,7 +6,7 @@ from sqlalchemy import select
 from app.core.exceptions import IndexingError
 from app.indexing.vector_index import mark_job
 from app.storage.document import digest
-from app.storage.schema_v1 import links, records
+from app.storage.schema_v1 import jobs, links, records
 
 
 def open_graph(settings):
@@ -72,8 +72,18 @@ def sync_graph(engine, settings, revision_id):
     nodes, edges = graph_snapshot(engine, revision_id)
     if not nodes:
         raise IndexingError("unknown_graph_revision")
+    with engine.connect() as db:
+        complete = db.scalar(select(jobs.c.status).where(
+            jobs.c.revision_id == revision_id, jobs.c.stage == "graph",
+        )) == "complete"
     try:
         with open_graph(settings) as driver, driver.session(database="neo4j") as session:
+            if complete:
+                try:
+                    return session.execute_read(reconcile, revision_id, nodes, edges)
+                except IndexingError:
+                    # Repair only when committed provenance no longer matches.
+                    pass
             session.run("CREATE CONSTRAINT di_entity_key IF NOT EXISTS FOR (n:DIEntity) REQUIRE n.key IS UNIQUE").consume()
             session.run("CREATE INDEX di_entity_revision IF NOT EXISTS FOR (n:DIEntity) ON (n.revision)").consume()
             session.execute_write(project, revision_id, nodes, edges)

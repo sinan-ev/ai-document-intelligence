@@ -24,6 +24,11 @@ ASSETS = {
     PROJECTOR: "e7f1a72400fba517046f90d964e2fa0f4dac7781ee3b1bc5d2022f5f8cecbd87",
 }
 VERSION = "PaddleOCR-VL-1.5 GGUF cc977c1 / llama.cpp b13171"
+MIN_AVAILABLE_BYTES = 3 * 1024**3
+
+
+class VisualInitializationError(RuntimeError):
+    """Safe reason code for a failed local visual preflight."""
 
 
 class NoVisualRedirect(HTTPRedirectHandler):
@@ -52,24 +57,36 @@ def parse_diagram(text):
 
 
 def open_reader(root, stack):
-    if os.name != "nt" or psutil.virtual_memory().available < 3 * 1024**3:
-        raise FileNotFoundError("Visual worker needs the pinned Windows backend and 3 GiB available RAM")
+    if os.name != "nt":
+        raise VisualInitializationError("visual_platform_unsupported")
     for name, checksum in ASSETS.items():
-        with (root / name).open("rb") as handle:
-            if file_digest(handle, "sha256").hexdigest() != checksum:
-                raise ValueError("Visual asset hash mismatch")
+        try:
+            with (root / name).open("rb") as handle:
+                if file_digest(handle, "sha256").hexdigest() != checksum:
+                    raise VisualInitializationError("visual_asset_integrity_mismatch")
+        except FileNotFoundError:
+            raise VisualInitializationError("visual_asset_missing") from None
+        except PermissionError:
+            raise VisualInitializationError("visual_asset_access_denied") from None
+    if psutil.virtual_memory().available < MIN_AVAILABLE_BYTES:
+        raise VisualInitializationError("visual_insufficient_available_ram")
     with socket.socket() as endpoint:
         endpoint.bind(("127.0.0.1", 0))
         port = endpoint.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
     token = secrets.token_hex(24)
-    proc = stack.enter_context(subprocess.Popen(
-        [str(root / SERVER), "-m", str(root / MODEL), "--mmproj", str(root / PROJECTOR),
-         "-ngl", "0", "--no-mmproj-offload", "--no-warmup", "-c", "4096", "-t", "4",
-         "--parallel", "1", "--host", "127.0.0.1", "--port", str(port), "--api-key", token],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    ))
+    try:
+        proc = stack.enter_context(subprocess.Popen(
+            [str(root / SERVER), "-m", str(root / MODEL), "--mmproj", str(root / PROJECTOR),
+             "-ngl", "0", "--no-mmproj-offload", "--no-warmup", "-c", "4096", "-t", "4",
+             "--parallel", "1", "--host", "127.0.0.1", "--port", str(port), "--api-key", token],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ))
+    except PermissionError:
+        raise VisualInitializationError("visual_executable_access_denied") from None
+    except OSError:
+        raise VisualInitializationError("visual_executable_launch_failed") from None
     stack.callback(proc.terminate)
     local = build_opener(ProxyHandler({}), NoVisualRedirect())
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
@@ -82,7 +99,9 @@ def open_reader(root, stack):
         except URLError:
             sleep(.3)
     else:
-        raise RuntimeError("Visual engine readiness failed")
+        raise VisualInitializationError(
+            "visual_engine_exited" if proc.poll() is not None else "visual_engine_not_ready"
+        )
 
     def read(image, job):
         h, w = image.shape[:2]

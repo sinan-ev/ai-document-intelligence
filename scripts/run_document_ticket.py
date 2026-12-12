@@ -18,6 +18,18 @@ def persist(output, name, payload):
     pending.replace(path)
 
 
+def response_payload(response):
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        return payload, True
+    # Error bodies can contain private HTML, stack traces or proxy output.
+    return {"status": "error", "reason": "invalid_http_response_body",
+            "http_status": response.status_code}, False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("intake", "resume", "readback"))
@@ -56,10 +68,10 @@ def main():
                                    params={"cloud_authorized": "true"})
         else:
             response = client.get(f"/workflow/{args.run_id}", headers=authorization)
-        payload = response.json()
+        payload, valid_body = response_payload(response)
         persist(root, f"{args.stage}-http-{response.status_code}.json", payload)
         print(f"HTTP {response.status_code} run {payload.get('run_id') or args.run_id or 'unavailable'}")
-        return 0 if response.is_success else 1
+        return 0 if response.is_success and valid_body else 1
 
 
 if __name__ == "__main__":

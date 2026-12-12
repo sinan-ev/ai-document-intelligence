@@ -50,9 +50,14 @@ def main():
     outputs = {}
     verified = set()
     with ExitStack() as stack:
+        from app.extraction.visual_vl import VisualInitializationError
+
         init = perf_counter()
         try:
             reader, build = run(request, stack)
+        except VisualInitializationError as exc:
+            reader, build = None, None
+            init_error = str(exc)
         except (FileNotFoundError, ImportError):
             reader, build = None, None
             init_error = "local_engine_or_model_unavailable"

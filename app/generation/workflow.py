@@ -214,7 +214,8 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progr
     previous = read_verdict(engine, run_id, request_key=key)
     if previous:
         pending = [item for item in previous["findings"]
-                   if (item["reason"] or "").startswith("invalid_finding_fields_")]
+                   if (item["reason"] or "").startswith("invalid_finding_fields_")
+                   or item["reason"] == "unknown_operand"]
         if not pending or not cloud_authorized:
             return add_calculation_context(engine, run_id, previous, identities)
         retry_key = digest(["verdict-v3", key])

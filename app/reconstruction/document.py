@@ -10,6 +10,10 @@ from app.schemas.prepared_document import Outcome, Reconstruction, Unit
 MARKER = re.compile(r"\[(\d+)\]")
 PERIOD = re.compile(r"\b(?:FY\s*)?\d{4}(?:\s*[-–/]\s*\d{2,4})?\b", re.IGNORECASE)
 NUMERIC = re.compile(r"(?P<sign>[+−-])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?")
+BENCHMARK = re.compile(
+    r"(?P<period>FY\s+\d{4})\s+(?P<metric>[\w][\w /-]{1,90}\s+(?:target|benchmark|goal|budget))"
+    r"\s*:\s*(?P<value>[+-]?\d+(?:\.\d+)?%)\.?$", re.I,
+)
 
 
 def compact(text):
@@ -192,7 +196,37 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
                         attributes={"rotated": rotated, "native_block": e.attributes.get("block")})
             bind(e, unit)
             page_units.append(unit)
+            benchmark = BENCHMARK.fullmatch(text.strip())
+            if benchmark and e.bbox:
+                page_units.append(Unit(
+                    id=f"{unit.id}:benchmark", kind="text", text=benchmark["value"], page=number,
+                    bbox=e.bbox, evidence=[e.element_id], links={"unit_context": [unit.id]},
+                    attributes={**numeric_attributes(benchmark["value"]), "periods": [benchmark["period"]],
+                                "explicit_benchmark_metric": benchmark["metric"]},
+                ))
 
+        by_element = {u.id: u for u in page_units}
+        for figure in raw:
+            rows = figure.attributes.get("verified_bar_rows", ())
+            if not rows or not all(row["label"] in by_element and row["value"] in by_element for row in rows):
+                continue
+            axis = [u for u in page_units if u.bbox and u.bbox[3] < figure.bbox[1]
+                    and re.fullmatch(r"[\w -]+\s+\([A-Za-z][A-Za-z -]{0,24}\)", u.text)]
+            if len(axis) != 1:
+                continue
+            period_sources = [(u, PERIOD.findall(u.text)) for u in page_units if u.bbox
+                              and u.bbox[3] < axis[0].bbox[1] and len(u.text) < 100]
+            period_sources = [(u, periods) for u, periods in period_sources if len(periods) == 1]
+            if len(period_sources) == 1:
+                source, periods = period_sources[0]
+                axis[0].attributes["periods"] = periods
+                axis[0].links["chart_period_context"] = [source.id]
+            for row in rows:
+                label, value = by_element[row["label"]], by_element[row["value"]]
+                value.attributes["verified_bar"] = dict(figure=figure.element_id, mark_bbox=row["mark_bbox"],
+                                                       count=len(rows))
+                value.evidence.extend([figure.element_id, row["mark_source"]])
+                value.links.update(chart_category=[label.id], chart_axis=[axis[0].id])
         for item in raw + [c for t in raw for c in t.cells]:
             if item.element_id not in outcomes:
                 reason = "visual_source_preserved" if item.kind in {"image", "chart_or_figure", "unknown"} else "unselected_raw_evidence"
@@ -208,8 +242,6 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
 
 
 def infer_raster_headers(cells):
-    if any(cell.role == "column_header" for cell in cells):
-        return
     first = [cell for cell in cells if cell.row == 0]
     body = [cell for cell in cells if cell.row > 0]
     numeric_rows = defaultdict(set)
@@ -219,16 +251,34 @@ def infer_raster_headers(cells):
     if len(first) < 2 or any(not cell.text.strip() or "numeric_literal" in cell.attributes for cell in first):
         return
     columns = {col for col, rows in numeric_rows.items() if len(rows) >= 2}
-    if not columns:
-        return
-    for cell in first:
-        cell.role = "column_header"
-        cell.attributes["role_basis"] = "inferred_text_header_above_repeating_numeric_column"
-    if min(columns) > 0:
+    periods = [cell for cell in first if PERIOD.fullmatch(cell.text.strip()) and cell.column in numeric_rows
+               and cell.row_span == cell.column_span == 1]
+    period_grid = (len(periods) >= 2 and len({c.text.strip().casefold() for c in periods}) == len(periods)
+                   and len({c.column for c in periods}) == len(periods))
+    if period_grid:
+        for cell in periods:
+            if cell.role == "value":
+                cell.role = "column_header"
+                cell.attributes["role_basis"] = "explicit_period_above_numeric_body"
+    elif columns and not any(cell.role == "column_header" for cell in cells):
+        for cell in first:
+            cell.role = "column_header"
+            cell.attributes["role_basis"] = "inferred_text_header_above_repeating_numeric_column"
+    if columns and min(columns) > 0:
         for cell in body:
             if cell.column == 0 and cell.text.strip() and "numeric_literal" not in cell.attributes:
                 cell.role = "row_header"
                 cell.attributes["role_basis"] = "inferred_label_left_of_repeating_numeric_column"
+    for cell in body:
+        if cell.column != 0 or cell.role != "value" or cell.row_span != 1 or cell.column_span != 1:
+            continue
+        peers = [c for c in body if c.row == cell.row and c.column > 0]
+        if (cell.text.strip() and "numeric_literal" not in cell.attributes and len(peers) >= 2
+                and all("numeric_literal" in c.attributes and c.row_span == c.column_span == 1
+                        and any(h.column == c.column and h.role == "column_header"
+                                and PERIOD.search(h.text) for h in first) for c in peers)):
+            cell.role = "row_header"
+            cell.attributes["role_basis"] = "label_left_of_distinct_period_values"
 
 
 def reading_order(units, analysis):
@@ -259,6 +309,7 @@ def reading_order(units, analysis):
 def attach_context(units):
     notes = [u for u in units if u.kind == "footnote"]
     tables = {u.id: u for u in units if u.kind == "table"}
+    by_id = {u.id: u for u in units}
     for unit in units:
         if unit.kind != "cell":
             continue
@@ -274,6 +325,11 @@ def attach_context(units):
         if "numeric_literal" not in unit.attributes or unit.attributes.get("unit") == "percent":
             continue
         table = tables[unit.parent_table]
+        for header_id in unit.links.get("row_headers", []):
+            header = by_id[header_id]
+            count_unit = re.fullmatch(r".+\(([A-Za-z][A-Za-z -]{0,30})\)\s*", header.text)
+            if count_unit and count_unit[1].casefold() in {"items", "units", "people", "cases", "visits", "transactions"}:
+                unit.attributes["unit"] = count_unit[1].casefold()
         declarations = [u for u in units if u.page == unit.page and u.kind == "text" and u.bbox
                         and table.bbox and u.bbox[3] <= table.bbox[1]
                         and re.search(r"\b(?:currency|units?|figures\s+in)\s*[: ]", u.text, re.IGNORECASE)]
@@ -286,7 +342,6 @@ def attach_context(units):
             scale = re.search(r"\bfigures\s+in\s+([^,.]+)", declared.text, re.IGNORECASE)
             if scale:
                 unit.attributes["reported_scale"] = scale.group(1).strip()
-    by_id = {u.id: u for u in units}
     for cell in units:
         if cell.kind != "cell" or cell.role != "value":
             continue

@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     processed_dir: Path = Path("processed")
     manifests_dir: Path = Path("manifests")
     evidence_dir: Path = Path("evidence")
+    reasoning_diagnostics_enabled: bool = False
 
     postgres_host: Host = "127.0.0.1"
     postgres_port: Port = 5432
