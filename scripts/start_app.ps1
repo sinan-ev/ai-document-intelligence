@@ -7,6 +7,7 @@ param(
     [string]$ClamavTimeoutSeconds = $env:CLAMAV_TIMEOUT_SECONDS,
     [string]$PaddleVlEnabled = $env:PADDLE_VL_ENABLED,
     [string]$ScannerOverrideCompose = $env:DOCINTEL_SCANNER_COMPOSE,
+    [switch]$RequireScannerOverride,
     [switch]$SkipDocker,
     [switch]$SkipGraph,
     [int]$ApiPort = 8000,
@@ -54,6 +55,16 @@ if (-not $ScannerOverrideCompose -and $env:DATA_DIR) {
 }
 if ($ScannerOverrideCompose -and -not (Test-Path $ScannerOverrideCompose)) {
     throw "Configured scanner override Compose file was not found: $ScannerOverrideCompose"
+}
+$requiresOverride = $RequireScannerOverride -or [bool]$ScannerOverrideCompose
+if ($RequireScannerOverride -and -not $ScannerOverrideCompose) {
+    throw "The financial scanner override is required, but no scanner override Compose file was supplied or found under DATA_DIR."
+}
+if ($requiresOverride) {
+    $timeoutVal = 0.0
+    if (-not $env:CLAMAV_TIMEOUT_SECONDS -or -not [double]::TryParse($env:CLAMAV_TIMEOUT_SECONDS, [ref]$timeoutVal) -or $timeoutVal -lt 420) {
+        throw "CLAMAV_TIMEOUT_SECONDS must be at least 420 when the financial scanner override is required (current: '$($env:CLAMAV_TIMEOUT_SECONDS)')."
+    }
 }
 
 function Test-LoopbackPort {
@@ -170,20 +181,28 @@ if (-not $SkipDocker) {
 
         $clamCid = (& docker @composeArgs ps -q clamav | Select-Object -First 1)
         if ($clamCid) {
-            $clamMounts = (& docker inspect --format '{{range .Mounts}}{{.Destination}}={{.Source}}|{{end}}' $clamCid.Trim())
+            $clamMounts = (& docker inspect --format '{{range .Mounts}}{{.Destination}}={{.Source}}(rw={{.RW}})|{{end}}' $clamCid.Trim())
             $clamMount = ($clamMounts -split '\|' | Where-Object { $_ -like '/etc/clamav/clamd.conf=*' } | Select-Object -First 1) -replace '^/etc/clamav/clamd\.conf=', ''
             Write-Host "ClamAV active config mount: $clamMount"
-            if ($ScannerOverrideCompose -and ($clamMount -notmatch "financial-scanner-preflight")) {
-                Write-Warning "Running ClamAV container does not use the approved financial scanner override mount ($ScannerOverrideCompose). Recreate only with explicit approval."
+            if ($requiresOverride) {
+                if ($clamMount -notmatch "financial-scanner-preflight[/\\]clamd\.conf\(rw=false\)$") {
+                    throw "Active ClamAV container mount mismatch: '$clamMount'. Expected read-only approved override ($ScannerOverrideCompose). Recreate only with explicit approval."
+                }
+                $clamConfText = (& docker exec $clamCid.Trim() cat /etc/clamav/clamd.conf) -join "`n"
+                foreach ($requiredDirective in @(
+                    "MaxScanTime 360000", "MaxScanSize 1024M", "StreamMaxLength 64M", "MaxFileSize 64M",
+                    "AlertExceedsMax yes", "AlertEncryptedArchive yes", "AlertEncryptedDoc yes"
+                )) {
+                    if ($clamConfText -notmatch "(?m)^$([regex]::Escape($requiredDirective))\s*$") {
+                        throw "Active ClamAV configuration mismatch: missing '$requiredDirective' inside running container."
+                    }
+                }
+                Write-Host "ClamAV override verified: MaxScanTime 360000, MaxScanSize 1024M, fail-closed limits active."
             }
         }
     } else {
         Write-Host "Docker Engine CLI unavailable in this session; verifying pre-started loopback services..."
     }
-}
-
-if ($ScannerOverrideCompose -and (-not $env:CLAMAV_TIMEOUT_SECONDS -or [double]$env:CLAMAV_TIMEOUT_SECONDS -lt 360)) {
-    Write-Warning "Scanner override is present, but CLAMAV_TIMEOUT_SECONDS ($($env:CLAMAV_TIMEOUT_SECONDS)) is under 360s. Pass -ClamavTimeoutSeconds 420."
 }
 
 if (-not (Test-LoopbackPort $pgPortNum)) {
