@@ -69,19 +69,24 @@ def native_reader(document):
     return read
 
 
-def image_scope(job, decoded_cache=None):
+def image_scope(job, decoded_cache=None, verified_bytes=None):
     artifact = job["artifact"]
     name = artifact["name"]
+    expected_hash = artifact["sha256"]
     image = None
-    if decoded_cache is not None and decoded_cache.get("name") == name and decoded_cache.get("sha256") == artifact["sha256"]:
+    if decoded_cache is not None and decoded_cache.get("name") == name and decoded_cache.get("sha256") == expected_hash:
         image = decoded_cache.get("image")
     if image is None:
-        image = cv2.imread(name, cv2.IMREAD_COLOR)
+        if verified_bytes is not None:
+            encoded = np.frombuffer(verified_bytes, dtype=np.uint8)
+            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        else:
+            image = cv2.imread(name, cv2.IMREAD_COLOR)
         if image is None or image.shape[:2] != (artifact["height"], artifact["width"]):
             raise ValueError("Verified image could not be decoded")
         if decoded_cache is not None:
             decoded_cache.clear()
-            decoded_cache.update(name=name, sha256=artifact["sha256"], image=image)
+            decoded_cache.update(name=name, sha256=expected_hash, image=image)
     h, w = image.shape[:2]
     xmin, ymin, xmax, ymax = bounding_box(transformed(rectangle(job["bbox"]), artifact["source_to_image"]))
     x0, y0 = max(0, int(np.floor(xmin))), max(0, int(np.floor(ymin)))

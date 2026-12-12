@@ -6,7 +6,7 @@ import pytest
 
 from app.core.performance import trace_attempt
 from app.extraction import service
-from app.extraction.service import PersistentWorkerSession, run_extraction_worker, run_jobs
+from app.extraction.service import PersistentWorkerSession, adaptive_batch_size, run_extraction_worker, run_jobs
 
 
 def _prepare_synthetic_stage(tmp_path: Path, page_count: int = 15):
@@ -104,3 +104,97 @@ def test_persistent_worker_isolates_timeout_and_recovers(tmp_path):
         worker.timeout = 30
         recovered = worker.execute(jobs[1:2])
         assert recovered["results"][jobs[1]["key"]]["status"] == "extracted"
+
+
+def test_adaptive_batch_sizing_bounds_docling_and_slow_batches():
+    assert adaptive_batch_size("Docling", 5, 180, cold=True, last_per_job_ms=None, last_failed=False, available_bytes=None) == 1
+    assert adaptive_batch_size("Docling", 5, 240, cold=False, last_per_job_ms=38000, last_failed=False, available_bytes=3 * 1024**3) == 2
+    assert adaptive_batch_size("Docling", 5, 240, cold=False, last_per_job_ms=90000, last_failed=False, available_bytes=3 * 1024**3) == 1
+    assert adaptive_batch_size("Docling", 5, 240, cold=False, last_per_job_ms=20000, last_failed=False, available_bytes=900 * 1024**2) == 1
+    assert adaptive_batch_size("Docling", 5, 240, cold=False, last_per_job_ms=20000, last_failed=True, available_bytes=3 * 1024**3) == 1
+    assert adaptive_batch_size("PP-StructureV3", 5, 180, cold=True, last_per_job_ms=None, last_failed=False, available_bytes=None) == 2
+    assert adaptive_batch_size("PaddleOCR-VL", 5, 240, cold=False, last_per_job_ms=10000, last_failed=False, available_bytes=8 * 1024**3) == 1
+
+
+def test_persistent_worker_rejects_artifact_tampering_between_batches(tmp_path):
+    analysis = _prepare_synthetic_stage(tmp_path, page_count=4)
+    # Page 4 in make_pdf(4) is a raster scan with PNG artifacts.
+    scan_page = analysis["pages"][3]
+    art = next(a for a in scan_page["artifacts"] if a["name"].endswith(("-prepared.png", "-upright.png", "-raw.png")))
+    art_copy = dict(art, name="copy-" + art["name"])
+    orig_path = tmp_path / art["name"]
+    copy_path = tmp_path / art_copy["name"]
+    copy_bytes = orig_path.read_bytes()
+    copy_path.write_bytes(copy_bytes)
+
+    job1 = dict(key="j1", region="r1", page_number=4, bbox=scan_page["source_box"], artifact=art)
+    job2 = dict(key="j2", region="r2", page_number=4, bbox=scan_page["source_box"], artifact=art_copy)
+    job3 = dict(key="j3", region="r3", page_number=4, bbox=scan_page["source_box"], artifact=art)
+
+    with PersistentWorkerSession("Tesseract", tmp_path, analysis["sha256"], 60) as worker:
+        # Batch 1 caches job1, then evicts it from single-entry decoded_cache via job2 (different filename).
+        first = worker.execute([job1, job2])
+        assert first["results"]["j1"]["status"] in {"extracted", "empty"}
+        assert first["results"]["j2"]["status"] in {"extracted", "empty"}
+
+        # Tamper with job1's disk PNG between batches.
+        orig_path.write_bytes(bytes([copy_bytes[0] ^ 1]) + copy_bytes[1:])
+        tampered = worker.execute([job3])
+        assert tampered["results"]["j3"]["status"] == "failed"
+        assert tampered["results"]["j3"]["error"] == "region_inference_failed"
+
+
+def test_paddle_vl_ram_guard_preserved_in_persistent_worker(tmp_path):
+    analysis = _prepare_synthetic_stage(tmp_path, page_count=4)
+    scan_page = analysis["pages"][3]
+    art = next(a for a in scan_page["artifacts"] if a["name"].endswith(("-upright.png", "-raw.png")))
+    job = dict(key="vl-1", region="r-vl", page_number=4, bbox=scan_page["source_box"],
+               figure_bbox=scan_page["source_box"], artifact=art)
+    import psutil
+    if psutil.virtual_memory().available >= 3 * 1024**3:
+        pytest.skip("Host currently has >= 3 GiB free RAM; guard refusal tested when < 3 GiB.")
+    with PersistentWorkerSession("PaddleOCR-VL", tmp_path, analysis["sha256"], 30) as worker:
+        outcome = worker.execute([job])
+        assert outcome["results"]["vl-1"]["status"] == "failed"
+        assert outcome["results"]["vl-1"]["error"] == "visual_insufficient_available_ram"
+        assert worker.process is None
+
+
+def test_persistent_worker_timeout_cleans_up_child_processes(tmp_path, monkeypatch):
+    import sys
+    import time
+    import psutil
+
+    child_pid_file = tmp_path / "grandchild.pid"
+    fake_worker = tmp_path / "fake_worker.py"
+    fake_worker.write_text(
+        "import json, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "req = json.loads(sys.stdin.buffer.readline())\n"
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"Path({str(child_pid_file)!r}).write_text(str(p.pid), encoding='ascii')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    session = PersistentWorkerSession("PyMuPDF", tmp_path, "0" * 64, timeout=0.5)
+    session.executable = Path(sys.executable)
+
+    def spawn_fake():
+        session.process = subprocess.Popen(
+            [sys.executable, str(fake_worker)],
+            cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+        )
+        from queue import Queue
+        from threading import Thread
+        session.queue = Queue()
+        Thread(target=session._pump_stdout, args=(session.process.stdout, session.queue), daemon=True).start()
+
+    monkeypatch.setattr(session, "_spawn", spawn_fake)
+    with session:
+        with pytest.raises(service.ExtractionError, match="^extraction_worker_timeout$"):
+            session.execute([{"key": "k1"}])
+        assert session.process is None
+        time.sleep(0.2)
+        grandchild_pid = int(child_pid_file.read_text(encoding="ascii"))
+        assert not psutil.pid_exists(grandchild_pid)

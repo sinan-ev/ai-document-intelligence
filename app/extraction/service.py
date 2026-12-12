@@ -39,7 +39,7 @@ ENGINE_LOCATIONS = {
     "Tesseract": ("paddle", PROJECT_ROOT / ".cache/phase2ca-corrective/distributions/tesseract"),
     "PaddleOCR-VL": ("paddle", PROJECT_ROOT / ".cache/paddle-vl-scale"),
 }
-BATCH_SIZE = {"Docling": 4, "PP-StructureV3": 3, "PaddleOCR-VL": 1}
+BATCH_SIZE = {"Docling": 2, "PP-StructureV3": 3, "PaddleOCR-VL": 1}
 _ACTIVE_WORKER_SESSION: ContextVar["PersistentWorkerSession | None"] = ContextVar(
     "active_extraction_worker_session", default=None,
 )
@@ -280,6 +280,31 @@ def run_extraction_worker(tool, stage, jobs, source_hash, timeout):
         output.unlink(missing_ok=True)
 
 
+def adaptive_batch_size(
+    tool: str,
+    remaining: int,
+    timeout: float,
+    *,
+    cold: bool,
+    last_per_job_ms: float | None,
+    last_failed: bool,
+    available_bytes: int | None,
+) -> int:
+    cap = BATCH_SIZE.get(tool, 12)
+    if remaining <= 1 or tool == "PaddleOCR-VL" or last_failed:
+        return 1
+    if cold and tool == "Docling":
+        return 1
+    if cold and tool == "PP-StructureV3":
+        return min(2, remaining)
+    if available_bytes is not None and available_bytes < 1200 * 1024**2 and tool in {"Docling", "PP-StructureV3"}:
+        return 1
+    if last_per_job_ms is not None and last_per_job_ms > 0:
+        budget_ms = max(timeout * 1000.0 * 0.60, 1.0)
+        cap = min(cap, max(1, int(budget_ms // last_per_job_ms)))
+    return min(cap, remaining)
+
+
 def run_jobs(stage, pending, source_hash, timeout):
     reports = {}
     # Give the RAM-gated local visual backend first access to the idle host.
@@ -287,17 +312,35 @@ def run_jobs(stage, pending, source_hash, timeout):
     for tool, jobs in sorted(pending.items(), key=lambda item: item[0] != "PaddleOCR-VL"):
         if not jobs:
             continue
-        batch_size = BATCH_SIZE.get(tool, 12)
         with PersistentWorkerSession(tool, stage, source_hash, timeout) as worker:
             token = _ACTIVE_WORKER_SESSION.set(worker)
+            start = 0
+            last_per_job_ms = None
+            last_failed = False
+            available_bytes = None
             try:
-                for start in range(0, len(jobs), batch_size):
-                    batch = jobs[start:start+batch_size]
+                while start < len(jobs):
+                    count = adaptive_batch_size(
+                        tool,
+                        len(jobs) - start,
+                        timeout,
+                        cold=worker.process is None,
+                        last_per_job_ms=last_per_job_ms,
+                        last_failed=last_failed,
+                        available_bytes=available_bytes,
+                    )
+                    batch = jobs[start : start + count]
                     by_key = {job["key"]: job for job in batch}
                     try:
                         record("worker_batch_items", len(batch))
+                        started = perf_counter()
                         with span(None, "engine_batch"):
                             outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
+                        elapsed_ms = (perf_counter() - started) * 1000.0
+                        init_ms = 0.0 if outcome.get("worker_reused") else float(outcome.get("initialization_ms") or 0.0)
+                        last_per_job_ms = max(elapsed_ms - init_ms, 1.0) / len(batch)
+                        available_bytes = outcome.get("available_bytes")
+                        last_failed = False
                         if TRACE.get() is not None:
                             if not outcome.get("worker_reused"):
                                 record(f"{tool}_init_ms", outcome.get("initialization_ms"))
@@ -320,10 +363,13 @@ def run_jobs(stage, pending, source_hash, timeout):
                             validated[key] = attempt, item["elements"]
                         reports.update(validated)
                     except (ExtractionError, KeyError, TypeError, ValueError) as exc:
+                        last_failed = True
+                        available_bytes = None
                         error = str(exc) if isinstance(exc, ExtractionError) else "invalid_extraction_worker_result"
                         for job in batch:
                             reports[job["key"]] = Attempt(tool=tool, status="failed", error=error,
                                                           scope_id=job["key"], scope_bbox=job.get("bbox")), []
+                    start += len(batch)
             finally:
                 _ACTIVE_WORKER_SESSION.reset(token)
     return reports

@@ -74,7 +74,6 @@ def execute_batch(
     init_ms: float,
     init_error: str | None,
     *,
-    verified: set[str],
     decoded_cache: dict,
     worker_reused: bool,
 ) -> tuple[dict, int, int, bool]:
@@ -92,14 +91,20 @@ def execute_batch(
                 metrics["inference_ms"] += (perf_counter() - then) * 1000
             else:
                 artifact = job["artifact"]
-                if artifact["name"] not in verified:
+                verified_bytes = None
+                cache_hit = (
+                    decoded_cache.get("name") == artifact["name"]
+                    and decoded_cache.get("sha256") == artifact["sha256"]
+                    and decoded_cache.get("image") is not None
+                )
+                if not cache_hit:
                     then = perf_counter()
-                    if sha256(Path(artifact["name"]).read_bytes()).hexdigest() != artifact["sha256"]:
+                    verified_bytes = Path(artifact["name"]).read_bytes()
+                    if sha256(verified_bytes).hexdigest() != artifact["sha256"]:
                         raise ValueError("Image integrity failed")
-                    verified.add(artifact["name"])
                     metrics["image_verify_ms"] += (perf_counter() - then) * 1000
                 then = perf_counter()
-                image, mapping = adapters.image_scope(job, decoded_cache=decoded_cache)
+                image, mapping = adapters.image_scope(job, decoded_cache=decoded_cache, verified_bytes=verified_bytes)
                 metrics["image_decode_ms"] += (perf_counter() - then) * 1000
                 if request["tool"] in {"PaddleOCR", "Tesseract"}:
                     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -177,7 +182,6 @@ def run_persistent() -> int:
     protocol_out = os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr
 
-    verified: set[str] = set()
     decoded_cache: dict = {}
     session_identity = None
     reader = build = init_error = None
@@ -213,7 +217,6 @@ def run_persistent() -> int:
                 build,
                 init_ms,
                 init_error,
-                verified=verified,
                 decoded_cache=decoded_cache,
                 worker_reused=worker_reused,
             )
@@ -222,7 +225,7 @@ def run_persistent() -> int:
                 "output": request.get("output", "worker-result.json"),
                 "rss_bytes": rss_bytes,
                 "available_bytes": available_bytes,
-                "recycle": recycle,
+                "recycle": recycle or reader is None,
             }
             protocol_out.write(json.dumps(ack, allow_nan=False) + "\n")
             protocol_out.flush()
@@ -238,7 +241,6 @@ def main():
     request = json.loads(sys.stdin.buffer.read(MAX_REQUEST_BYTES))
     if request["version"] != 1:
         return 2
-    verified: set[str] = set()
     decoded_cache: dict = {}
     with ExitStack() as stack:
         reader, build, init_ms, init_error = init_engine(request, stack)
@@ -248,7 +250,6 @@ def main():
             build,
             init_ms,
             init_error,
-            verified=verified,
             decoded_cache=decoded_cache,
             worker_reused=False,
         )
