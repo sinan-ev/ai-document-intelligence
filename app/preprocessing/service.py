@@ -34,12 +34,15 @@ def analysis_revision(identity: dict) -> str:
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def read_checked_manifest(folder: Path) -> bytes:
+def read_checked_manifest(folder: Path, expected_sha256: str | None = None) -> bytes:
     data = read_result(folder / "manifest.json")
+    digest = sha256(data).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise StorageError("Retrieval part identity mismatch")
     checksum = folder / "manifest.sha256"
     check_path(checksum)
     with checksum.open("rb") as handle:
-        if handle.read(65) != sha256(data).hexdigest().encode("ascii"):
+        if handle.read(65) != digest.encode("ascii"):
             raise StorageError("Stored manifest digest differs")
     return data
 
@@ -47,8 +50,8 @@ def read_checked_manifest(folder: Path) -> bytes:
 def stage_manifest(stage: Path, data: bytes) -> None:
     if len(data) > MAX_MANIFEST_BYTES:
         raise StorageError("Manifest exceeds its limit")
-    write_artifact(stage / "manifest.json", [data])
-    write_artifact(stage / "manifest.sha256", [sha256(data).hexdigest().encode("ascii")])
+    integrity = write_artifact(stage / "manifest.json", [data])
+    write_artifact(stage / "manifest.sha256", [integrity.sha256.encode("ascii")])
 
 
 @measured(None, "artifact_manifest_read")

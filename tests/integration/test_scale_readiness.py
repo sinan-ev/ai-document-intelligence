@@ -47,7 +47,7 @@ def test_oversized_checkpoint_round_trip_and_corruption(tmp_path):
     root = tmp_path / "checkpoint"
     write_checkpoint(root, "key", result)
     assert read_checkpoint(root, "key", "synthetic-revision") == result
-    part = root / "0-evidence-0" / "manifest.json"
+    part = next(root.glob("*/manifest.json"))
     part.write_bytes(b"[]")
     with pytest.raises(StorageError):
         read_checkpoint(root, "key", "synthetic-revision")

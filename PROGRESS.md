@@ -636,3 +636,9 @@ The ignored manifest `.cache/assessment-preflight.json` records SHA-256 and byte
 
 - The pinned BGE reranker batches length-sorted pairs, reuses exact query and body scores within each request, and preserves original candidate IDs and protected evidence. Near-tied distinct candidates receive singleton scores. Oversized pairs and failed or timed-out runs retain the existing fusion fallback.
 - The 48-pair synthetic comparison preserved every ranking and scored 1.00 for Recall@3, MRR and nDCG@3 in both routes. Wall time fell from 53.85 s to 42.57 s. The focused regression passed 33 tests, including allocation recovery, timeout cleanup and restart, candidate completeness, deterministic ties and exact-evidence fallback. [Benchmark results](scripts/PERFORMANCE_BENCHMARK.md)
+
+## Runtime optimization Phase 8
+
+- Retrieval batches the existing lexical, exact-value and pgvector searches and reuses identical search inputs within one revision and request. It traverses Neo4j once for the union of seeds and reconciles each task against PostgreSQL independently. A missing embedding blocks retrieval even when the index job is marked complete.
+- Retrieval checkpoints reuse identical verified parts inside one publication. Readback verifies the parent digest and part checksum, preserves independent task payloads and accepts legacy checkpoint receipts. Manifest publication reuses the digest from the verified write.
+- The synthetic live comparison returned identical results for all 12 tasks. Wall time fell from 2.475 s to 0.571 s, and checkpoint readback fell from 50 files to six. The focused regression passed 24 tests. Controls covered corruption, legacy readback, fresh-process recovery, graph parity, incomplete vector refusal and revision isolation. [Benchmark results](scripts/PERFORMANCE_BENCHMARK.md)

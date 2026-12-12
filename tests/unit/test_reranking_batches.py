@@ -92,11 +92,12 @@ def test_retrieval_timeout_keeps_exact_evidence_and_fusion_order(tmp_path, monke
     model.parent.mkdir(parents=True)
     model.touch()
     monkeypatch.setattr(service, "PROJECT_ROOT", tmp_path)
-    db = SimpleNamespace(execute=lambda *_: SimpleNamespace(scalar_one=lambda: "complete"))
+    db = SimpleNamespace(execute=lambda *_: SimpleNamespace(scalar_one_or_none=lambda: "complete"))
     engine = SimpleNamespace(connect=lambda: nullcontext(db))
     monkeypatch.setattr(service, "embed_local", lambda *_: {"duration_ms": 1, "peak_working_set_bytes": 0})
     monkeypatch.setattr(service, "validate_vectors", lambda *_: [{"chunk_id": "0", "value": [1]}])
-    monkeypatch.setattr(service, "read_evidence", lambda *_: {})
+    monkeypatch.setattr(service, "read_evidence", lambda *_: ({}, []))
+    monkeypatch.setattr(service, "request_candidates", lambda *_: [None])
     evidence = [{"id": "a", "kind": "chunk", "payload": {"text": "Count: 48 pencils", "page": 1}}]
     monkeypatch.setattr(service, "retrieve_task", lambda *args, **kw: {
         "rrf": ["a"], "evidence": evidence, "protected_ids": ["a"],

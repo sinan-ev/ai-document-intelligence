@@ -1,6 +1,8 @@
 """Publish bounded, checksummed retrieval parts as one atomic checkpoint."""
 
+from copy import deepcopy
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,18 +19,22 @@ def write_checkpoint(folder, key, result, part_limit=4 * 1024**2):
     with TemporaryDirectory(prefix=".pending-", dir=folder.parent) as name:
         root = Path(name)
         results = []
-        for index, task in enumerate(result["results"]):
+        saved = set()
+        for task in result["results"]:
             metadata = dict(task)
             for field in ("evidence", "links"):
                 items = metadata.pop(field)
                 parts, batch, size = [], [], 2
 
                 def save():
-                    part = root / f"{index}-{field}-{len(parts)}"
-                    part.mkdir()
                     data = b"[" + b",".join(batch) + b"]"
-                    stage_manifest(part, data)
-                    parts.append(sha256(data).hexdigest())
+                    digest = sha256(data).hexdigest()
+                    if digest not in saved:
+                        part = root / digest
+                        part.mkdir()
+                        stage_manifest(part, data)
+                        saved.add(digest)
+                    parts.append(digest)
 
                 for item in items:
                     data = encode(item)
@@ -44,7 +50,7 @@ def write_checkpoint(folder, key, result, part_limit=4 * 1024**2):
                     save()
                 metadata[field] = parts
             results.append(metadata)
-        stage_manifest(root, encode({"key": key, "format": 2, "result": {**result, "results": results}}))
+        stage_manifest(root, encode({"key": key, "format": 3, "result": {**result, "results": results}}))
         root.rename(folder)
 
 
@@ -53,14 +59,28 @@ def read_checkpoint(folder, key, revision):
     result = checked["result"]
     if checked["key"] != key or result["revision_id"] != revision:
         raise StorageError("Retrieval checkpoint identity mismatch")
-    if checked.get("format") == 2:
+    version = checked.get("format", 1)
+    if version not in (1, 2, 3):
+        raise StorageError("Unsupported retrieval checkpoint format")
+    if version in (2, 3):
+        verified = {}
         for index, task in enumerate(result["results"]):
             for field in ("evidence", "links"):
                 items = []
                 for part, digest in enumerate(task[field]):
-                    data = read_checked_manifest(folder / f"{index}-{field}-{part}")
-                    if sha256(data).hexdigest() != digest:
-                        raise StorageError("Retrieval part identity mismatch")
-                    items.extend(json.loads(data))
+                    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                        raise StorageError("Invalid retrieval part identity")
+                    if version == 2:
+                        items.extend(json.loads(read_checked_manifest(folder / f"{index}-{field}-{part}", digest)))
+                    else:
+                        if digest in verified:
+                            # Return independent task payloads from the verified request snapshot.
+                            items.extend(deepcopy(verified[digest]))
+                        else:
+                            decoded = json.loads(read_checked_manifest(folder / digest, digest))
+                            if not isinstance(decoded, list):
+                                raise StorageError("Invalid retrieval part content")
+                            verified[digest] = decoded
+                            items.extend(decoded)
                 task[field] = items
     return result

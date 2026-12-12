@@ -101,3 +101,19 @@ Run `.\.venv\Scripts\python.exe -m scripts.reranking_benchmark`. The harness sen
 | Recall@3 / MRR / nDCG@3 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 |
 
 All 48 scores were mapped back to their original candidates. Every ranking matched, and the maximum absolute logit difference was 1.97e-6. This baseline-first pair met the 45-second wall-time target for the authored workload. The earlier four-pair batch cap trial took 48.42 s wall time. The final cap is eight with token budgets based on available RAM and smaller-batch retries on allocation failure. Peak process-tree RAM rose by 12 MiB in the final pair. Model initialization remains once per offline request, and the worker releases the model before the next model stage.
+
+## Phase 8 retrieval I/O benchmark
+
+Run `.\.venv\Scripts\python.exe -m scripts.retrieval_io_benchmark` with the existing local PostgreSQL and Neo4j services. The harness compares `7d416ff` with the current route on the same authored revision. The workload uses 192 chunks and 12 tasks, including eight repeated searches. Fixed synthetic vectors isolate PostgreSQL, pgvector, lexical and exact-value search, Neo4j reconciliation, evidence serialization, and checkpoint publication and readback. The harness also checks revision isolation with overlapping IDs and refuses a synthetic index marked complete with missing vectors.
+
+| Measure | Baseline | Phase 8 |
+|---|---:|---:|
+| Wall time | 2.475 s | 0.571 s |
+| PostgreSQL statements | 39 | 5 |
+| Neo4j traversal queries | 12 | 1 |
+| Checkpoint readback file reads | 50 | 6 |
+| Checkpoint readback bytes | 6,963,138 | 897,870 |
+| Peak sampled process RSS | 198 MiB | 175 MiB |
+| Correct top-ranked chunks | 12/12 | 12/12 |
+
+Every returned ranking, evidence row, provenance link and protected set matched. The timing includes the retrieval completeness check, checkpoint publication and a verified readback. Disk figures count application file reads and logical bytes, including checksum sidecars. Peak RAM excludes PostgreSQL and Neo4j. This was a single baseline-first paired run.
