@@ -1,10 +1,13 @@
 """Selective PDF extraction with verified inputs and atomic local receipts."""
 
+from contextvars import ContextVar
 import json
 import os
+from queue import Empty, Queue
 import re
 import unicodedata
 import subprocess
+from threading import Thread
 from collections import defaultdict
 from decimal import Decimal
 from hashlib import sha256
@@ -37,6 +40,9 @@ ENGINE_LOCATIONS = {
     "PaddleOCR-VL": ("paddle", PROJECT_ROOT / ".cache/paddle-vl-scale"),
 }
 BATCH_SIZE = {"Docling": 4, "PP-StructureV3": 3, "PaddleOCR-VL": 1}
+_ACTIVE_WORKER_SESSION: ContextVar["PersistentWorkerSession | None"] = ContextVar(
+    "active_extraction_worker_session", default=None,
+)
 
 
 def extraction_revision(settings, analysis_hash):
@@ -73,45 +79,183 @@ def choose_artifact(page, *, table=False):
     return None
 
 
-def run_visual_process(command, env, stage, request, timeout):
-    """Terminate the ephemeral VLM child even when its worker exceeds the deadline."""
+def _terminate_process_tree(process):
     import psutil
 
-    with subprocess.Popen(command, cwd=stage, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL) as process:
-        try:
-            process.communicate(request, timeout=timeout)
-        except subprocess.TimeoutExpired:
+    try:
+        for child in reversed(psutil.Process(process.pid).children(recursive=True)):
             try:
-                for child in reversed(psutil.Process(process.pid).children(recursive=True)):
-                    try:
-                        child.kill()
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        pass
+                child.kill()
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
-            process.kill()
-            process.communicate()
-            raise
-        return process.returncode
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
 
 
-@measured(None, "worker_wall")
-def run_extraction_worker(tool, stage, jobs, source_hash, timeout):
-    worker, cache = ENGINE_LOCATIONS[tool]
-    venv = PROJECT_ROOT / f".venv-{worker}"
-    executable = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+def worker_environment(executable: Path) -> dict[str, str]:
     env = {key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP") if key in os.environ}
-    env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="2", HF_HUB_OFFLINE="1",
-               PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True", HF_HOME=str(MODELS / "hf"),
-               PADDLE_PDX_CACHE_HOME=str(MODELS / "paddlex"),
-               MODELSCOPE_CACHE=str(MODELS / "modelscope"))
+    env.update(
+        OMP_NUM_THREADS="1", MKL_NUM_THREADS="2", HF_HUB_OFFLINE="1",
+        PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True", HF_HOME=str(MODELS / "hf"),
+        PADDLE_PDX_CACHE_HOME=str(MODELS / "paddlex"),
+        MODELSCOPE_CACHE=str(MODELS / "modelscope"),
+    )
     if os.name == "nt":
         # Some framework imports call Path.home() even with explicit cache paths.
         profile = MODELS / "worker-profile"
         profile.mkdir(parents=True, exist_ok=True)
         env["USERPROFILE"] = str(profile)
         env["PATH"] = os.pathsep.join((str(executable.parent), str(Path(env["SystemRoot"]) / "System32")))
+    return env
+
+
+def run_visual_process(command, env, stage, request, timeout):
+    """Terminate the ephemeral VLM child even when its worker exceeds the deadline."""
+    with subprocess.Popen(command, cwd=stage, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            process.communicate(request, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_process_tree(process)
+            process.communicate()
+            raise
+        return process.returncode
+
+
+class PersistentWorkerSession:
+    """Memory-aware persistent worker subprocess scoped sequentially to one engine."""
+
+    def __init__(self, tool, stage, source_hash, timeout, *, min_available_bytes=None, max_worker_rss_bytes=None):
+        self.tool = tool
+        self.stage = stage
+        self.source_hash = source_hash
+        self.timeout = timeout
+        self.min_available_bytes = min_available_bytes
+        self.max_worker_rss_bytes = max_worker_rss_bytes
+        self.worker, self.cache = ENGINE_LOCATIONS[tool]
+        venv = PROJECT_ROOT / f".venv-{self.worker}"
+        self.executable = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        self.process = None
+        self.queue = None
+        self.batch_counter = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    @staticmethod
+    def _pump_stdout(stream, queue: Queue):
+        try:
+            while True:
+                line = stream.readline(65536)
+                queue.put(line)
+                if not line:
+                    break
+        except (OSError, ValueError):
+            queue.put(b"")
+
+    def _spawn(self):
+        command = [str(self.executable), "-I", str(Path(__file__).with_name("pdf_worker.py")), "--persistent"]
+        env = worker_environment(self.executable)
+        record("worker_launch_attempts")
+        record("persistent_worker_spawns")
+        self.process = subprocess.Popen(
+            command, cwd=self.stage, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0,
+        )
+        self.queue = Queue()
+        Thread(target=self._pump_stdout, args=(self.process.stdout, self.queue), daemon=True).start()
+
+    def close(self, *, kill: bool = False):
+        process = self.process
+        self.process = None
+        self.queue = None
+        if process is None:
+            return
+        try:
+            if not kill and process.stdin:
+                process.stdin.close()
+        except OSError:
+            pass
+        if not kill and process.poll() is None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                kill = True
+        if kill and process.poll() is None:
+            _terminate_process_tree(process)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def execute(self, jobs):
+        if self.process is None or self.process.poll() is not None:
+            self.close(kill=True)
+            self._spawn()
+        self.batch_counter += 1
+        output_name = f"worker-result-{self.batch_counter}.json"
+        output = self.stage / output_name
+        request = dict(version=1, tool=self.tool, cache=str(self.cache), jobs=jobs,
+                       sha256=self.source_hash, output=output_name)
+        if self.min_available_bytes is not None:
+            request["min_available_bytes"] = self.min_available_bytes
+        if self.max_worker_rss_bytes is not None:
+            request["max_worker_rss_bytes"] = self.max_worker_rss_bytes
+        payload = json.dumps(request, separators=(",", ":")).encode() + b"\n"
+        try:
+            self.process.stdin.write(payload)
+            self.process.stdin.flush()
+            ack_raw = self.queue.get(timeout=self.timeout)
+            if not ack_raw:
+                code = self.process.poll()
+                self.close(kill=True)
+                raise ExtractionError("extraction_worker_failed" if code else "invalid_extraction_worker_result")
+            ack = json.loads(ack_raw)
+            if not ack.get("ok") or ack.get("output") != output_name:
+                self.close(kill=True)
+                raise ExtractionError("extraction_worker_failed")
+            summary = json.loads(read_result(output))
+            expected = {job["key"] for job in jobs}
+            if set(summary["results"]) != expected:
+                raise ExtractionError("invalid_extraction_worker_coverage")
+            if ack.get("recycle"):
+                record("worker_memory_recycles")
+                self.close()
+            return summary
+        except Empty:
+            self.close(kill=True)
+            raise ExtractionError("extraction_worker_timeout") from None
+        except ExtractionError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, StorageError):
+            self.close(kill=True)
+            raise ExtractionError("invalid_extraction_worker_result") from None
+        finally:
+            output.unlink(missing_ok=True)
+
+
+@measured(None, "worker_wall")
+def run_extraction_worker(tool, stage, jobs, source_hash, timeout):
+    active = _ACTIVE_WORKER_SESSION.get()
+    if active is not None and (active.tool, active.stage, active.source_hash) == (tool, stage, source_hash):
+        return active.execute(jobs)
+    worker, cache = ENGINE_LOCATIONS[tool]
+    venv = PROJECT_ROOT / f".venv-{worker}"
+    executable = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    env = worker_environment(executable)
     request = dict(version=1, tool=tool, cache=str(cache), jobs=jobs, sha256=source_hash)
     output = stage / "worker-result.json"
     record("worker_launch_attempts")
@@ -141,37 +285,47 @@ def run_jobs(stage, pending, source_hash, timeout):
     # Give the RAM-gated local visual backend first access to the idle host.
     # Workers remain sequential, including the separate fallback pass.
     for tool, jobs in sorted(pending.items(), key=lambda item: item[0] != "PaddleOCR-VL"):
+        if not jobs:
+            continue
         batch_size = BATCH_SIZE.get(tool, 12)
-        for start in range(0, len(jobs), batch_size):
-            batch = jobs[start:start+batch_size]
-            by_key = {job["key"]: job for job in batch}
+        with PersistentWorkerSession(tool, stage, source_hash, timeout) as worker:
+            token = _ACTIVE_WORKER_SESSION.set(worker)
             try:
-                record("worker_batch_items", len(batch))
-                with span(None, "engine_batch"):
-                    outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
-                if TRACE.get() is not None:
-                    record(f"{tool}_init_ms", outcome.get("initialization_ms"))
-                    metrics = outcome.get("performance") or {}
-                    for key in ("inference_ms", "image_decode_ms", "image_verify_ms", "ocr_calls", "vision_calls"):
-                        record(f"{tool}_{key}", metrics.get(key))
-                validated = {}
-                for key, item in outcome["results"].items():
-                    job = by_key[key]
-                    attempt = Attempt(
-                        tool=tool, status=item["status"], error=item.get("error"), duration_ms=item["duration_ms"],
-                        peak_working_set_bytes=outcome["peak_working_set_bytes"], version=outcome["version"],
-                        scope_id=key, scope_bbox=job.get("bbox"),
-                        input_artifact_sha256=job.get("artifact", {}).get("sha256"),
-                    )
-                    if (attempt.status == "extracted") != bool(item["elements"]):
-                        raise ValueError("Worker result status mismatch")
-                    validated[key] = attempt, item["elements"]
-                reports.update(validated)
-            except (ExtractionError, KeyError, TypeError, ValueError) as exc:
-                error = str(exc) if isinstance(exc, ExtractionError) else "invalid_extraction_worker_result"
-                for job in batch:
-                    reports[job["key"]] = Attempt(tool=tool, status="failed", error=error,
-                                                  scope_id=job["key"], scope_bbox=job.get("bbox")), []
+                for start in range(0, len(jobs), batch_size):
+                    batch = jobs[start:start+batch_size]
+                    by_key = {job["key"]: job for job in batch}
+                    try:
+                        record("worker_batch_items", len(batch))
+                        with span(None, "engine_batch"):
+                            outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
+                        if TRACE.get() is not None:
+                            if not outcome.get("worker_reused"):
+                                record(f"{tool}_init_ms", outcome.get("initialization_ms"))
+                            else:
+                                record(f"{tool}_worker_reuses")
+                            metrics = outcome.get("performance") or {}
+                            for key in ("inference_ms", "image_decode_ms", "image_verify_ms", "ocr_calls", "vision_calls"):
+                                record(f"{tool}_{key}", metrics.get(key))
+                        validated = {}
+                        for key, item in outcome["results"].items():
+                            job = by_key[key]
+                            attempt = Attempt(
+                                tool=tool, status=item["status"], error=item.get("error"), duration_ms=item["duration_ms"],
+                                peak_working_set_bytes=outcome["peak_working_set_bytes"], version=outcome["version"],
+                                scope_id=key, scope_bbox=job.get("bbox"),
+                                input_artifact_sha256=job.get("artifact", {}).get("sha256"),
+                            )
+                            if (attempt.status == "extracted") != bool(item["elements"]):
+                                raise ValueError("Worker result status mismatch")
+                            validated[key] = attempt, item["elements"]
+                        reports.update(validated)
+                    except (ExtractionError, KeyError, TypeError, ValueError) as exc:
+                        error = str(exc) if isinstance(exc, ExtractionError) else "invalid_extraction_worker_result"
+                        for job in batch:
+                            reports[job["key"]] = Attempt(tool=tool, status="failed", error=error,
+                                                          scope_id=job["key"], scope_bbox=job.get("bbox")), []
+            finally:
+                _ACTIVE_WORKER_SESSION.reset(token)
     return reports
 
 
