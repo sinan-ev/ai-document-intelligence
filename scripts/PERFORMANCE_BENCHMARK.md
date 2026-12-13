@@ -183,3 +183,23 @@ A separate retrieval replay added the authored Exhibit 001 and WS-0001 locators 
 ```
 
 Recorded benchmark output directories are `.cache/phase11-live-vl`, `.cache/phase11-offline-cold`, and `.cache/phase11-offline-warm`. The independent scores and generated references remain outside the candidate runtime directories.
+
+### Phase 11 corrective controls
+
+- Grouped vector charts now require a consistent baseline and scale, a complete repeated color sequence, uniquely matched legend swatches, and a printed value for each mark. Directed box diagrams require an observed shaft, arrowhead and uniquely identified endpoints. The worker binds verified geometry to the original text readings. The scan-cleared control recovered all six chart values, both series and both arrows. Reconstruction preserved six series links and two directed links. Unsupported visual candidates still require the existing cross-validation and fallback routes.
+- Autonomous retrieval resolves explicit summary references against committed headings. It accepts a unique summary heading or the opening title of a consistently numbered exhibit series. Relevant chunks linked to that page receive reserved reranker slots. The existing candidates and exact evidence stay available, and decision tasks retain whole-document retrieval.
+- On three verified raster inputs, two-thread PaddleOCR took 31.79 s and four-thread PaddleOCR took 39.48 s. The whitespace crop trial took 35.46 s. The installed oneDNN path raised an unsupported PIR attribute error, and the reduced detector resolution changed recognized text. Raster OCR retains its original configuration.
+- On 32 stored chunks, two-thread BGE-M3 with batches of four took 20.14 s of inference. Four threads with batches of eight took 14.33 s, with a maximum vector-coordinate difference of 1.49e-7 and a 16 MiB rise in peak worker working set. The four-thread bulk route checks CPU affinity and host headroom. Smaller requests retain the previous thread cap.
+- Verified storage replays with 410 existing blobs took 7.50–9.01 s before the change and 4.40–4.54 s with batched reads and digest-addressed reuse. Each replay reconciled the same revision, records, links, chunks and original bytes.
+
+The fresh corrective cold attempt passed live scanning, then extracted 254/254 pages and independently matched and chunk-covered 2,243/2,243 fields, including 52 tables and 51 charts. PostgreSQL reconciled all 360 chunks and vectors. Neo4j reconciled 8,375 nodes and 11,860 edges. The reranker timed out during a host interruption and left a Windows staging-directory lock. The timeout path now terminates worker descendants before cleanup. A real subprocess regression verified that the child exited and the directory could be removed.
+
+The completed cold stages took 812.18 s through chunking, 8.38 s for storage, 277.64 s for vector indexing and 9.15 s for graph reconciliation. Raster OCR inference accounted for 725.35 s. The host interruption makes the full attempted wall time unusable for the throughput target. Recovery used the committed index, executed normal retrieval with the source-grounded locator, and independently scored Recall@16 of 1.00 with ranks 1/3/2 and all four scoped answer checks passing. Recovery elapsed time is tracked separately. The warm attempt was canceled at the operator's request after intake and yields no comparable timing. A fresh complete run below 15 minutes remains unverified.
+
+Recovery and extraction-only scoring can be run independently of fresh timing.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.performance_benchmark score --coverage-only --reference-dir <synthetic-reference-dir> --run-dir .cache/phase11-corrective-cold --output <coverage-score-file>
+.\.venv\Scripts\python.exe -B -m scripts.offline_scale_benchmark recover-retrieval .cache/phase11-corrective-cold
+.\.venv\Scripts\python.exe -B -m scripts.performance_benchmark score --summary-replay --reference-dir <synthetic-reference-dir> --run-dir .cache/phase11-corrective-cold/recovery --output <recovery-score-file>
+```

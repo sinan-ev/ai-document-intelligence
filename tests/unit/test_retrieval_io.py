@@ -81,3 +81,27 @@ def test_union_graph_read_preserves_task_local_parity_and_fallback(monkeypatch):
     assert "ghost" not in first["graph_context_ids"]
     assert [row["graph_status"] for row in retrieve("r2")] == ["complete", "complete"]
     assert calls == [("r1", {"a", "b"}), ("r2", {"a", "b"})]
+
+def test_explicit_summary_locator_is_grounded_and_preserves_tail_candidates():
+    from types import SimpleNamespace
+    from app.retrieval.service import summary_locator, promote_locator
+
+    task = SimpleNamespace(kind="calculate", objective="Calculate change", scope="all teams",
+                           evidence_requirements=[], source_ids=["request"])
+    def text(value, page):
+        return {"kind": "unit", "raw_text": value, "page": page, "payload": {"kind": "text", "bbox": [20, 40, 200, 60]}}
+
+    evidence = {"request": {"kind": "unit", "raw_text": "Use the summary exhibit.", "page": None},
+                "main": text("Service report | Exhibit 001", 1),
+                "other": text("Service report | Exhibit 002", 2),
+                "operands": text("42 visits", 1)}
+    edges = [("cover", "main", "owns_text_fragment", "main"),
+             ("measure", "operands", "owns_text_fragment", "operands")]
+    locator = summary_locator(task, evidence, edges, {"cover", "measure", "tail"}, {"operands"})
+    assert locator == {"heading_id": "main", "page": 1, "chunk_ids": ["cover", "measure"]}
+    assert promote_locator(["tail", "measure", "cover"], locator) == ["measure", "cover", "tail"]
+    task.kind = "verify_decision"
+    assert summary_locator(task, evidence, edges, {"cover"}, set()) is None
+    task.kind = "calculate"
+    evidence["other"] = text("Unrelated unrelated | Exhibit 002", 2)
+    assert summary_locator(task, evidence, edges, {"cover"}, set()) is None

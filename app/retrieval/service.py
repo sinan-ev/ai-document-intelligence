@@ -22,6 +22,7 @@ LIMIT = 16
 CONTEXT_LINKS = {
     "owns_text_fragment", "includes_context_reference", "supported_by", "reported_at", "row_headers",
     "column_headers", "footnotes", "referenced_by", "cells", "unit_context",
+    "chart_series", "diagram_connects_to",
 }
 
 
@@ -136,6 +137,49 @@ def rank_linked_chunks(edges, anchors, chunk_ids):
     return sorted(counts, key=lambda key: (-counts[key], key))
 
 
+SUMMARY_REFERENCE = re.compile(r"\bsummary\s+(?:exhibit|table|section|page)\b", re.I)
+EXHIBIT_TITLE = re.compile(r"^(.+?)[|:??-]\s*(exhibit|schedule|appendix)\s+(\d{1,5})\s*$", re.I)
+
+
+def summary_locator(task, evidence, edges, chunks, exact):
+    """Resolve an explicit summary request against committed source headings."""
+    if getattr(task, "kind", None) not in {"calculate", "compare", "retrieve"}:
+        return None
+    request_text = " ".join([task.objective, task.scope, *task.evidence_requirements,
+                             *(evidence.get(key, {}).get("raw_text") or "" for key in task.source_ids)])
+    if not SUMMARY_REFERENCE.search(request_text):
+        return None
+    headings = [(key, row["page"], (row["raw_text"] or "").strip()) for key, row in evidence.items()
+                if row["kind"] == "unit" and row["page"] and row["payload"].get("kind") in {"heading", "text"}
+                and len(row.get("raw_text") or "") <= 110 and row["payload"].get("bbox")
+                and row["payload"]["bbox"][1] <= 150]
+    explicit = [(key, page) for key, page, title in headings
+                if re.fullmatch(r"(?:(?:executive|financial|performance|operational) )?summary"
+                                r"(?: (?:exhibit|table|section|page))?", title, re.I)]
+    if not explicit:
+        numbered = [(key, page, match[1].strip().casefold(), match[2].casefold(), int(match[3]))
+                    for key, page, title in headings if (match := EXHIBIT_TITLE.fullmatch(title))]
+        explicit = [(key, page) for key, page, prefix, kind, number in numbered
+                    if number == 1 and page == 1 and any(
+                        p > page and n > number and group == prefix and label == kind
+                        for _, p, group, label, n in numbered)]
+    if len(explicit) != 1:
+        return None
+    heading, page = explicit[0]
+    owners = {left for left, right, kind, _ in edges if left in chunks and kind == "owns_text_fragment"
+              and evidence.get(right, {}).get("page") == page}
+    anchors = {key for key in exact if evidence.get(key, {}).get("page") == page}
+    ordered = rank_linked_chunks(edges, anchors | {heading}, owners)
+    if ordered:
+        return {"heading_id": heading, "page": page, "chunk_ids": ordered[:2]}
+    return None
+
+
+def promote_locator(order, locator):
+    anchors = set(locator["chunk_ids"])
+    return [key for key in order if key in anchors] + [key for key in order if key not in anchors]
+
+
 def candidate_context(candidates, edges, chunk_ids, task):
     lexical, vector_rank, exact = candidates
     exact_chunks = rank_linked_chunks(edges, exact, chunk_ids)
@@ -158,8 +202,13 @@ def request_candidates(engine, settings, revision_id, tasks, vectors, snapshot, 
         raise IndexingError("committed_vector_index_incomplete")
     candidates = batch_candidates(engine, revision_id, tasks, vectors)
     chunk_ids = {key for key, row in snapshot[0].items() if row["kind"] == "chunk"}
-    contexts = [candidate_context(found, snapshot[1], chunk_ids, task)
-                for task, found in zip(tasks, candidates, strict=True)]
+    contexts = []
+    for task, found in zip(tasks, candidates, strict=True):
+        exact_chunks, initial, seeds = candidate_context(found, snapshot[1], chunk_ids, task)
+        locator = summary_locator(task, snapshot[0], snapshot[1], chunk_ids, found[2])
+        if locator:
+            seeds.update(locator["chunk_ids"])
+        contexts.append((exact_chunks, initial, seeds, locator))
     graph = None
     if use_graph:
         try:
@@ -189,8 +238,13 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
         or (row["kind"] == "region" and (
             row["payload"]["status"] in {"blocked", "failed", "preserved"} or row["payload"]["uncertainty"]))
     }
-    exact_chunks, initial, seeds = (prepared[1] if prepared is not None
-                                    else candidate_context(candidates, edges, is_chunk, task))
+    if prepared is not None:
+        exact_chunks, initial, seeds, locator = prepared[1]
+    else:
+        exact_chunks, initial, seeds = candidate_context(candidates, edges, is_chunk, task)
+        locator = summary_locator(task, evidence, edges, is_chunk, exact)
+        if locator:
+            seeds.update(locator["chunk_ids"])
     relational_edges = {edge for edge in edges
                         if (edge[0] in seeds or edge[1] in seeds) and edge[2] in CONTEXT_LINKS}
     relational_context = {endpoint for edge in relational_edges for endpoint in edge[:2]}
@@ -208,6 +262,10 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
             graph_status = "unavailable"
     graph_chunks = rank_linked_chunks(edges, graph_context, is_chunk)
     fused = rrf([vector_rank, lexical, exact_chunks, graph_chunks])
+    if locator:
+        # Reserve explicitly scoped hits while keeping all original candidates.
+        fused = list(dict.fromkeys([*fused, *locator["chunk_ids"]]))
+        protected = protected | {locator["heading_id"]}
     focus = protected | relational_context | graph_context | set(fused) | set(task.source_ids)
     # Expand scoped tables and all directly related evidence, including raw alternatives and original sources.
     context_links = [edge for edge in edges if edge[0] in focus or edge[1] in focus]
@@ -221,6 +279,7 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
         "relational_context_ids": sorted(relational_context), "graph_context_ids": sorted(graph_context),
         "exact_record_ids": sorted(exact), "protected_ids": sorted(protected),
         "evidence": list(selected.values()), "links": context_links,
+        **({"summary_locator": locator} if locator else {}),
     }
 
 
@@ -265,7 +324,8 @@ def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph
         batches = []
         for query, result in zip(queries, results, strict=True):
             bodies = {row["id"]: row["payload"]["text"] for row in result["evidence"] if row["kind"] == "chunk"}
-            candidates = [{"id": key, "body": bodies[key]} for key in result["rrf"][:LIMIT]]
+            keys = dict.fromkeys([*result["rrf"][:LIMIT], *result.get("summary_locator", {}).get("chunk_ids", [])])
+            candidates = [{"id": key, "body": bodies[key]} for key in keys]
             batches.append({"query": query, "chunks": candidates})
         path = PROJECT_ROOT / ".cache/bge-reranker" / RERANKER_REVISION
         if not (path / "model.safetensors").is_file():
@@ -308,6 +368,8 @@ def apply_reranking(results, batches, output):
             raise IndexingError("invalid_reranker_scores")
         order = sorted((key for key in candidates if key in scores), key=lambda key: -scores[key])
         order.extend(key for key in result["rrf"] if key not in scores)
+        if locator := result.get("summary_locator"):
+            order = promote_locator(order, locator)
         ranked.append(dict(reranker_scores=scores, reranker_unscored=unscored, reranked=order))
     for result, ranking in zip(results, ranked, strict=True):
         result.update(ranking)

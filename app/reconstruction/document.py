@@ -207,6 +207,18 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
 
         by_element = {u.id: u for u in page_units}
         for figure in raw:
+            for row in figure.attributes.get("verified_series_rows", ()):
+                if all(row[key] in by_element for key in ("label", "value", "series")):
+                    label, value, series = (by_element[row[key]] for key in ("label", "value", "series"))
+                    value.evidence.extend([figure.element_id, row["mark_source"]])
+                    value.links.update(chart_category=[label.id], chart_series=[series.id])
+                    value.attributes["verified_series_mark_bbox"] = row["mark_bbox"]
+            for edge in figure.attributes.get("verified_directed_edges", ()):
+                if edge["source"] in by_element and edge["target"] in by_element:
+                    source, target = by_element[edge["source"]], by_element[edge["target"]]
+                    if figure.element_id not in source.evidence:
+                        source.evidence.append(figure.element_id)
+                    source.links.setdefault("diagram_connects_to", []).append(target.id)
             rows = figure.attributes.get("verified_bar_rows", ())
             if not rows or not all(row["label"] in by_element and row["value"] in by_element for row in rows):
                 continue

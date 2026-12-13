@@ -148,6 +148,49 @@ def replay_retrieval(output):
                                             "replay_wall_ms": (perf_counter()-started)*1000})
 
 
+def recover_retrieval(output):
+    """Recover a failed retrieval from its committed synthetic index, with separate timing."""
+    from scripts.performance_benchmark import load
+
+    if not output.is_relative_to(PROJECT_ROOT / ".cache"):
+        raise ValueError("Recovery requires an ignored local benchmark directory.")
+    timing = load(output/"timings.json")
+    identity = load(output/"document.json")
+    if (timing.get("offline_controls") is not True or (output/"verdict.json").exists()
+            or "retrieval" not in timing["steps"] or timing["input"]["pdf_sha256"] != identity["pdf_sha256"]):
+        raise ValueError("Recovery requires a failed isolated offline retrieval attempt.")
+    if psutil.virtual_memory().available < 3072 * 1024**2:
+        raise RuntimeError("Insufficient headroom for retrieval-only recovery")
+    stage = output/"recovery"
+    stage.mkdir(exist_ok=False)
+    settings = Settings(data_dir=output/"runtime", groq_api_key=None, postgres_port=15432)
+    os.environ["DOCINTEL_PERFORMANCE_TRACE"] = "1"
+    engine = open_engine(settings)
+    started = perf_counter()
+    try:
+        with trace_attempt(stage, "offline_retrieval_recovery"):
+            revision = identity["id"]
+            if not index_census(engine, revision)["complete"]:
+                raise RuntimeError("Recovery requires a complete committed index.")
+            plan = control_plan(engine, revision).model_dump(mode="json")
+            retrieved = local_retrieval(engine, settings, revision, plan, stage)
+            save(stage/"retrieval.json", retrieved)
+            with patch.object(verdict, "structured_call", offline_proposals):
+                findings, audits = verdict.reason(settings, plan, [retrieved], {revision: identity})
+            original = {"benchmark_only": True, "findings": findings, "instructions": plan["requests"],
+                        "offline_audit": audits}
+            save(stage/"verdict.json", original)
+            scoped, scoped_audits = verify_summary_control(settings, plan, retrieved, identity)
+            decisions = [finding for finding in findings if "weekend" in finding["objective"].casefold()]
+            save(stage/"summary-verdict.json", {**original, "findings": scoped+decisions,
+                                              "offline_audit": scoped_audits, "verification_scope": "summary exhibit"})
+            for file in ("intake.json", "document.json", "index.json"):
+                save(stage/file, load(output/file))
+    finally:
+        engine.dispose()
+        save(stage/"timings.json", {"profile": "recovery", "local_wall_ms": (perf_counter()-started)*1000})
+
+
 @measured(10, "stage")
 def local_retrieval(engine, settings, revision, plan, output):
     result = retrieve_plan(engine, settings, revision, plan)
@@ -205,8 +248,15 @@ def run(input_dir, output, profile):
             with patch.object(verdict, "structured_call", offline_proposals):
                 findings, audits = step("verification_control", verdict.reason, settings, plan, [retrieved],
                                         {revision: snapshot.revision})
-            save(output/"verdict.json", {"benchmark_only": True, "findings": findings, "instructions": plan["requests"],
-                                        "offline_audit": audits})
+            original = {"benchmark_only": True, "findings": findings, "instructions": plan["requests"],
+                        "offline_audit": audits}
+            save(output/"verdict.json", original)
+            scoped, scoped_audits = step("summary_verification_control", verify_summary_control, settings, plan,
+                                           retrieved, snapshot.revision)
+            decisions = [finding for finding in findings if "weekend" in finding["objective"].casefold()]
+            save(output/"summary-verdict.json", {**original, "findings": scoped+decisions,
+                                                "offline_audit": scoped_audits,
+                                                "verification_scope": "summary exhibit"})
             step("committed_evidence_readback", readback, engine, snapshot)
     finally:
         engine.dispose()
@@ -216,7 +266,7 @@ def run(input_dir, output, profile):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=("cold", "warm", "replay-summary", "replay-retrieval"))
+    parser.add_argument("profile", choices=("cold", "warm", "replay-summary", "replay-retrieval", "recover-retrieval"))
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
@@ -224,6 +274,8 @@ if __name__ == "__main__":
         replay_summary(args.input.resolve())
     elif args.profile == "replay-retrieval":
         replay_retrieval(args.input.resolve())
+    elif args.profile == "recover-retrieval":
+        recover_retrieval(args.input.resolve())
     elif args.output is None:
         parser.error("A fresh output directory is required.")
     else:

@@ -112,6 +112,131 @@ def chart(box, paths, lines, axis):
                    chart={"columns": ["Category", axis], "rows": rows}, native_vector_proof=True)
 
 
+def grouped_columns(box, paths, lines, readings, drawings):
+    bars = sorted((tuple(p["rect"]), p["fill"]) for p in paths
+                  if p["fill"] is not None and len(p["items"]) == 1 and p["items"][0][0] == "re")
+    other = [p for p in paths if p["fill"] is None]
+    if (not 4 <= len(bars) <= 32 or len(bars) + len(other) != len(paths) or len(other) != 1
+            or len(other[0]["items"]) != 1 or other[0]["items"][0][0] != "l"):
+        return None
+    _, first, last = other[0]["items"][0]
+    baseline = first.y
+    if abs(baseline-last.y) > .1:
+        return None
+    left, right = sorted((first.x, last.x))
+    colors = tuple(dict.fromkeys(color for _, color in bars))
+    width = len(colors)
+    if not 2 <= width <= 4 or len(bars) % width or len(bars) < width * 2:
+        return None
+    groups = [bars[i:i+width] for i in range(0, len(bars), width)]
+    space = [b[0][0]-a[0][2] for a, b in zip(bars, bars[1:])]
+    inner = [gap for n, gap in enumerate(space, 1) if n % width]
+    outer = [gap for n, gap in enumerate(space, 1) if not n % width]
+    if (min(inner) <= 0 or min(outer) <= max(inner)*1.5
+            or any(tuple(c for _, c in group) != colors for group in groups)
+            or any(b[0] < left or b[2] > right or abs(b[3]-baseline) > .5 or b[3]-b[1] < 4
+                   for b, _ in bars)):
+        return None
+
+    def center(line, axis):
+        return (line["bbox"][axis]+line["bbox"][axis+2])/2
+
+    legend = []
+    for color in colors:
+        swatches = [tuple(p["rect"]) for p in drawings if p["fill"] == color and len(p["items"]) == 1
+                    and p["items"][0][0] == "re" and 0 <= box[1]-p["rect"].y1 <= 150
+                    and 3 <= p["rect"].width <= 45 and 3 <= p["rect"].height <= 30]
+        if len(swatches) != 1:
+            return None
+        x0, y0, x1, y1 = swatches[0]
+        labels = [line for line in readings if line["kind"] == "text" and not line["attributes"]["hidden_layer"]
+                  and y0 <= center(line, 1) <= y1 and 0 <= line["bbox"][0]-x1 <= 25
+                  and re.search(r"[^\W\d_]", line["raw_text"])]
+        if len(labels) != 1:
+            return None
+        legend.append((labels[0], swatches[0]))
+    if len({line["raw_text"].casefold() for line, _ in legend}) != width:
+        return None
+
+    rows, proofs, used, scales = [], [], set(), []
+    for group in groups:
+        labels = [i for i, line in enumerate(lines) if group[0][0][0] <= center(line, 0) <= group[-1][0][2]
+                  and 0 <= line["bbox"][1]-baseline <= 40 and re.search(r"[^\W\d_]", line["raw_text"])]
+        if len(labels) != 1:
+            return None
+        label = lines[labels[0]]
+        used.add(labels[0])
+        values = []
+        for index, (bar, _) in enumerate(group):
+            hits = [i for i, line in enumerate(lines) if bar[0] <= center(line, 0) <= bar[2]
+                    and 0 <= bar[1]-line["bbox"][3] <= 25 and re.fullmatch(r"\d+(?:\.\d+)?", line["raw_text"])]
+            if len(hits) != 1:
+                return None
+            value = lines[hits[0]]
+            number = Decimal(value["raw_text"])
+            if number <= 0 or hits[0] in used:
+                return None
+            used.add(hits[0])
+            values.append(value["raw_text"])
+            scales.append((bar[3]-bar[1])/float(number))
+            series, swatch = legend[index]
+            proofs.append({"label_box": label["bbox"], "value_box": value["bbox"], "series_box": series["bbox"],
+                           "mark_bbox": bar, "swatch_bbox": swatch})
+        rows.append([label["raw_text"], *values])
+    if len(used) != len(lines) or max(scales) > min(scales)*1.03 or len({row[0] for row in rows}) != len(rows):
+        return None
+    return element("chart_or_figure", rectangle(box), label="visual_candidate",
+                   chart={"columns": ["Category", *(line["raw_text"] for line, _ in legend)], "rows": rows},
+                   native_series_geometry=proofs)
+
+
+def directed_boxes(box, paths, lines):
+    nodes = [tuple(p["rect"]) for p in paths
+             if len(p["items"]) == 1 and p["items"][0][0] == "re" and p["rect"].width > 10 and p["rect"].height > 10]
+    if not 2 <= len(nodes) <= 24 or any(overlaps(a, b) for i, a in enumerate(nodes) for b in nodes[i+1:]):
+        return None
+    labels = [[line for line in lines if contains(node, line["bbox"])] for node in nodes]
+    if (any(len(group) != 1 for group in labels) or len(nodes) != len(lines)
+            or len({group[0]["raw_text"].casefold() for group in labels}) != len(nodes)):
+        return None
+    strokes = [p["items"] for p in paths if not (len(p["items"]) == 1 and p["items"][0][0] == "re")]
+    if any(p["fill"] is not None or p.get("dashes") not in (None, "[] 0") for p in paths
+           if p["items"] in strokes):
+        return None
+    shafts = [s[0][1:] for s in strokes if len(s) == 1 and s[0][0] == "l"]
+    heads = [s for s in strokes if len(s) == 2 and all(i[0] == "l" for i in s) and s[0][2] == s[1][1]]
+    if not shafts or len(shafts) != len(heads) or len(shafts)+len(heads) != len(strokes):
+        return None
+
+    def boundary(point):
+        candidates = [i for i, b in enumerate(nodes) if contains(b, (*point, *point), 2)
+                      and min(abs(point.x-b[0]), abs(point.x-b[2]), abs(point.y-b[1]), abs(point.y-b[3])) <= 2]
+        return candidates[0] if len(candidates) == 1 else None
+
+    links, edges, used = [], [], set()
+    for head in heads:
+        wing, tip = head[0][1:]
+        other = head[1][2]
+        matched = [(i, b if a == tip else a) for i, (a, b) in enumerate(shafts) if tip in (a, b)]
+        if len(matched) != 1:
+            return None
+        i, start = matched[0]
+        source, target = boundary(start), boundary(tip)
+        dx, dy = tip.x-start.x, tip.y-start.y
+        dots = [(p.x-tip.x)*dx+(p.y-tip.y)*dy for p in (wing, other)]
+        sides = [(p.x-tip.x)*dy-(p.y-tip.y)*dx for p in (wing, other)]
+        if (i in used or source is None or target is None or source == target
+                or max(dots) >= 0 or sides[0]*sides[1] >= 0):
+            return None
+        used.add(i)
+        a, b = labels[source][0], labels[target][0]
+        edges.append([a["raw_text"], b["raw_text"]])
+        links.append({"source_box": a["bbox"], "target_box": b["bbox"],
+                      "shaft": [list(start), list(tip)], "arrowhead": [list(wing), list(tip), list(other)]})
+    return element("chart_or_figure", rectangle(box), label="visual_candidate",
+                   directed_edges=edges, native_arrow_geometry=links)
+
+
 def native_regions(page, jobs, readings, drawings):
     # Keep image, annotation, rotated and complex-vector pages on the existing route.
     if not jobs or page.rotation or page.first_annot or page.first_widget or page.get_image_info() or len(drawings) > 2000:
@@ -137,6 +262,8 @@ def native_regions(page, jobs, readings, drawings):
                     and scope[1]-90 <= line["bbox"][3] < scope[1]
                     and re.fullmatch(r"[\w -]+\s+\([A-Za-z][A-Za-z -]{0,24}\)", line["raw_text"])]
             result = chart(box, paths, lines, axes[0]) if len(axes) == 1 else None
+            if result is None:
+                result = grouped_columns(box, paths, lines, readings, drawings) or directed_boxes(box, paths, lines)
         else:
             result = grid(box, paths, lines)
         if result:

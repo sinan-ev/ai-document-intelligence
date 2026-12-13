@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, select
+from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.exceptions import SecurityError, StorageError
@@ -150,13 +150,27 @@ def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, f
 def put_snapshot(engine, snapshot):
     revision_id = snapshot.revision["id"]
     with engine.begin() as db:
+        existing = set(db.scalars(select(blobs.c.sha256).where(blobs.c.sha256.in_(snapshot.sources))))
+        pending = []
+        pending_bytes = 0
+        statement = insert(blobs).on_conflict_do_nothing()
         for fingerprint, (path, integrity) in sorted(snapshot.sources.items()):
+            if fingerprint != integrity.sha256:
+                raise StorageError("Source content address differs from its integrity receipt")
             with verified_artifact(path, integrity) as source:
+                if fingerprint in existing:
+                    record("db_blob_reuses")
+                    continue
+                if pending and pending_bytes + integrity.size_bytes > 8 * 1024**2:
+                    db.execute(statement, pending)
+                    pending, pending_bytes = [], 0
                 with span(None, "blob_source_read"):
                     content = source.read()
+            pending.append(dict(sha256=fingerprint, content=content, size_bytes=integrity.size_bytes))
+            pending_bytes += len(content)
             record("db_blob_bytes_submitted", len(content))
-            db.execute(insert(blobs).values(sha256=fingerprint, content=content, size_bytes=integrity.size_bytes)
-                       .on_conflict_do_nothing())
+        if pending:
+            db.execute(statement, pending)
         new = db.execute(insert(revisions).values(snapshot.revision).on_conflict_do_nothing().returning(revisions.c.id)).scalar()
         if new:
             for table, rows in ((records, snapshot.records), (links, snapshot.links), (chunks, snapshot.chunks)):
@@ -166,6 +180,20 @@ def put_snapshot(engine, snapshot):
             db.execute(insert(jobs), [dict(revision_id=revision_id, stage=stage, status="pending", detail={})
                                       for stage in ("graph", "vector")])
     return readback(engine, snapshot, created=bool(new))
+
+
+def verify_blob_group(db, expected):
+    statement = select(blobs.c.sha256, blobs.c.content).where(
+        tuple_(blobs.c.sha256, blobs.c.size_bytes).in_(list(expected.items())),
+    )
+    checked = set()
+    for fingerprint, content in db.execute(statement):
+        record("db_blob_bytes_read", len(content))
+        if len(content) != expected[fingerprint] or sha256(content).hexdigest() != fingerprint:
+            raise StorageError("Committed source readback failed")
+        checked.add(fingerprint)
+    if checked != expected.keys():
+        raise StorageError("Committed source population differs")
 
 
 @measured(7, "committed_readback")
@@ -188,11 +216,15 @@ def readback(engine, snapshot, *, created=False):
             if {key(row): dict(row) for row in values} != {key(row): row for row in expected}:
                 raise StorageError(f"Committed {name} population differs")
             result[name] = len(values)
+        # Group by validated input sizes, preserving original-byte readback with bounded buffers.
+        group, total = {}, 0
         for fingerprint, (_, integrity) in snapshot.sources.items():
-            content = db.execute(select(blobs.c.content).where(and_(blobs.c.sha256 == fingerprint,
-                                                                  blobs.c.size_bytes == integrity.size_bytes))).scalar_one()
-            record("db_blob_bytes_read", len(content))
-            if sha256(content).hexdigest() != fingerprint:
-                raise StorageError("Committed source readback failed")
+            if group and (len(group) >= 64 or total + integrity.size_bytes > 8 * 1024**2):
+                verify_blob_group(db, group)
+                group, total = {}, 0
+            group[fingerprint] = integrity.size_bytes
+            total += integrity.size_bytes
+        if group:
+            verify_blob_group(db, group)
         result["blobs"] = len(snapshot.sources)
     return result

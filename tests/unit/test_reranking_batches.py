@@ -66,16 +66,16 @@ def test_incomplete_reranking_keeps_entire_original_result():
 def test_timed_out_worker_discards_partial_output_and_can_restart(tmp_path, monkeypatch):
     stages = []
 
-    def worker(command, *, cwd, timeout, **kwargs):
-        stages.append(cwd)
-        output = cwd / "reranking.json"
+    def worker(command, env, stage, request, timeout):
+        stages.append(stage)
+        output = stage / "reranking.json"
         if len(stages) == 1:
             output.write_text('{"stale": true}')
             raise subprocess.TimeoutExpired(command, timeout)
         output.write_text(json.dumps({"revision": RERANKER_REVISION, "batches": []}))
-        return SimpleNamespace(returncode=0)
+        return 0
 
-    monkeypatch.setattr(subprocess, "run", worker)
+    monkeypatch.setattr("app.indexing.vector_index.run_worker_process", worker)
     settings = SimpleNamespace(processed_dir=tmp_path)
     with pytest.raises(IndexingError, match="bge_m3_worker_timeout"):
         run_model(settings, "reranker_worker.py", {}, "reranking.json")
@@ -113,3 +113,25 @@ def test_retrieval_timeout_keeps_exact_evidence_and_fusion_order(tmp_path, monke
                                      "reconstruction": {"unresolved": []}})
     assert result["reranker_status"] == "failed"
     assert result["results"] == [{"rrf": ["a"], "evidence": evidence, "protected_ids": ["a"]}]
+
+def test_worker_tree_timeout_releases_child_and_work_dir(tmp_path):
+    import os
+    import sys
+    import psutil
+    from app.core.worker_process import run_worker_process
+
+    stage = tmp_path / "worker"
+    stage.mkdir()
+    program = (
+        "import subprocess,sys,time,pathlib;"
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(90)']);"
+        "pathlib.Path('child.pid').write_text(str(child.pid));"
+        "time.sleep(90)"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_worker_process([sys.executable, "-c", program], dict(os.environ), stage, b"", 4)
+    marker = stage / "child.pid"
+    assert marker.is_file()
+    assert not psutil.pid_exists(int(marker.read_text()))
+    marker.unlink()
+    stage.rmdir()

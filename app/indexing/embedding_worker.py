@@ -14,13 +14,29 @@ from scripts.fetch_bge_m3_model import WEIGHTS
 from scripts.fetch_bge_m3_tokenizer import FILES, REVISION, verify
 
 
+def bulk_cpu_threads(request, resources):
+    capacity = resources.cpu_count(logical=False) or 1
+    try:
+        affinity = getattr(resources.Process(), "cpu_affinity", None)
+        if affinity is not None:
+            capacity = min(capacity, len(affinity()))
+        ample_ram = resources.virtual_memory().available >= 3 * 1024**3
+    except (resources.Error, OSError):
+        return min(2, capacity)
+    if (capacity >= 4 and ample_ram and len(request["chunks"]) >= 32
+            and request.get("batch_size", 4) >= 8):
+        return 4
+    return min(2, capacity)
+
+
 def main():
-    from FlagEmbedding import BGEM3FlagModel
-    from transformers import AutoTokenizer
     import psutil
-    import torch
 
     request = json.loads(sys.stdin.buffer.read(32*1024**2))
+    cpu_threads = bulk_cpu_threads(request, psutil)
+    from FlagEmbedding import BGEM3FlagModel
+    from transformers import AutoTokenizer
+    import torch
     root = Path(request["model"])
     if root.name != REVISION:
         raise ValueError("Incorrect model revision")
@@ -33,7 +49,7 @@ def main():
             if path.stat().st_size != size or hashlib.file_digest(asset, "sha256").hexdigest() != fingerprint:
                 raise ValueError("BGE-M3 asset verification failed")
     asset_verify_ms = (perf_counter() - started) * 1000
-    torch.set_num_threads(2)
+    torch.set_num_threads(cpu_threads)
     torch.set_num_interop_threads(1)
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     rows = request["chunks"]
@@ -68,7 +84,7 @@ def main():
     response = {
         "model_revision": REVISION, "duration_ms": (perf_counter()-started)*1000,
         "performance": {"model_init_ms": (initialized-started)*1000, "inference_ms": (perf_counter()-initialized)*1000,
-                        "batches": batches, "batch_retries": retries, "items": len(rows), "unique_items": len(lengths), "model_initializations": 1,
+                        "batches": batches, "batch_retries": retries, "cpu_threads": cpu_threads, "items": len(rows), "unique_items": len(lengths), "model_initializations": 1,
                         "asset_verify_ms": asset_verify_ms},
         "peak_working_set_bytes": getattr(psutil.Process().memory_info(), "peak_wset", None),
         "vectors": [dict(id=row["id"], value=vectors[row["body"]].tolist()) for row in rows],

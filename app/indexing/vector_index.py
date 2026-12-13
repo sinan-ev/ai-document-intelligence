@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import IndexingError
 from app.core.performance import measured, record
+from app.core.worker_process import run_worker_process
 from app.preprocessing.service import MAX_MANIFEST_BYTES, read_result
 from app.storage.intake import intake_lock
 from app.storage.schema_v1 import chunks, embeddings, jobs
@@ -67,17 +68,17 @@ def run_model(settings, worker, payload, output):
             env["USERPROFILE"] = str(stage)
         try:
             record("worker_launch_attempts")
-            execution = subprocess.run([str(executable), "-I", str(script)], cwd=stage, env=env, input=request,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900, check=False)
-            if execution.returncode:
+            status = run_worker_process([str(executable), "-I", str(script)], env, stage, request, 900)
+            if status:
                 raise IndexingError("bge_m3_worker_failed")
             result = json.loads(read_result(stage / output))
             metrics = result.pop("performance", {})
             model = "embedding" if worker == "embedding_worker.py" else "reranking"
-            for field in ("model_init_ms", "inference_ms", "batches", "batch_retries", "items", "unique_items", "model_initializations", "asset_verify_ms"):
+            for field in ("model_init_ms", "inference_ms", "batches", "batch_retries", "items", "unique_items", "cpu_threads", "model_initializations", "asset_verify_ms"):
                 record(f"{model}_{field}", metrics.get(field))
             return result
         except subprocess.TimeoutExpired:
+            record("model_worker_timeouts")
             raise IndexingError("bge_m3_worker_timeout") from None
         except (OSError, ValueError):
             raise IndexingError("bge_m3_worker_invalid_result") from None

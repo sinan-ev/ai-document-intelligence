@@ -64,3 +64,49 @@ print(json.dumps([analysis.model_dump(mode="json"), truth]))
         assert int(lines[found["value"]]) == expected["value"]
         assert found["mark_bbox"] == pytest.approx(expected["mark_bbox"], abs=.01)
     print(f"Routing: {prior} -> { {k: len(v) for k,v in jobs.items()} }; native worker {elapsed:.3f}s")
+
+def test_vector_series_and_diagram_bind_only_observed_geometry(tmp_path):
+    import json
+    import subprocess
+    from pathlib import Path
+
+    python = Path(".venv-paddle/Scripts/python.exe")
+    if not python.exists():
+        pytest.skip("Paddle worker is unavailable")
+    code = """
+import sys,json
+from pathlib import Path
+sys.path.insert(0,str(Path('tests/fixture_generators').resolve()))
+from generate_visual_scale_cases import visual_pages
+from app.extraction.pdf_adapters import native_reader
+import pymupdf as fitz
+with fitz.open() as pdf:
+    visual_pages(pdf)
+    read = native_reader(pdf)
+    found = []
+    for n, bbox in [(1, [51,152,518,298]), (3,[49,105,506,163])]:
+        job = {'page_number':n,'figure_boxes':[bbox],
+               'native_regions':[{'id':'region','bbox':bbox,'kind':'chart_or_figure'}]}
+        found.append(read(job))
+    print(json.dumps(found))
+"""
+    found = json.loads(subprocess.check_output([str(python), "-B", "-c", code], timeout=60))
+    from app.extraction.service import corroborate_visual_text, grounded_visual
+    from app.schemas.extracted_pdf import SourceElement
+
+    candidates = []
+    for readings in found:
+        elements = [SourceElement.model_validate(dict(value, element_id=str(i))) for i, value in enumerate(readings)]
+        candidate, = [item for item in elements if item.label == "visual_candidate"]
+        corroborate_visual_text(candidate, elements, "page")
+        assert grounded_visual(candidate)
+        candidates.append(candidate)
+        # Missing provenance on a single claimed edge/mark invalidates the entire proof.
+        proof = candidate.attributes.get("native_series_geometry") or candidate.attributes["native_arrow_geometry"]
+        missing = proof[0].get("label_box") or proof[0]["source_box"]
+        corroborate_visual_text(candidate, [x for x in elements if list(x.bbox or ()) != missing], "page")
+        assert not grounded_visual(candidate)
+    chart, diagram = candidates
+    assert chart.attributes["chart"]["columns"][1:] == ["Actual", "Plan"]
+    assert chart.attributes["chart"]["rows"] == [["North", "18", "15"], ["Central", "26", "24"], ["South", "21", "28"]]
+    assert diagram.attributes["directed_edges"] == [["Received", "Verified"], ["Verified", "Released"]]

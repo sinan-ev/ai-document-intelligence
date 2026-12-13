@@ -20,6 +20,8 @@ from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
+from app.core.worker_process import run_worker_process as run_visual_process
+from app.core.worker_process import terminate_process_tree as _terminate_process_tree
 from app.core.performance import TRACE, measured, record, span
 from app.extraction.checkpoints import (
     BatchCheckpointStore, extraction_config_fingerprint, model_fingerprint, validate_job_elements,
@@ -34,7 +36,7 @@ from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 7
+EXTRACTION_REVISION = 8
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -83,23 +85,6 @@ def choose_artifact(page, *, table=False):
     return None
 
 
-def _terminate_process_tree(process):
-    import psutil
-
-    try:
-        for child in reversed(psutil.Process(process.pid).children(recursive=True)):
-            try:
-                child.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        pass
-    try:
-        process.kill()
-    except OSError:
-        pass
-
-
 def worker_environment(executable: Path) -> dict[str, str]:
     env = {key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP") if key in os.environ}
     env.update(
@@ -115,19 +100,6 @@ def worker_environment(executable: Path) -> dict[str, str]:
         env["USERPROFILE"] = str(profile)
         env["PATH"] = os.pathsep.join((str(executable.parent), str(Path(env["SystemRoot"]) / "System32")))
     return env
-
-
-def run_visual_process(command, env, stage, request, timeout):
-    """Terminate the ephemeral VLM child even when its worker exceeds the deadline."""
-    with subprocess.Popen(command, cwd=stage, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL) as process:
-        try:
-            process.communicate(request, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _terminate_process_tree(process)
-            process.communicate()
-            raise
-        return process.returncode
 
 
 class PersistentWorkerSession:
@@ -620,7 +592,7 @@ def materialize(report, records, pending, *, fallback=False):
                 candidates = [SourceElement.model_validate(dict(e, element_id="candidate")) for e in elements]
                 for candidate in candidates:
                     corroborate_visual_text(candidate, native, page_id)
-                grounded = bool(candidates) and all(e.attributes.get("verified_bar_rows") for e in candidates)
+                grounded = bool(candidates) and all(grounded_visual(e) for e in candidates)
                 if not grounded:
                     attempt = attempt.model_copy(update={"status": "failed", "error": "visual_relationships_unverified"})
                     if job.get("full_page"):
@@ -653,6 +625,39 @@ def materialize(report, records, pending, *, fallback=False):
     return retry
 
 
+def grounded_visual(candidate):
+    return any(candidate.attributes.get(key) for key in (
+        "verified_bar_rows", "verified_series_rows", "verified_directed_edges",
+    ))
+
+
+def bind_visual_geometry(attrs, native):
+    lines = defaultdict(list)
+    marks = defaultdict(list)
+    for reading in native:
+        if reading.bbox and not reading.attributes.get("hidden_layer"):
+            if reading.label == "native_line":
+                lines[tuple(reading.bbox)].append(reading.element_id)
+            elif reading.label == "vector_bar_candidate":
+                marks[tuple(reading.bbox)].append(reading.element_id)
+    for kind, target, roles in [
+        ("native_series_geometry", "verified_series_rows", ("label", "value", "series")),
+        ("native_arrow_geometry", "verified_directed_edges", ("source", "target")),
+    ]:
+        attrs.pop(target, None)
+        bound = []
+        for proof in attrs.get(kind, []):
+            anchors = {role: lines[tuple(proof[role+"_box"])] for role in roles}
+            if len(roles) == 3:
+                anchors["mark_source"] = marks[tuple(proof["mark_bbox"])]
+            if any(len(ids) != 1 for ids in anchors.values()):
+                break
+            bound.append({**proof, **{role: ids[0] for role, ids in anchors.items()}})
+        if bound and len(bound) == len(attrs[kind]):
+            attrs[target] = bound
+            attrs["relationship_coordinates"] = "verified_native_geometry"
+
+
 def corroborate_visual_text(candidate, native, page_id):
     """Locate exact source text without assigning coordinates to inferred marks or edges."""
     attrs = candidate.attributes
@@ -681,6 +686,9 @@ def corroborate_visual_text(candidate, native, page_id):
     attrs["text_anchors"] = references
     attrs["relationship_coordinates"] = "unverified"
     attrs.pop("verified_bar_rows", None)
+    if attrs.get("native_series_geometry") or attrs.get("native_arrow_geometry"):
+        bind_visual_geometry(attrs, native)
+        return
     if not chart or len(chart["columns"]) != 2:
         return
     marks = [item for item in native if item.label == "vector_bar_candidate"
@@ -780,8 +788,10 @@ def finish_pages(analysis, pages):
             visual = [e for e in record.elements if e.label == "visual_candidate"]
             for candidate in visual:
                 corroborate_visual_text(candidate, native_snapshot, page.page_id)
-            if visual and all(item.attributes.get("verified_bar_rows") for item in visual):
-                record.status, record.reason = "extracted", "grounded_vector_bar_relationships"
+            if visual and all(grounded_visual(item) for item in visual):
+                record.status, record.reason = "extracted", ("grounded_vector_bar_relationships"
+                                                  if all(e.attributes.get("verified_bar_rows") for e in visual)
+                                                  else "verified_native_geometry")
             elif visual:
                 record.status, record.reason = "blocked", "visual_candidate_needs_grounded_relationships"
         status = (
@@ -813,7 +823,7 @@ def resolve_native_jobs(stage, jobs, records, source_hash, timeout, *, checkpoin
                 continue
             if candidate.kind == "chart_or_figure":
                 corroborate_visual_text(candidate, page.elements, page.region_id)
-                if not candidate.attributes.get("verified_bar_rows"):
+                if not grounded_visual(candidate):
                     continue
             elif table_geometry_error(candidate.model_dump()):
                 continue
@@ -854,7 +864,7 @@ def verify_extraction_completeness(analysis, completed):
                 raise StorageError("Incomplete analysis marked complete")
             if region.status == "extracted" and (
                 region.reason in {"native_text_pending", "required_region_pending"}
-                or not any(e.kind in {"text", "table"} or e.attributes.get("verified_bar_rows") for e in region.elements)
+                or not any(e.kind in {"text", "table"} or grounded_visual(e) for e in region.elements)
             ):
                 raise StorageError("Incomplete region marked extracted")
         status = (

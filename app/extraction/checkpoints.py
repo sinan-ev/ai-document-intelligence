@@ -2,6 +2,7 @@
 
 from hashlib import file_digest, sha256
 import json
+from math import isfinite
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -69,6 +70,17 @@ def model_fingerprint(tool: str, cache_dir: Path, worker_env: Path | None = None
     return digest.hexdigest()
 
 
+def valid_visual_geometry(value, size, box):
+    def coordinates(points):
+        return all(type(point) in (int, float) and isfinite(point) for point in points)
+
+    if not isinstance(value, (list, tuple)) or len(value) != size:
+        return False
+    if box:
+        return coordinates(value) and value[0] <= value[2] and value[1] <= value[3]
+    return all(isinstance(point, (list, tuple)) and len(point) == 2 and coordinates(point) for point in value)
+
+
 def validate_job_elements(tool, status, elements):
     if not isinstance(elements, list) or (status == "extracted") != bool(elements):
         raise ValueError("Extraction element coverage mismatch")
@@ -104,6 +116,21 @@ def validate_job_elements(tool, status, elements):
                     or any(not isinstance(edge, list) or len(edge) != 2
                            or not all(isinstance(label, str) for label in edge) for edge in edges)):
                 raise ValueError("Invalid extraction visual candidate")
+            if any(key in parsed.attributes for key in ("verified_series_rows", "verified_directed_edges")):
+                raise ValueError("Worker cannot assign verified visual relationships")
+            for key, widths in {
+                "native_series_geometry": {"label_box": 4, "value_box": 4, "series_box": 4,
+                                           "mark_bbox": 4, "swatch_bbox": 4},
+                "native_arrow_geometry": {"source_box": 4, "target_box": 4, "shaft": 2, "arrowhead": 3},
+            }.items():
+                if key not in parsed.attributes:
+                    continue
+                rows = parsed.attributes[key]
+                if (tool != "PyMuPDF" or not isinstance(rows, list) or not 1 <= len(rows) <= 32
+                        or any(not isinstance(row, dict) or set(row) != widths.keys()
+                               or any(not valid_visual_geometry(row[field], width, field.endswith("_box") or field.endswith("_bbox"))
+                                      for field, width in widths.items()) for row in rows)):
+                    raise ValueError("Invalid native visual geometry")
             if chart is not None:
                 columns = chart.get("columns") if isinstance(chart, dict) else None
                 rows = chart.get("rows") if isinstance(chart, dict) else None
