@@ -238,9 +238,10 @@ def directed_boxes(box, paths, lines):
 
 
 def native_regions(page, jobs, readings, drawings):
-    # Keep image, annotation, rotated and complex-vector pages on the existing route.
-    if not jobs or page.rotation or page.first_annot or page.first_widget or page.get_image_info() or len(drawings) > 2000:
+    # Geometry claims still require an upright page and an unobstructed local scope.
+    if not jobs or page.rotation or page.first_annot or page.first_widget or len(drawings) > 2000:
         return []
+    images = [image["bbox"] for image in page.get_image_info()]
     output = []
     for job in jobs:
         box = job["bbox"]
@@ -248,6 +249,8 @@ def native_regions(page, jobs, readings, drawings):
         scope = (box[0]-3, box[1]-28, box[2]+3, box[3]+37) if is_chart else box
         # Reject stray legends, ticks or graphics beside a candidate chart as well.
         text_scope = (scope[0]-30, scope[1], scope[2]+30, scope[3]) if is_chart else scope
+        if any(overlaps(text_scope, image) for image in images):
+            continue
         lines = [line for line in readings if line["kind"] == "text" and overlaps(text_scope, line["bbox"])]
         paths = [drawing for drawing in drawings if overlaps(scope, drawing["rect"])]
         if (not lines or not paths or any(not contains(scope, p["rect"], .5) for p in paths)

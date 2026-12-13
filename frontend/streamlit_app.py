@@ -276,6 +276,8 @@ def display_extraction(extraction, *, visual_preview=None):
                     st.json(element, expanded=False)
                 if visual_preview:
                     visual_preview(element)
+        if outcome := region.get("visual_outcome"):
+            st.caption(f"Visual region {region['region_id']} · {outcome}")
         if region["status"] in {"preserved", "blocked", "failed"} or region["uncertainty"]:
             st.warning(f"Region {region['region_id']} · {region['status']} · {region['reason']}")
     with st.expander("Raw extraction, tool attempts and source coordinates"):

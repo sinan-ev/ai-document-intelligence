@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.schemas.intake import Sha256
 from app.schemas.pdf_analysis import Box, Tool
 
+VisualOutcome = Literal["unscheduled", "unavailable", "deferred", "failed", "extracted"]
+
 
 class SourceElement(BaseModel):
     element_id: str
@@ -46,6 +48,7 @@ class Attempt(BaseModel):
     duration_ms: float = Field(default=0, ge=0)
     peak_working_set_bytes: int | None = Field(default=None, ge=0)
     version: str | None = None
+    dispatched: bool = Field(default=True, exclude_if=lambda value: value)
 
 
 class ExtractionRegion(BaseModel):
@@ -57,6 +60,7 @@ class ExtractionRegion(BaseModel):
     attempts: list[Attempt] = Field(default_factory=list)
     elements: list[SourceElement] = Field(default_factory=list)
     uncertainty: list[str] = Field(default_factory=list)
+    visual_outcome: VisualOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ExtractedPage(BaseModel):

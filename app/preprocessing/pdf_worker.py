@@ -55,7 +55,7 @@ def plan(kind, sparse=False):
                 capabilities=capabilities, availability=availability)
 
 
-def visual_regions(drawings, bounds):
+def visual_regions(drawings, bounds, text_boxes):
     """Group nearby drawings before looking for grid lines or chart marks."""
     groups = {}
     bins = {}
@@ -64,6 +64,11 @@ def visual_regions(drawings, bounds):
         x0, x1 = (min(31, max(0, int((x-bounds.x0) / bounds.width * 32))) for x in (box.x0, box.x1))
         y0, y1 = (min(31, max(0, int((y-bounds.y0) / bounds.height * 32))) for y in (box.y0, box.y1))
         return ((x, y) for x in range(x0, x1+1) for y in range(y0, y1+1))
+
+    text_bins = {}
+    for index, label in enumerate(text_boxes):
+        for cell in cells(label):
+            text_bins.setdefault(cell, set()).add(index)
 
     for index, drawing in enumerate(drawings):
         rect = fitz.Rect(drawing["rect"])
@@ -93,28 +98,64 @@ def visual_regions(drawings, bounds):
             bins.setdefault(cell, set()).add(index)
 
     for box, items in groups.values():
-        if box.width < 30 or box.height < 20:
-            continue
-        horizontal, vertical = set(), set()
-        fills = sum(drawing.get("fill") is not None for drawing in items)
-        for drawing in items:
-            for item in drawing["items"]:
-                if item[0] == "re":
-                    rect = item[1]
-                    horizontal.update((round(rect.y0), round(rect.y1)))
-                    vertical.update((round(rect.x0), round(rect.x1)))
-                if item[0] == "l":
-                    p, q = item[1:]
-                    if abs(p.y-q.y) < 1 and abs(p.x-q.x) > 15:
-                        horizontal.add(round(p.y))
-                    if abs(p.x-q.x) < 1 and abs(p.y-q.y) > 15:
-                        vertical.add(round(p.x))
-        if fills >= 2:
-            yield ("chart_or_figure", box, "grouped_filled_vector_marks")
-        elif len(horizontal) >= 3 and len(vertical) >= 3:
-            yield ("table", box, "intersecting_vector_grid_candidate")
-        else:
-            yield ("unknown", box, "unclassified_vector_graphics")
+        nearby = fitz.Rect(box.x0-24, box.y0-24, box.x1+24, box.y1+24) & bounds
+        candidates = set().union(*(text_bins.get(cell, ()) for cell in cells(nearby)))
+        labels = [text_boxes[i] for i in candidates if text_boxes[i].intersects(nearby)]
+        kind, reason, classification = classify_vectors(box, bounds, items, labels)
+        yield kind, box, reason, classification
+
+
+def classify_vectors(box, bounds, drawings, labels):
+    horizontal, vertical, lines, marks = [], [], [], []
+    for drawing in drawings:
+        items = drawing["items"]
+        if drawing.get("fill") is not None and len(items) == 1 and items[0][0] == "re":
+            marks.append(items[0][1])
+        for item in items:
+            if item[0] != "l":
+                continue
+            a, b = item[1:]
+            lines.append((a, b))
+            if abs(a.y-b.y) < 1 and abs(a.x-b.x) >= box.width*.5:
+                horizontal.append(round(a.y))
+            if abs(a.x-b.x) < 1 and abs(a.y-b.y) >= box.height*.5:
+                vertical.append(round(a.x))
+    # A grid needs ruling on both axes. Rectangular fills alone are not ruling.
+    if len(set(horizontal)) >= 3 and len(set(vertical)) >= 3:
+        return "table", "intersecting_vector_grid_candidate", None
+    if len(marks) >= 2:
+        # Equal baselines and differing extents are evidence of plotted bars only
+        # when accompanied by an axis or nearby native labels.
+        for vertical_bars in (True, False):
+            columns = sorted((m.x0, m.x1, m.y1, m.height) if vertical_bars
+                             else (m.y0, m.y1, m.x0, m.width) for m in marks)
+            baseline = [item[2] for item in columns]
+            heights = [item[3] for item in columns]
+            separated = all(left[1] <= right[0]+1 for left, right in zip(columns, columns[1:]))
+            axis = horizontal if vertical_bars else vertical
+            if (separated and max(baseline)-min(baseline) <= 2 and max(heights)-min(heights) >= 3
+                    and (any(abs(line-baseline[0]) <= 4 for line in axis) or len(labels) >= 2)):
+                return "chart_or_figure", "aligned_vector_bars_with_axis_or_labels", "chart"
+        if len(marks) <= 128 and len(lines) <= 512:
+            nodes = [fitz.Rect(mark.x0-2, mark.y0-2, mark.x1+2, mark.y1+2)
+                     for mark in marks if any(mark.contains(label) for label in labels)]
+            if len(nodes) >= 2 and any(
+                any(node.contains(a) for node in nodes) and any(node.contains(b) for node in nodes)
+                and not any(node.contains(a) and node.contains(b) for node in nodes) for a, b in lines
+            ):
+                return "chart_or_figure", "labelled_vector_nodes_with_connector", "diagram"
+    if horizontal and vertical and len(labels) >= 2 and sum(
+        abs(a.x-b.x) > 2 and abs(a.y-b.y) > 2 for a, b in lines
+    ) >= 2:
+        return "chart_or_figure", "vector_axes_with_labelled_plot_lines", "chart"
+    # Only narrow, unlabelled page-edge rules have enough evidence to treat as
+    # decorative. Preserve all other vector groups as ambiguous source evidence.
+    edge_rule = (box.width >= bounds.width*.5 and box.height <= 12
+                 and min(box.y0-bounds.y0, bounds.y1-box.y1) <= bounds.height*.05)
+    if edge_rule and not labels and (marks and len(marks) == len(drawings) or horizontal and not vertical
+                                     and len(horizontal) == len(lines)):
+        return "unknown", "unlabelled_page_edge_rule", "decorative"
+    return "unknown", "unclassified_vector_graphics", "ambiguous"
 
 
 class CensusLimitError(Exception):
@@ -317,7 +358,14 @@ def prepare(page, bounds, row, images, options, add_region, observation_limit):
         for grid in raster_grids(gray, row, observation_limit * 8):
             box = (grid * ~mapping) & bounds
             if not box.is_empty:
-                add_region("table", box, True, "table", "raster_grid_intersection_candidate")
+                native = next((region for region in row["regions"] if region["kind"] == "table"
+                               and "intersecting_vector_grid_candidate" in region["uncertainty"]
+                               and (native_box := fitz.Rect(region["bbox"])).contains(box)
+                               and box.get_area() >= .9 * native_box.get_area()), None)
+                if native is None:
+                    add_region("table", box, True, "table", "raster_grid_intersection_candidate")
+                elif "raster_grid_corroborated" not in native["uncertainty"]:
+                    native["uncertainty"].append("raster_grid_corroborated")
     parent = artifacts[-1]
     if row["content"] != "raster":
         save_crops(row, bounds, images, prefix, (parent, pixels), (parent, pixels))
@@ -363,7 +411,7 @@ def save_crops(row, bounds, images, prefix, table_source, image_source):
     reused = skipped = 0
     for number, region in enumerate(row["regions"], 1):
         kind = region["kind"]
-        if kind not in {"image", "table", "chart_or_figure"}:
+        if kind not in {"image", "table", "chart_or_figure"} and region.get("visual_classification") != "ambiguous":
             continue
         parent, pixels = table_source if kind == "table" else image_source
         padding = REGION_PADDING.get(kind, 0)
@@ -434,15 +482,15 @@ def analyze_page(page, row, images, options):
     row.update(native_characters=chars, raster_coverage=coverage, rotated_text=bool(rotated_lines),
                multi_column=columns(text_boxes, bounds), content=content)
 
-    def add(kind, box, inferred, route, reason=None, rotation=None):
+    def add(kind, box, inferred, route, reason=None, rotation=None, classification=None):
         observation(row, "regions", len(row["regions"]) + 1, options.max_page_regions or DEFAULT_MAX_REGIONS)
         row["regions"].append(dict(region_id=f'{row["page_id"]}:{len(row["regions"])+1}',
                                    kind=kind, bbox=tuple(box), inferred=inferred,
                                    uncertainty=[reason] if reason else [], plan=plan(route),
-                                   rotation_degrees=rotation))
+                                   rotation_degrees=rotation, visual_classification=classification))
 
-    for kind, box, reason in visual_regions(drawings, bounds):
-        add(kind, box, True, kind, reason)
+    for kind, box, reason, classification in visual_regions(drawings, bounds, text_boxes):
+        add(kind, box, True, kind, reason, classification=classification)
     for box in raster_boxes:
         add("image", box, False, "raster", "image_content_not_yet_recognized")
     if text_boxes:

@@ -80,6 +80,13 @@ def execute_batch(
     decoded_cache.clear()
     outputs = {}
     metrics = dict(inference_ms=0, inference_cpu_ms=0, image_decode_ms=0, image_verify_ms=0, ocr_calls=0, vision_calls=0)
+    min_avail = int(request.get("min_available_bytes", DEFAULT_MIN_AVAILABLE_RAM_BYTES))
+    max_rss = int(request.get("max_worker_rss_bytes", DEFAULT_MAX_WORKER_RSS_BYTES))
+    if reader is not None and request["tool"] == "PaddleOCR-VL":
+        rss, available = process_memory_bytes()
+        if available < min_avail or rss > max_rss:
+            reader = None
+            init_error = "visual_insufficient_available_ram" if available < min_avail else "visual_worker_memory_limit"
     for job in request["jobs"]:
         started = perf_counter()
         result = dict(status="failed", elements=[], error=None)
@@ -139,9 +146,9 @@ def execute_batch(
         for source in result["elements"]
     ]
     rss_bytes, available_bytes = process_memory_bytes()
-    min_avail = int(request.get("min_available_bytes", DEFAULT_MIN_AVAILABLE_RAM_BYTES))
-    max_rss = int(request.get("max_worker_rss_bytes", DEFAULT_MAX_WORKER_RSS_BYTES))
     recycle = available_bytes < min_avail or rss_bytes > max_rss
+    if init_error in {"visual_insufficient_available_ram", "visual_worker_memory_limit"}:
+        recycle = True
     summary = dict(
         results=outputs,
         initialization_ms=init_ms,

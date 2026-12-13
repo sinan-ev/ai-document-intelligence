@@ -11,7 +11,7 @@ from app.schemas.intake import Sha256
 Box = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
 REGION_PADDING = {"table": 9, "chart_or_figure": 24}
-RENDER_LAYOUT_REVISION = 4
+RENDER_LAYOUT_REVISION = 5
 RENDER_BATCH_PAGES = 8
 DEFAULT_RETAINED_ARTIFACT_BYTES = 4 * 1024**3
 DISK_RESERVE_BYTES = 512 * 1024**2
@@ -78,6 +78,9 @@ class Region(BaseModel):
     plan: ExtractionPlan
     crop: str | None = None
     rotation_degrees: float | None = None
+    visual_classification: Literal["chart", "diagram", "decorative", "ambiguous"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class PageAnalysis(BaseModel):

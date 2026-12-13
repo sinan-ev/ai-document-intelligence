@@ -38,7 +38,7 @@ def native_reader(document):
                 readings.append(reading)
         drawings = page.get_drawings() if job.get("figure_boxes") or job.get("native_regions") else []
         if job.get("figure_boxes"):
-            for drawing in drawings[:2000]:
+            for drawing in drawings:
                 if drawing.get("fill") is None or len(drawing["items"]) != 1 or drawing["items"][0][0] != "re":
                     continue
                 box = drawing["rect"]

@@ -67,8 +67,9 @@ with fitz.open() as document:
         page.draw_rect(fitz.Rect(10, 10, 14, 14), color=None, fill=(.5, .5, .5))
         drawing_stream, = page.get_contents()
         document.update_stream(drawing_stream, document.xref_stream(drawing_stream) * 2105)
-        page.draw_rect(fitz.Rect(250, 310, 320, 410), color=None, fill=(1, 0, 0))
-        page.draw_rect(fitz.Rect(300, 350, 355, 451), color=None, fill=(0, 1, 0))
+        page.draw_rect(fitz.Rect(250, 310, 280, 410), color=None, fill=(1, 0, 0))
+        page.draw_rect(fitz.Rect(309, 350, 339, 410), color=None, fill=(0, 1, 0))
+        page.draw_line((245, 410), (355, 410))
         page = document.new_page()
         shape = page.new_shape()
         for n in range(600):
@@ -175,7 +176,7 @@ def test_complete_observation_census_and_explicit_smaller_budget(settings, mail,
     job, = jobs["PaddleOCR"]
     assert job["artifact"]["name"] == images.regions[0].crop
     assert len([record for record in records[images.page_id].values() if record.status == "preserved"]) == 619
-    assert vectors.observation_counts["drawings"] == 2107
+    assert vectors.observation_counts["drawings"] == 2108
     assert any(region.kind == "chart_or_figure" and region.bbox[0] > 200 for region in vectors.regions)
     assert text.observation_counts["text_lines"] == text.observation_counts["rotated_lines"] == 600
     assert analyze(run, document, restricted.options) == restricted

@@ -525,16 +525,45 @@ def test_saved_synthetic_api_and_streamlit_replay(monkeypatch, settings):
         assert any(item.label == "Committed chunks" for item in ui.metric)
 
 
-def test_saved_chart_renders_raw_values_and_coordinate_uncertainty():
+def test_saved_chart_renders_raw_values_and_coordinate_uncertainty(tmp_path):
+    from app.preprocessing.service import read_checked_manifest, stage_manifest
+    from app.schemas.extracted_pdf import ExtractedPdf
+
     folder = os.getenv("FRONTEND_SAVED_CHART_RECEIPT")
     if not folder:
-        pytest.skip("requires a saved scan-cleared synthetic visual extraction receipt")
-    from app.preprocessing.service import read_checked_manifest
+        doc = UUID(int=2)
+        page_id = f"{doc.hex}:1"
+        bbox, checksum = [30, 40, 170, 150], "a" * 64
+        source_box = [35, 130, 51, 141]
+        source_id = f"{page_id}:1:label"
+        control = ExtractedPdf.model_validate(dict(
+            run_id=UUID(int=1), document_id=doc, sha256="b" * 64, analysis_sha256="c" * 64,
+            page_count=1, status="partial", duration_ms=1, pages=[dict(
+                page_id=page_id, page_number=1, status="partial", regions=[dict(
+                    region_id=f"{page_id}:1", status="blocked", visual_outcome="failed",
+                    reason="visual_candidate_needs_grounded_relationships",
+                    attempts=[dict(tool="PaddleOCR-VL", status="failed", error="visual_relationships_unverified",
+                                   input_artifact_sha256=checksum)],
+                    elements=[dict(element_id=source_id, kind="text", bbox=source_box, raw_text="North"), dict(
+                        element_id=f"{page_id}:1:reading", kind="chart_or_figure", bbox=bbox, supporting=True,
+                        attributes=dict(chart={"columns": ["Area", "Count"], "rows": [["North", "12"]]},
+                                        coordinate_precision="figure_scope_only", relationship_coordinates="unverified",
+                                        input_artifact_sha256=checksum, text_anchors={"North": {
+                                            "status": "matched_native_text", "source_element_id": source_id,
+                                            "bbox": source_box,
+                                        }}),
+                    )],
+                )],
+            )],
+        ))
+        stage_manifest(tmp_path, control.model_dump_json().encode())
+        folder = str(tmp_path)
 
     receipt = json.loads(read_checked_manifest(Path(folder).resolve()))
     page, region, candidate = next(
         (page, region, element) for page in receipt["pages"] for region in page["regions"]
-        for element in region["elements"] if "chart" in element["attributes"]
+        for element in region["elements"] if element["attributes"].get("chart")
+        and element["attributes"].get("relationship_coordinates") == "unverified"
     )
     attributes = candidate["attributes"]
     assert candidate["supporting"] and candidate["bbox"]

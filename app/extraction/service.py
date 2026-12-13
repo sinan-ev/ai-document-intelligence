@@ -39,7 +39,7 @@ from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 8
+EXTRACTION_REVISION = 9
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -49,6 +49,9 @@ ENGINE_LOCATIONS = {
     "PaddleOCR-VL": ("paddle", PROJECT_ROOT / ".cache/paddle-vl-scale"),
 }
 BATCH_SIZE = {"Docling": 2, "PP-StructureV3": 3, "PaddleOCR-VL": 1}
+VISUAL_UNAVAILABLE = {"visual_platform_unsupported", "visual_asset_missing", "visual_asset_access_denied",
+                      "visual_asset_integrity_mismatch", "local_engine_or_model_unavailable"}
+VISUAL_DEFERRED = {"visual_insufficient_available_ram", "visual_worker_memory_limit"}
 _ACTIVE_WORKER_SESSION: ContextVar["PersistentWorkerSession | None"] = ContextVar(
     "active_extraction_worker_session", default=None,
 )
@@ -330,6 +333,15 @@ def stage_job_images(stage, analysis_dir, batch):
             path.unlink(missing_ok=True)
 
 
+def visual_result_in_scope(elements, job):
+    return all(e.get("kind") == "chart_or_figure" and e.get("label") == "visual_candidate"
+               and e.get("bbox") and tuple(e["bbox"]) == tuple(job["figure_bbox"])
+               and tuple(e.get("attributes", {}).get("input_scope_bbox", ())) == tuple(job["bbox"])
+               and e["attributes"].get("input_artifact_sha256") == job["artifact"]["sha256"]
+               and not {"native_series_geometry", "native_arrow_geometry"}.intersection(e["attributes"])
+               for e in elements)
+
+
 def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None,
              stage_image=None, analysis_dir=None, image_byte_limit=None):
     reports = {}
@@ -417,10 +429,24 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                             if attempt.status != "failed" and not attempt.version:
                                 raise ValueError("Worker result has no engine version")
                             validate_job_elements(tool, attempt.status, item["elements"])
-                            validated[key] = attempt, item["elements"]
+                            elements = item["elements"]
+                            if tool == "PaddleOCR-VL" and not visual_result_in_scope(elements, job):
+                                attempt = attempt.model_copy(update={"status": "failed", "error": "visual_result_scope_mismatch"})
+                                elements = []
+                            validated[key] = attempt, elements
                         reports.update(validated)
                         if checkpoint is not None and model_fp is not None:
                             checkpoint.save_batch(phase, tool, batch, validated, model_fp=model_fp)
+                        if tool == "PaddleOCR-VL":
+                            reason = next(iter(validated.values()))[0].error
+                            if reason in VISUAL_UNAVAILABLE | VISUAL_DEFERRED:
+                                for job in remaining_jobs[start+len(batch):]:
+                                    reports[job["key"]] = Attempt(
+                                        tool=tool, status="failed", error=reason, scope_id=job["key"],
+                                        scope_bbox=job["bbox"], input_artifact_sha256=job["artifact"]["sha256"],
+                                        dispatched=False,
+                                    ), []
+                                break
                     except (ExtractionError, KeyError, TypeError, ValueError) as exc:
                         last_failed = True
                         available_bytes = None
@@ -459,6 +485,42 @@ def choose_region_artifact(page, region, parent, scope):
     return crop
 
 
+def visual_scope(page, region, padding):
+    """Expand context up to the nearest neighboring content without combining figures."""
+    x0, y0, x1, y1 = region.bbox
+    left, top, right, bottom = intersection((x0-padding, y0-padding, x1+padding, y1+padding), page.source_box)
+    for neighbor in page.regions:
+        if (neighbor.region_id == region.region_id or neighbor.kind == "text"
+                or getattr(neighbor, "visual_classification", None) == "decorative"):
+            continue
+        a, b, c, d = neighbor.bbox
+        if not intersection((left, top, right, bottom), neighbor.bbox):
+            continue
+        if c <= x0:
+            left = max(left, c)
+        elif a >= x1:
+            right = min(right, a)
+        elif d <= y0:
+            top = max(top, d)
+        elif b >= y1:
+            bottom = min(bottom, b)
+        else:
+            return region.bbox
+    return left, top, right, bottom
+
+
+def visual_job(page, region, parent, *, region_crops):
+    scope = visual_scope(page, region, REGION_PADDING["chart_or_figure"])
+    crop = choose_region_artifact(page, region, parent, scope) if region_crops else None
+    job = dict(key=region.region_id, region=region.region_id, page_number=page.page_number,
+               bbox=scope, figure_bbox=region.bbox, artifact=(crop or parent).model_dump(mode="json"),
+               visual_classification=getattr(region, "visual_classification", None))
+    wider = visual_scope(page, region, 2 * REGION_PADDING["chart_or_figure"])
+    if wider != scope:
+        job["visual_wider_scope"] = dict(job, bbox=wider, artifact=parent.model_dump(mode="json"), visual_context_retry=True)
+    return job
+
+
 def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
     pages = {}
     pending = defaultdict(list)
@@ -478,9 +540,9 @@ def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
             )
             figures = [r for r in page.regions if r.kind in {"chart_or_figure", "image", "unknown"}]
             native_regions = [dict(id=r.region_id, bbox=r.bbox, kind=r.kind) for r in page.regions
-                              if page.content == "native_text" and (
-                                  r.kind == "table" and "intersecting_vector_grid_candidate" in r.uncertainty
-                                  or r.kind == "chart_or_figure" and len(figures) == 1)]
+                              if (page.content == "native_text" and r.kind == "table"
+                                  and "intersecting_vector_grid_candidate" in r.uncertainty
+                                  or r.kind == "chart_or_figure")]
             pending["PyMuPDF"].append(dict(key=page.page_id, region=page.page_id, page_number=page.page_number,
                                            figure_boxes=[r.bbox for r in figures if r.kind == "chart_or_figure"],
                                            native_regions=native_regions))
@@ -490,6 +552,7 @@ def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
                 table_scopes[region.region_id] = region_scope(page, region)
         previous_images = []
         for region in page.regions:
+            classification = getattr(region, "visual_classification", None)
             record = ExtractionRegion(region_id=region.region_id, bbox=region.bbox,
                                       planned_tool=region.plan.primary, status="failed",
                                       reason="required_region_pending", uncertainty=region.uncertainty.copy())
@@ -502,23 +565,23 @@ def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
                 source_image = source_image or choose_artifact(page)
                 record.elements.append(SourceElement(
                     element_id=f"{region.region_id}:source", kind=region.kind, bbox=region.bbox,
-                    attributes={"analysis_artifact": source_image.model_dump(mode="json")} if source_image else {},
+                    attributes={**({"analysis_artifact": source_image.model_dump(mode="json")} if source_image else {}),
+                                **({"visual_classification": classification} if classification else {})},
+                    supporting=classification == "decorative",
                 ))
+            if classification == "decorative":
+                record.status, record.reason, record.visual_outcome = "preserved", "decorative_vector_preserved", "unscheduled"
+                continue
             if region.plan.availability == "blocked":
                 record.status = "blocked"
                 record.reason = "paddleocr_vl_unavailable" if region.plan.primary == "PaddleOCR-VL" else "unclassified_region"
-                if (enable_visual and region.plan.primary == "PaddleOCR-VL" and region.kind == "chart_or_figure"
-                        and sum(item.kind in {"chart_or_figure", "image", "unknown"} for item in page.regions) == 1):
-                    artifact = choose_artifact(page)
-                    if artifact:
-                        scope = region_scope(page, region)
-                        crop = choose_region_artifact(page, region, artifact, scope) if region_crops else None
-                        job = dict(key=region.region_id, region=region.region_id, page_number=page.page_number,
-                                   bbox=page.source_box, figure_bbox=region.bbox, artifact=artifact.model_dump(mode="json"))
-                        if crop is not None:
-                            job = dict(job, bbox=scope, artifact=crop.model_dump(mode="json"), parent_artifact=job["artifact"],
-                                       full_page=job)
-                        pending["PaddleOCR-VL"].append(job)
+                record.visual_outcome = "unavailable" if region.plan.primary == "PaddleOCR-VL" else "unscheduled"
+                if enable_visual and region.plan.primary == "PaddleOCR-VL" and region.kind == "chart_or_figure":
+                    if parent := choose_artifact(page):
+                        record.reason, record.visual_outcome = "visual_inference_pending", None
+                        pending["PaddleOCR-VL"].append(visual_job(page, region, parent, region_crops=region_crops))
+                    else:
+                        record.reason, record.visual_outcome = "required_visual_image_unavailable", "unscheduled"
                 continue
             if region.kind == "text":
                 continue
@@ -646,19 +709,32 @@ def materialize(report, records, pending, *, fallback=False):
                 page_id = job["region"].rsplit(":", 1)[0]
                 page_record = records.get(page_id)
                 native = page_record.elements if page_record else []
-                candidates = [SourceElement.model_validate(dict(e, element_id="candidate")) for e in elements]
+                scoped = visual_result_in_scope(elements, job)
+                candidates = [SourceElement.model_validate(dict(e, element_id="candidate")) for e in elements] if scoped else []
                 for candidate in candidates:
                     corroborate_visual_text(candidate, native, page_id)
+                for element, candidate in zip(elements, candidates):
+                    element["attributes"] = candidate.attributes
                 grounded = bool(candidates) and all(grounded_visual(e) for e in candidates)
                 if not grounded:
-                    attempt = attempt.model_copy(update={"status": "failed", "error": "visual_relationships_unverified"})
-                    if job.get("full_page"):
+                    error = "visual_relationships_unverified" if scoped else "visual_result_scope_mismatch"
+                    attempt = attempt.model_copy(update={"status": "failed", "error": error})
+                    if not scoped:
+                        elements = []
+                    elif job.get("visual_wider_scope"):
                         for element in elements:
                             element["label"] = "visual_region_candidate"
                             element["supporting"] = True
-            record.attempts.append(attempt)
+            if tool == "PaddleOCR-VL":
+                record.visual_outcome = ("extracted" if attempt.status == "extracted" else
+                                         "unavailable" if attempt.error in VISUAL_UNAVAILABLE else
+                                         "deferred" if attempt.error in VISUAL_DEFERRED else "failed")
+                record.reason = attempt.error or ("visual_inference_empty" if attempt.status == "empty" else "visual_inference_verified")
+            if attempt.dispatched:
+                record.attempts.append(attempt)
             for index, data in enumerate(elements, 1):
-                route = ":full-page" if job.get("output_scope") or job.get("visual_full_page_retry") else ""
+                route = (":full-page" if job.get("output_scope") else
+                         ":wider-context" if job.get("visual_context_retry") else "")
                 eid = f'{job["key"]}:{tool}{route}:{index}'
                 children = [dict(c, element_id=f"{eid}:cell:{i}") for i, c in enumerate(data.get("cells", []), 1)]
                 record.elements.append(SourceElement.model_validate(dict(data, element_id=eid, cells=children)))
@@ -670,8 +746,9 @@ def materialize(report, records, pending, *, fallback=False):
                     retry[tool].append(full_page)
                 continue
             if tool == "PaddleOCR-VL":
-                if full_page and attempt.error in {None, "visual_relationships_unverified", "region_inference_failed"}:
-                    retry[tool].append(dict(full_page, visual_full_page_retry=True))
+                wider = job.get("visual_wider_scope")
+                if wider and attempt.error in {None, "visual_relationships_unverified", "region_inference_failed"}:
+                    retry[tool].append(wider)
                 continue
             alternative = {"Docling": "PP-StructureV3", "PP-StructureV3": "Docling", "PaddleOCR": "Tesseract"}.get(tool)
             if alternative:
@@ -718,6 +795,9 @@ def bind_visual_geometry(attrs, native):
 def corroborate_visual_text(candidate, native, page_id):
     """Locate exact source text without assigning coordinates to inferred marks or edges."""
     attrs = candidate.attributes
+    if scope := attrs.get("input_scope_bbox"):
+        native = [reading for reading in native if area(reading.bbox)
+                  and area(intersection(reading.bbox, scope)) >= .98 * area(reading.bbox)]
     chart = attrs.get("chart")
     if chart:
         labels = list(chart["columns"]) + [label for row in chart["rows"] for label in row]
@@ -742,7 +822,8 @@ def corroborate_visual_text(candidate, native, page_id):
             references[label] = {"status": "ambiguous_native_text" if matches else "native_text_not_located"}
     attrs["text_anchors"] = references
     attrs["relationship_coordinates"] = "unverified"
-    attrs.pop("verified_bar_rows", None)
+    for key in ("verified_bar_rows", "verified_series_rows", "verified_directed_edges"):
+        attrs.pop(key, None)
     if attrs.get("native_series_geometry") or attrs.get("native_arrow_geometry"):
         bind_visual_geometry(attrs, native)
         return
@@ -851,6 +932,8 @@ def finish_pages(analysis, pages):
                                                   else "verified_native_geometry")
             elif visual:
                 record.status, record.reason = "blocked", "visual_candidate_needs_grounded_relationships"
+            if record.visual_outcome in {"unavailable", "deferred"}:
+                record.status = "blocked"
         status = (
             "failed" if page.status != "analyzed" else "blank" if page.content == "blank" else
             "partial" if any(e.status in {"failed", "blocked"} for e in entries) else "extracted"
@@ -889,6 +972,8 @@ def resolve_native_jobs(stage, jobs, records, source_hash, timeout, *, checkpoin
             region.attempts.append(page.attempts[-1].model_copy(update={"scope_id": target, "scope_bbox": region.bbox}))
             region.planned_tool = "PyMuPDF"
             region.status, region.reason = "extracted", "verified_native_geometry"
+            if candidate.kind == "chart_or_figure":
+                region.visual_outcome = "extracted"
             satisfied.add(target)
     for tool, items in jobs.items():
         jobs[tool] = [job for job in items if job["region"] not in satisfied]
@@ -924,6 +1009,10 @@ def verify_extraction_completeness(analysis, completed):
                 or not any(e.kind in {"text", "table"} or grounded_visual(e) for e in region.elements)
             ):
                 raise StorageError("Incomplete region marked extracted")
+            if region.visual_outcome == "extracted" and (
+                region.status != "extracted" or not any(grounded_visual(e) for e in region.elements)
+            ):
+                raise StorageError("Visual outcome lacks verified relationships")
         status = (
             "failed" if source_page.status != "analyzed" else "blank" if source_page.content == "blank" else
             "partial" if any(r.status in {"failed", "blocked"} for r in regions.values()) else "extracted"
@@ -1028,6 +1117,10 @@ class PdfExtractionService:
                                 )
                                 materialize(wide_results, records, wide, fallback=True)
                         completed = finish_pages(analysis, pages)
+                        for page in completed:
+                            for region in page.regions:
+                                if region.visual_outcome:
+                                    record(f"visual_regions_{region.visual_outcome}")
                         verify_extraction_completeness(analysis, completed)
                         if staged_source:
                             (stage / "source.pdf").unlink()

@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+from app.core.config import PROJECT_ROOT
 from app.core.performance import trace_attempt
 from app.extraction import service
 from app.extraction.service import PersistentWorkerSession, adaptive_batch_size, run_extraction_worker, run_jobs
@@ -211,3 +212,25 @@ def test_persistent_worker_timeout_cleans_up_child_processes(tmp_path, monkeypat
         time.sleep(0.2)
         grandchild_pid = int(child_pid_file.read_text(encoding="ascii"))
         assert not psutil.pid_exists(grandchild_pid)
+
+
+def test_loaded_visual_worker_defers_inference_under_ram_pressure(tmp_path):
+    program = """
+import json, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from app.extraction import pdf_worker
+
+def forbidden(*args):
+    raise AssertionError('Inference ran while the worker was under pressure')
+
+with patch.object(pdf_worker, 'process_memory_bytes', return_value=(100, 0)):
+    out, _, _, recycle = pdf_worker.execute_batch(
+        {'tool': 'PaddleOCR-VL', 'jobs': [{'key':'one'}]}, forbidden, 'test', 0, None,
+        decoded_cache={}, worker_reused=True,
+    )
+assert recycle and out['results']['one']['error'] == 'visual_insufficient_available_ram', out
+"""
+    python = PROJECT_ROOT / ".venv-paddle/Scripts/python.exe"
+    subprocess.run([str(python), "-B", "-I", "-c", program, str(PROJECT_ROOT)], cwd=tmp_path, check=True, timeout=60)

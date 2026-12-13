@@ -124,10 +124,13 @@ def open_reader(root, stack):
             choice = result["choices"][0]
             return choice["message"]["content"], choice["finish_reason"], result.get("usage", {})
 
-        text, finish, usage = infer("Chart Recognition:")
-        chart = parse_chart(text) if finish == "stop" else None
+        diagram = job.get("visual_classification") == "diagram"
+        text, finish, usage = infer("OCR:" if diagram else "Chart Recognition:")
+        chart = parse_chart(text) if not diagram and finish == "stop" else None
         alternate, edges = None, []
-        if chart is None:
+        if diagram:
+            edges = parse_diagram(text) if finish == "stop" else []
+        elif chart is None:
             alternate = {"text": text, "finish_reason": finish, "usage": usage}
             text, finish, usage = infer("OCR:")
             edges = parse_diagram(text) if finish == "stop" else []

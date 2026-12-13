@@ -57,7 +57,9 @@ print(json.dumps([analysis.model_dump(mode="json"), truth]))
             assert zone[0] <= cell.bbox[0] < cell.bbox[2] <= zone[2]
             assert zone[1] <= cell.bbox[1] < cell.bbox[3] <= zone[3]
     native = pages[analysis.pages[2].page_id]
+    visual_region, = [r for r in native.values() if r.visual_outcome == "extracted"]
     chart, = [e for r in native.values() for e in r.elements if e.label == "visual_candidate"]
+    assert chart in visual_region.elements
     lines = {e.element_id: e.raw_text for r in native.values() for e in r.elements}
     for found, expected in zip(chart.attributes["verified_bar_rows"], reference[2]["chart_marks"], strict=True):
         assert lines[found["label"]] == expected["category"]
