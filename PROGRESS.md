@@ -720,3 +720,21 @@ The saved failed attempt recorded 180.72 s in PDF preprocessing against the 180 
 PDF analysis now renews the no-progress deadline when a physical page is accounted for, retains a 30-minute default overall active-time ceiling, and uses Windows active uptime to exclude standby. Timeout terminates the launcher and its worker descendants. Workflow progress distinguishes the failed stage from blocked dependents and gives a sanitized analysis error. Existing receipts and checkpoint formats remain compatible.
 
 Live synthetic PDF analysis and timeout recovery passed with ClamAV. The running restricted service also accepted and analyzed a fresh two-page synthetic control. Its already-loaded backend must be relaunched under the restricted account to load the updated watchdog and progress reporting. No financial run was resumed.
+
+### Corrective verification of task-local evidence selection
+
+The initial verdict and follow-up paths now use each task's own saved reranker order, falling back to that task's fused retrieval order. Selection follows chunk ownership and exact hits, admits complete source dependencies under the prompt budget, and keeps the wider catalog available to deterministic verification. The committed finding records bounded admission and omission counts and alias samples.
+
+A read-only replay of the saved financial retrieval checkpoint intercepted prompt assembly before the provider call. The baseline at `dd90482` assigned the same 25 PDF rows to all nine tasks. The corrective prompt assigned 4–8 rows per task, with zero PDF rows assigned to all nine and zero identical task evidence sets. The T1 and T9 email excerpts remained available. The prompt estimate was 5,759 tokens plus the 2,200-token completion reserve. The replay did not generate answers or recover missing PDF evidence.
+
+| Previously deselected test | Verification requirements and outcome |
+|---|---|
+| `test_live_provider_accepts_bounded_required_evidence` | Set `STEP09_GROQ=1`. Requires separate authorization for Groq, a configured key and quota, and the pinned local tokenizer. Deferred because it makes a real provider request. |
+| `test_live_visual_candidates_and_independent_geometry` | Set `PADDLE_VL_SYNTHETIC_TEST=1`. Requires staged scan-cleared synthetic input, compatible pinned CPU visual assets and headroom, saved local model output, and access to the independent synthetic geometry reference. Deferred because the test executes extraction and reads that reference. |
+| `test_live_synthetic_verdict` | Set `STEP12_TEST=1`. Requires the business-review synthetic EML, an isolated writable synthetic runtime, ClamAV, PostgreSQL/pgvector, Neo4j, local models and separate Groq authorization. Deferred because it executes the full workflow and calls Groq. |
+| `test_live_streamlit_upload` | Set `STEP12_STREAMLIT=1`. Requires the dedicated synthetic FastAPI server on loopback port 8000, its matching intake credential and services, and authorization for the upload to process through Groq. Deferred. |
+| `test_saved_synthetic_api_and_streamlit_replay` | Set `FRONTEND_SAVED_SYNTHETIC_RUN` to the saved business-review fixture whose assertions cover revenue and percentage-point results. Requires the matching runtime, authorized originals and database, plus `FRONTEND_SAVED_RETRIEVAL_EXPORT` if direct checkpoint access is restricted. Passed on the retained business review. |
+| `test_saved_synthetic_questions_and_context` | Requires the same run and a matching `FRONTEND_SAVED_RETRIEVAL_EXPORT`, read access to the populated PostgreSQL/pgvector and Neo4j indexes, and the expected local reranker asset path. Provider and model responses are stubbed by the test. Passed with PostgreSQL transactions set read-only. |
+| `test_saved_chart_renders_raw_values_and_coordinate_uncertainty` | Set `FRONTEND_SAVED_CHART_RECEIPT` to a checked synthetic extraction receipt containing a figure-scope candidate with unverified mark relationships. Passed with the retained visual control. A later receipt with verified native geometry does not exercise this warning. |
+
+The combined verification passed 55 tests, including the three saved-fixture checks, with four live tests deselected.
