@@ -676,3 +676,8 @@ The Phase 9 focused selection deliberately excluded `test_interrupted_extraction
 
 - Native source geometry recovered both chart series with 6/6 values and 2/2 directed arrows in the scan-cleared control. The unsupported model-only visual cases retain their existing fallback. The normal retrieval path now preserves grounded summary candidates for explicitly scoped requests, with existing candidates and exact evidence intact.
 - The corrective 254-page cold attempt matched and chunk-covered 2,243/2,243 fields and reconciled all 360 index entries before a reranker timeout. After the worker-tree cleanup fix, a separate recovery scored Recall@16 of 1.00 and passed all four scoped answer checks. The final rerun of the focused corrective selection passed 16 tests. Warm processing was canceled at the operator's request. [Corrective results and reproduction commands](scripts/PERFORMANCE_BENCHMARK.md)
+
+### Phase 11 regression follow-up
+
+- Confirmed identical populations of 51 raster inputs and 360 embedding bodies. The slow attempts had no model recycling or allocation retries. Historical CPU contention and paging remain unquantified. Windows standby and a 14,377.900 s clock correction align with the reranker timeout. A bounded 50-pair request completed in 105.40 s on an uninterrupted host.
+- The default embedding route returns to two CPU threads and batches of four. Traces now separate inference CPU from elapsed time and record host headroom, swap, CPU and timing gaps. Both fresh bounded revisions ranked the summary first and preserved all candidates and exact values. The focused regression passed 24 tests. No full-scale benchmark or Phase 12 work was started. [Measurements and reproduction](scripts/PERFORMANCE_BENCHMARK.md)

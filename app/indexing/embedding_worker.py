@@ -4,7 +4,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, process_time
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -69,6 +69,7 @@ def main():
     model = BGEM3FlagModel(str(root), devices="cpu", use_fp16=False, normalize_embeddings=True)
     model.model.eval()
     initialized = perf_counter()
+    cpu_start = process_time()
 
     def encode(texts):
         # FlagEmbedding's convenience API probes the first batch with a discarded
@@ -83,7 +84,7 @@ def main():
     )
     response = {
         "model_revision": REVISION, "duration_ms": (perf_counter()-started)*1000,
-        "performance": {"model_init_ms": (initialized-started)*1000, "inference_ms": (perf_counter()-initialized)*1000,
+        "performance": {"model_init_ms": (initialized-started)*1000, "inference_ms": (perf_counter()-initialized)*1000, "inference_cpu_ms": (process_time()-cpu_start)*1000,
                         "batches": batches, "batch_retries": retries, "cpu_threads": cpu_threads, "items": len(rows), "unique_items": len(lengths), "model_initializations": 1,
                         "asset_verify_ms": asset_verify_ms},
         "peak_working_set_bytes": getattr(psutil.Process().memory_info(), "peak_wset", None),

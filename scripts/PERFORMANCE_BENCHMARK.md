@@ -203,3 +203,30 @@ Recovery and extraction-only scoring can be run independently of fresh timing.
 .\.venv\Scripts\python.exe -B -m scripts.offline_scale_benchmark recover-retrieval .cache/phase11-corrective-cold
 .\.venv\Scripts\python.exe -B -m scripts.performance_benchmark score --summary-replay --reference-dir <synthetic-reference-dir> --run-dir .cache/phase11-corrective-cold/recovery --output <recovery-score-file>
 ```
+
+### Phase 11 regression diagnosis
+
+| Saved trace comparison | Prior run | Corrective attempt |
+|---|---:|---:|
+| Raster OCR inputs | 51 | 51 |
+| PaddleOCR initializations / recycles | 1 / 0 | 1 / 0 |
+| PaddleOCR batches | 5 | 6 |
+| PaddleOCR initialization | 20.38 s | 18.82 s |
+| PaddleOCR inference | 525.77 s | 725.35 s |
+| Vector inputs / total model tokens | 360 / 18,400 | 360 / 18,400 |
+| BGE-M3 batches / allocation retries | 90 / 0 | 45 / 0 |
+| BGE-M3 initialization | 5.10 s | 4.13 s |
+| BGE-M3 inference | 168.16 s | 242.19 s |
+| Vector index wall time | 219.22 s | 277.64 s |
+
+All raster input hashes and statuses matched. The native census again accounted for 203 jobs and avoided 103 redundant vision or structure jobs. All embedding bodies and token counts matched as a multiset. The extra OCR batch is consistent with the adaptive deadline shrinking batches after slower jobs. Initialization, recycling, additional extraction work and allocation retries explain neither regression. Saved traces lack contemporaneous CPU occupancy and hard-page-read counters, so they cannot quantify historical paging or contention.
+
+Windows Power-Troubleshooter recorded standby between 03:30:04 and 07:29:58 IST. Kernel-General recorded a 14,377.900 s hardware-clock correction on wake, accounting for nearly all of the timed-out worker's 14,401.054 s span. A bounded reconstruction of all 50 reranker pairs finished in 105.40 s wall time, including 51.56 s of inference and no allocation retries. The 900 s timeout and process-tree cleanup remain in force.
+
+A guarded three-page OCR control reproduced all source text with 45.88 s inference wall time, 69.41 process CPU seconds and 31.54 s initialization. The host averaged 47.6% CPU with at least 3,160 MiB available during that probe. Eight host-wide counter samples observed 478 page reads/s on average during the probe. Those counters include other processes and file-backed pages. They cannot attribute paging to the model or explain the original slowdown.
+
+On 32 identical chunks, the two-thread/four-item control took 25.71 s inference wall time and 38.50 process CPU seconds. The four-thread/eight-item trial matched vectors within 1.49e-7 and recorded 14.39 s of inference, 53.75 process CPU seconds and a 157.17 s sampling gap. That gap invalidates the elapsed trial comparison. The default returns to two threads and batches of four. Explicit bulk configuration can still use four threads with the existing affinity and RAM checks.
+
+Traces now retain host RAM and swap usage, host CPU samples, worker inference CPU time, OCR batch populations and maximum sampling gaps. A gap of at least ten seconds marks the timing as interrupted, including in offline benchmark timing receipts. Accuracy and completeness scoring remain available for any completed evidence.
+
+The bounded retrieval parity control can be run with `.\.venv\Scripts\python.exe -B -m scripts.retrieval_scope_control`. It creates two fresh, four-chunk PostgreSQL revisions with distinct IDs, fixed query vectors and live Neo4j and BGE reranking. Both ranked the requested summary first, reranked 4/4 candidates, and retained both exact-value matches. Reranker model time was 56.25 s and 22.23 s respectively. Both traces recorded uninterrupted timing. No full-scale rerun was started.

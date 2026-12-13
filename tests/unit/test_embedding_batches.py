@@ -30,3 +30,18 @@ def test_unrecoverable_failure_is_propagated():
 
     with pytest.raises(RuntimeError, match="invalid input"):
         infer_batches(Model().encode, {"text": 2}, lambda: 3 * 1024**3, 4)
+
+def test_bulk_threads_require_explicit_batch_opt_in_and_resource_headroom():
+    from types import SimpleNamespace
+    from app.indexing.embedding_worker import bulk_cpu_threads
+    from app.core.config import Settings
+
+    resource = SimpleNamespace(cpu_count=lambda logical: 8,
+                               Process=lambda: SimpleNamespace(cpu_affinity=lambda: [0, 1, 2, 3]),
+                               virtual_memory=lambda: SimpleNamespace(available=4 * 1024**3),
+                               Error=RuntimeError)
+    payload = {"chunks": [{}] * 32, "batch_size": Settings(_env_file=None).embedding_batch_size}
+    assert bulk_cpu_threads(payload, resource) == 2
+    assert bulk_cpu_threads({**payload, "batch_size": 8}, resource) == 4
+    resource.virtual_memory = lambda: SimpleNamespace(available=3 * 1024**3 - 1)
+    assert bulk_cpu_threads({**payload, "batch_size": 8}, resource) == 2

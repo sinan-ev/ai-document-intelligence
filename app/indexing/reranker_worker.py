@@ -4,7 +4,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, process_time
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -86,18 +86,19 @@ def main():
         root, local_files_only=True, trust_remote_code=False, use_safetensors=True).eval()
     initialized = perf_counter()
     ceiling = model.config.max_position_embeddings - model.config.pad_token_id - 1
-    inference_ms = 0.0
+    inference_ms = inference_cpu_ms = 0.0
 
     def tokenize(query, body):
         return tokenizer(query, body, truncation=False, verbose=False)
 
     def infer(features):
-        nonlocal inference_ms
+        nonlocal inference_ms, inference_cpu_ms
         inputs = tokenizer.pad(features, padding=True, return_tensors="pt")
-        then = perf_counter()
+        then, cpu = perf_counter(), process_time()
         with torch.inference_mode():
             values = model(**inputs).logits.reshape(-1).tolist()
         inference_ms += (perf_counter() - then) * 1000
+        inference_cpu_ms += (process_time() - cpu) * 1000
         return values
 
     batches, forward_passes, retries, unique = score_pairs(
@@ -108,6 +109,7 @@ def main():
         "revision": REVISION, "batches": batches,
         "duration_ms": (perf_counter() - started) * 1000,
         "performance": {"model_init_ms": (initialized-started)*1000, "inference_ms": inference_ms,
+                        "inference_cpu_ms": inference_cpu_ms,
                         "batches": forward_passes, "batch_retries": retries, "unique_items": unique,
                         "items": sum(len(batch["chunks"]) for batch in request["batches"]),
                         "model_initializations": 1, "asset_verify_ms": asset_verify_ms},

@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, process_time
 
 import cv2
 import psutil
@@ -79,7 +79,7 @@ def execute_batch(
 ) -> tuple[dict, int, int, bool]:
     decoded_cache.clear()
     outputs = {}
-    metrics = dict(inference_ms=0, image_decode_ms=0, image_verify_ms=0, ocr_calls=0, vision_calls=0)
+    metrics = dict(inference_ms=0, inference_cpu_ms=0, image_decode_ms=0, image_verify_ms=0, ocr_calls=0, vision_calls=0)
     for job in request["jobs"]:
         started = perf_counter()
         result = dict(status="failed", elements=[], error=None)
@@ -115,7 +115,7 @@ def execute_batch(
                     if int(gray.max()) - int(gray.min()) <= 5:
                         result["status"] = "blank"
                 if result["status"] != "blank":
-                    then = perf_counter()
+                    then, cpu = perf_counter(), process_time()
                     try:
                         if request["tool"] == "PaddleOCR-VL":
                             result["elements"] = reader(image, job, metrics)
@@ -124,6 +124,7 @@ def execute_batch(
                             result["elements"] = reader(image, mapping)
                     finally:
                         metrics["inference_ms"] += (perf_counter() - then) * 1000
+                        metrics["inference_cpu_ms"] += (process_time() - cpu) * 1000
             if reader is not None and result["status"] != "blank":
                 result["status"] = "extracted" if result["elements"] else "empty"
         except Exception:

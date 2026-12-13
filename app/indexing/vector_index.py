@@ -74,7 +74,7 @@ def run_model(settings, worker, payload, output):
             result = json.loads(read_result(stage / output))
             metrics = result.pop("performance", {})
             model = "embedding" if worker == "embedding_worker.py" else "reranking"
-            for field in ("model_init_ms", "inference_ms", "batches", "batch_retries", "items", "unique_items", "cpu_threads", "model_initializations", "asset_verify_ms"):
+            for field in ("model_init_ms", "inference_ms", "inference_cpu_ms", "batches", "batch_retries", "items", "unique_items", "cpu_threads", "model_initializations", "asset_verify_ms"):
                 record(f"{model}_{field}", metrics.get(field))
             return result
         except subprocess.TimeoutExpired:

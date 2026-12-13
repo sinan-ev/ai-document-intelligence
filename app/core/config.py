@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     compute_device: Literal["cpu", "cuda"] = "cpu"
     document_workers: PositiveInt = 1
     ocr_batch_size: PositiveInt = 1
-    embedding_batch_size: PositiveInt = 8
+    embedding_batch_size: PositiveInt = 4
     reranking_batch_size: PositiveInt = 8
 
     @classmethod

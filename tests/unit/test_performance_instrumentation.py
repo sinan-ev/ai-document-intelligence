@@ -114,3 +114,18 @@ def test_offline_scoring_reports_missing_fields_and_conflicting_answers(tmp_path
     assert result["matched_fields"] == result["chunk_covered_fields"] == 1
     assert result["missing_fields"] == [{"page": 1, "field": "missing"}]
     assert not result["answer_checks"]["absolute_change"]
+
+def test_wall_clock_gap_is_flagged_in_performance_trace(tmp_path, monkeypatch):
+    from app.core.performance import TreeMemory, trace_attempt
+
+    monkeypatch.setenv("DOCINTEL_PERFORMANCE_TRACE", "1")
+
+    def simulated_gap(self):
+        first = self.last_sample_at
+        self.observe_tick(first + 14_378)
+
+    monkeypatch.setattr(TreeMemory, "sample", simulated_gap)
+    with trace_attempt(tmp_path, "synthetic_standby") as trace:
+        pass
+    assert trace["timing_interrupted"] is True
+    assert trace["memory"]["max_sample_gap_ms"] == pytest.approx(14_378_000)

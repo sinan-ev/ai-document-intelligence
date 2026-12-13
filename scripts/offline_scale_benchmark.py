@@ -167,8 +167,9 @@ def recover_retrieval(output):
     os.environ["DOCINTEL_PERFORMANCE_TRACE"] = "1"
     engine = open_engine(settings)
     started = perf_counter()
+    trace = None
     try:
-        with trace_attempt(stage, "offline_retrieval_recovery"):
+        with trace_attempt(stage, "offline_retrieval_recovery") as trace:
             revision = identity["id"]
             if not index_census(engine, revision)["complete"]:
                 raise RuntimeError("Recovery requires a complete committed index.")
@@ -188,7 +189,8 @@ def recover_retrieval(output):
                 save(stage/file, load(output/file))
     finally:
         engine.dispose()
-        save(stage/"timings.json", {"profile": "recovery", "local_wall_ms": (perf_counter()-started)*1000})
+        save(stage/"timings.json", {"profile": "recovery", "local_wall_ms": (perf_counter()-started)*1000,
+                                      "timing_interrupted": trace.get("timing_interrupted") if trace else None})
 
 
 @measured(10, "stage")
@@ -225,8 +227,9 @@ def run(input_dir, output, profile):
         finally:
             timings[name] = (perf_counter()-then)*1000
 
+    trace = None
     try:
-        with trace_attempt(settings.processed_dir, f"offline_{profile}"):
+        with trace_attempt(settings.processed_dir, f"offline_{profile}") as trace:
             receipt = step("intake", IntakeService(settings).ingest, BytesIO(original), "benchmark.eml")
             save(output/"intake.json", receipt.model_dump(mode="json"))
             if str(receipt.run_id) != run_id or receipt.status != "accepted":
@@ -261,7 +264,8 @@ def run(input_dir, output, profile):
     finally:
         engine.dispose()
         save(output/"timings.json", {"profile": profile, "input": identity, "offline_controls": True,
-                                    "local_wall_ms": (perf_counter()-started)*1000, "steps": timings})
+                                    "local_wall_ms": (perf_counter()-started)*1000, "steps": timings,
+                                    "timing_interrupted": trace.get("timing_interrupted") if trace else None})
 
 
 if __name__ == "__main__":

@@ -71,13 +71,21 @@ class TreeMemory:
         self.peak = None
         self.samples = 0
         self.incomplete_samples = 0
+        self.min_host_available = None
+        self.peak_swap_used = None
+        self.cpu_percent_sum = 0.0
+        self.max_sample_gap_ms = 0.0
+        self.last_sample_at = perf_counter()
         self.thread = Thread(target=self.sample, daemon=True, name="performance-memory")
 
     def sample(self):
         import psutil
 
         root = psutil.Process()
+        psutil.cpu_percent()
         while not self.stop.is_set():
+            now = perf_counter()
+            self.observe_tick(now)
             total = 0
             incomplete = False
             for process in (root, *root.children(recursive=True)):
@@ -86,9 +94,22 @@ class TreeMemory:
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     incomplete = True
             self.peak = max(self.peak or 0, total)
+            try:
+                available = psutil.virtual_memory().available
+                self.min_host_available = (available if self.min_host_available is None
+                                           else min(available, self.min_host_available))
+                self.peak_swap_used = max(self.peak_swap_used or 0, psutil.swap_memory().used)
+                self.cpu_percent_sum += psutil.cpu_percent()
+            except (OSError, psutil.Error):
+                incomplete = True
             self.samples += 1
             self.incomplete_samples += incomplete
             self.stop.wait(.25)
+
+
+    def observe_tick(self, now):
+        self.max_sample_gap_ms = max(self.max_sample_gap_ms, (now - self.last_sample_at) * 1000)
+        self.last_sample_at = now
 
 
 @contextmanager
@@ -104,17 +125,26 @@ def trace_attempt(root, kind):
     started = perf_counter()
     memory.thread.start()
     try:
-        yield
+        yield trace
     except BaseException:
         trace["outcome"] = "raised"
         raise
     finally:
         TRACE.reset(token)
-        trace["wall_ms"] = (perf_counter() - started) * 1000
+        finished = perf_counter()
+        trace["wall_ms"] = (finished - started) * 1000
         memory.stop.set()
         memory.thread.join(timeout=1)
-        trace["memory"] = {"peak_sampled_tree_rss_bytes": memory.peak, "samples": memory.samples,
-                           "incomplete_samples": memory.incomplete_samples}
+        memory.observe_tick(finished)
+        trace["memory"] = {
+            "peak_sampled_tree_rss_bytes": memory.peak, "samples": memory.samples,
+            "incomplete_samples": memory.incomplete_samples,
+            "min_sampled_host_available_bytes": memory.min_host_available,
+            "peak_sampled_host_swap_used_bytes": memory.peak_swap_used,
+            "mean_sampled_host_cpu_percent": memory.cpu_percent_sum / memory.samples if memory.samples else None,
+            "max_sample_gap_ms": memory.max_sample_gap_ms,
+        }
+        trace["timing_interrupted"] = memory.max_sample_gap_ms >= 10_000
         publish(root, trace)
 
 

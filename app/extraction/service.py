@@ -344,7 +344,8 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                             else:
                                 record(f"{tool}_worker_reuses")
                             metrics = outcome.get("performance") or {}
-                            for key in ("inference_ms", "image_decode_ms", "image_verify_ms", "ocr_calls", "vision_calls"):
+                            record(f"{tool}_batch_size", len(batch))
+                            for key in ("inference_ms", "inference_cpu_ms", "image_decode_ms", "image_verify_ms", "ocr_calls", "vision_calls"):
                                 record(f"{tool}_{key}", metrics.get(key))
                         validated = {}
                         if set(outcome["results"]) != set(by_key):
