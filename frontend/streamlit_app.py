@@ -40,6 +40,7 @@ button:focus-visible { outline: 2px solid #174ebe; outline-offset: 3px; }
 """
 STAGES = {
     "queued": "Queued",
+    "intake_blocked": "Intake blocked",
     "scan_cleared": "Scan cleared. Ready to process",
     "analysis_extraction_and_chunking": "Analyzing pages, extracting evidence and building chunks",
     "committing_evidence": "Committing evidence",
@@ -282,6 +283,9 @@ def display_chart(chart):
 def document_panel(token, run_id, verdict):
     st.subheader("Document evidence")
     documents = {document["revision_id"]: document for document in verdict["documents"]}
+    if not documents:
+        st.info("No document evidence is available for this report.")
+        return
     labels = {key: f"Attachment {index}" for index, key in enumerate(documents, 1)}
     revision = st.selectbox("Document", list(documents), format_func=labels.get, key=f"document-{run_id}")
     document = documents[revision]
@@ -354,11 +358,57 @@ def document_panel(token, run_id, verdict):
             download("Download full document evidence", export, f"evidence-{revision}.json", "document-download")
 
 
-def start(run_id, token):
-    response = request(token, "POST", f"/workflow/{run_id}/start", params={"cloud_authorized": "true"})
-    if payload(response, "Could not start the workflow") is not None:
-        st.session_state.processing = True
-        st.session_state.processing_clock = (run_id, time.monotonic())
+STAGE_NAMES = {
+    "intake": "Email intake",
+    "security": "Malware scanning",
+    "preprocessing": "Page analysis and preparation",
+    "extraction": "Text, table and visual extraction",
+    "reconstruction": "Evidence reconstruction",
+    "chunking": "Document chunking",
+    "storage": "Evidence storage",
+    "indexing": "Vector, lexical and graph indexing",
+    "planning": "Task planning",
+    "retrieval": "Evidence retrieval and reranking",
+    "reasoning": "Finding proposals",
+    "verification": "Verification and report publication",
+    "evaluation": "Independent evaluation",
+}
+CLOUD_DISCLOSURE = (
+    "By clicking the button, you authorize sending email content and selected evidence to Groq "
+    "for planning and analysis after the attachments pass malware scanning."
+)
+
+
+def show_progress(status):
+    current = status["stage"]
+    st.info(STAGE_NAMES.get(current) or STAGES.get(current, "Processing status unavailable"))
+    if status.get("detail"):
+        st.warning(status["detail"])
+    if status.get("recovery"):
+        st.caption("Recovery attempt. Existing checkpoints are reused when they pass validation.")
+    if "elapsed_ms" in status:
+        seconds = int(status["elapsed_ms"] / 1000)
+        st.caption(f"Elapsed {seconds // 60}m {seconds % 60:02d}s")
+    pages = status.get("pages", {}).values()
+    if pages:
+        total = sum(item["total"] for item in pages)
+        accounted = sum(item.get("accounted", 0) for item in pages)
+        extracted = sum(item.get("extracted", 0) for item in pages)
+        st.caption(f"PDF pages discovered: {total}. Accounted for: {accounted}. Extracted: {extracted}.")
+        if accounted:
+            blank, partial, failed = (sum(item.get(key, 0) for item in pages)
+                                      for key in ("blank", "partial", "failed"))
+            st.caption(f"Blank: {blank}. Partial: {partial}. Failed: {failed}.")
+    if status.get("extraction_jobs"):
+        st.caption(f"Extraction jobs saved to checkpoints: {status['extraction_jobs']}.")
+    if status.get("stages"):
+        labels = {"independent": "Evaluated separately", "pending": "Pending", "reused": "Receipt reused"}
+        st.dataframe([
+            {"Stage": label, "Status": labels.get(item["status"], item["status"].title()),
+             "Time": f"{item['duration_ms'] / 1000:.2f} s" if item["duration_ms"] is not None else "",
+             "Checkpoint hits": item["checkpoint_hits"]}
+            for name, label in STAGE_NAMES.items() if (item := status["stages"].get(name))
+        ], hide_index=True)
 
 
 @st.fragment(run_every="2s")
@@ -370,28 +420,20 @@ def progress(run_id, token):
             not token.hosted and time.time() >= st.session_state.get("access_until", 0)):
         st.rerun()
     try:
-        status = payload(request(token, "GET", f"/workflow/{run_id}/progress"), "Progress unavailable")
-        if status is None:
+        response = request(token, "GET", f"/workflow/{run_id}/progress")
+        status = payload(response, "Progress unavailable")
+        if not status:
             return
+        show_progress(status)
         if status["status"] == "running":
-            st.info(STAGES.get(status["stage"], "Processing"))
-            clock = st.session_state.get("processing_clock")
-            if clock and clock[0] == run_id:
-                elapsed = int(max(0, time.monotonic() - clock[1]))
-                st.caption(f"Elapsed since this session started processing · {elapsed // 60}m {elapsed % 60:02d}s")
-            else:
-                st.caption("Processing began outside this browser session. Start time is unavailable.")
             return
-        st.session_state.processing = False
-        st.session_state.workflow_notice = " · ".join(filter(None, (
-            STAGES.get(status["stage"], "Processing status unavailable"), status.get("detail"),
-        )))
+        st.session_state.workflow_status = status
         if status["status"] == "complete":
-            st.session_state.verdict = payload(request(token, "GET", f"/workflow/{run_id}"), "Verdict unavailable")
             st.session_state.active_review = run_id
+            st.session_state.next_page = "AI Analysis"
         st.rerun()
     except (httpx.HTTPError, ValueError):
-        st.error("The local API could not report progress.")
+        st.error("The API could not report progress.")
 
 
 def browser_access(settings, token):
@@ -494,72 +536,76 @@ def demo_activity(token):
 def process_email(token):
     st.header("Process Email")
     if token.demo_run:
-        st.info("Uploads and processing are available in the authenticated local workspace.")
+        st.info("Uploads and processing are available in the authenticated workspace.")
         return
-    receipt = st.session_state.get("receipt")
-    if receipt:
-        display_receipt(receipt)
-        if st.session_state.get("processing"):
-            progress(receipt["run_id"], token)
+    run_id = st.query_params.get("run")
+    status = st.session_state.get("workflow_status")
+    if run_id:
+        try:
+            if str(UUID(run_id)) != run_id:
+                raise ValueError
+        except ValueError:
+            del st.query_params["run"]
+            st.rerun()
+        if not status or status["run_id"] != run_id:
+            progress(run_id, token)
+            if st.button("Clear this run from the browser"):
+                del st.query_params["run"]
+                st.rerun()
             return
-        if st.session_state.get("verdict"):
-            st.success("The verdict is ready in AI Analysis.")
-            st.button("View the verdict", on_click=navigate, args=("AI Analysis",))
-        elif receipt["status"] == "accepted":
-            st.info(st.session_state.get("workflow_notice") or STAGES["scan_cleared"])
-            with st.form("resume_processing"):
-                resume_consent = st.checkbox("Allow Groq to process this email and selected evidence to finish the review.")
-                resume = st.form_submit_button("Resume processing")
-            if resume:
-                if resume_consent:
-                    start(receipt["run_id"], token)
-                    st.rerun()
-                else:
-                    st.warning("Confirm cloud processing before resuming.")
-        st.divider()
-    st.write("Upload the original email with its attachments. The review starts after you approve cloud processing.")
+        show_progress(status)
+        if status["status"] in {"failed", "interrupted", "idle", "held"}:
+            result = request(token, "GET", f"/intake/{run_id}")
+            if result.is_success:
+                receipt = result.json()
+                display_receipt(receipt)
+                if receipt["status"] == "accepted" and status["status"] != "held":
+                    st.caption(CLOUD_DISCLOSURE)
+                    if st.button("Resume processing"):
+                        started = request(token, "POST", f"/workflow/{run_id}/start",
+                                          params={"cloud_authorized": "true"})
+                        if payload(started, "Could not resume processing"):
+                            st.session_state.workflow_status = None
+                            st.rerun()
+        if st.button("Process another email"):
+            del st.query_params["run"]
+            st.session_state.workflow_status = None
+            st.rerun()
+        return
     with st.form("eml_intake", border=True):
         upload = st.file_uploader("Choose an EML file", type=["eml"])
-        consent = st.checkbox("Allow Groq to process this email and selected evidence.")
+        st.caption(CLOUD_DISCLOSURE)
         submitted = st.form_submit_button("Process Email", type="primary")
     if not submitted:
         return
-    if upload is None or not consent:
-        st.error("Choose an EML file and confirm cloud processing before continuing.")
+    if upload is None:
+        st.error("Choose an EML file.")
         return
-    st.session_state.verdict = None
-    st.session_state.receipt = None
-    st.session_state.workflow_notice = None
     upload.seek(0)
-    with st.spinner("Uploading the email and scanning attachments"):
+    with st.spinner("Uploading the original email"):
         try:
-            response = request(token, "POST", "/intake/eml",
-                               timeout=httpx.Timeout(1800, connect=5),
+            response = request(token, "POST", "/workflow/eml",
+                               params={"background": "true", "cloud_authorized": "true"},
+                               timeout=httpx.Timeout(180, connect=5),
                                headers={"Content-Type": "message/rfc822", "Content-Length": str(upload.size),
                                         "X-EML-Filename": quote(upload.name, safe="")},
                                content=iter(lambda: upload.read(64 * 1024), b""))
         except httpx.HTTPError:
-            st.error("No intake receipt was received. Check Document History before submitting the EML again.")
+            st.error("The upload result is unknown. Check Document History before submitting again.")
             return
-    try:
-        result = response.json()
-    except ValueError:
-        st.error(f"Intake returned HTTP {response.status_code} without a readable receipt. Check Document History.")
+    if response.status_code == 409:
+        st.warning("Another email is being processed. Check Document History before trying again.")
         return
-    if not isinstance(result, dict) or "run_id" not in result:
-        st.error(f"Intake failed (HTTP {response.status_code}).")
+    result = payload(response, "Could not queue the email")
+    if not result:
         return
-    st.session_state.receipt = result
-    if response.status_code == 201:
-        existing = request(token, "GET", f"/workflow/{result['run_id']}")
-        if existing.status_code == 404:
-            start(result["run_id"], token)
-        else:
-            st.session_state.verdict = payload(existing, "Saved verdict unavailable")
-    if st.session_state.get("verdict"):
-        st.session_state.active_review = result["run_id"]
-    if st.session_state.get("processing") or response.status_code != 201 or st.session_state.get("verdict"):
-        st.rerun()
+    if not isinstance(result.get("run_id"), str):
+        st.error("The API did not return a workflow identifier.")
+        return
+    st.session_state.workflow_status = None
+    st.session_state.active_review = None
+    st.query_params["run"] = result["run_id"]
+    st.rerun()
 
 
 def select_review(token, page):
@@ -643,11 +689,8 @@ def processing_history(token):
         if token.demo_run:
             return
         if st.button("Continue this review"):
-            state = payload(request(token, "GET", f"/workflow/{run_id}/progress"), "Progress unavailable")
-            st.session_state.receipt = receipt
-            st.session_state.verdict = None
-            st.session_state.processing = bool(state and state["status"] == "running")
-            st.session_state.workflow_notice = None
+            st.query_params["run"] = run_id
+            st.session_state.workflow_status = None
             st.session_state.next_page = "Process Email"
             st.rerun()
         return
@@ -659,8 +702,13 @@ def processing_history(token):
 
 def document_intelligence(token):
     st.header("AI Analysis")
-    run_id = select_review(token, "document")
+    ready = st.session_state.get("workflow_status")
+    run_id = (ready["run_id"] if ready and ready["status"] == "complete"
+              and ready["run_id"] == st.query_params.get("run") else select_review(token, "document"))
     if run_id and (verdict := read_saved_verdict(token, run_id)):
+        if ready and ready["run_id"] == run_id and ready["status"] == "complete":
+            with st.expander("Processing progress and timings"):
+                show_progress(ready)
         summary, evidence = st.tabs(("Business analysis", "Documents and original evidence"))
         with summary:
             display_verdict(verdict, token, run_id)
@@ -938,6 +986,8 @@ def main():
                 system_status(token)
         if "next_page" in st.session_state:
             navigate(st.session_state.pop("next_page"))
+        if "navigation" not in st.session_state and st.query_params.get("run") and not token.demo_run:
+            navigate("Process Email")
         page = st.sidebar.radio("Workspace", PAGES, key="navigation")
         if page == "Home":
             home(token)

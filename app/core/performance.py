@@ -17,6 +17,7 @@ STAGES = (
 )
 TRACE = ContextVar("performance_trace", default=None)
 CURRENT = ContextVar("performance_stage", default=0)
+LIVE = ContextVar("workflow_progress", default=None)
 
 
 def enabled():
@@ -24,10 +25,17 @@ def enabled():
 
 
 def record(metric, value=1, *, stage=None):
+    live = LIVE.get()
     trace = TRACE.get()
-    if trace is None or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    if live is None and trace is None:
+        return
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         return
     number = CURRENT.get() if stage is None else stage
+    if live is not None:
+        live.metric(number, metric, value)
+    if trace is None:
+        return
     # 00 is shared infrastructure outside a specific stage. It is never attributed to a stage.
     data = trace["stages"][f"{number:02d}"]["metrics"].setdefault(metric, {"count": 0, "sum": 0, "max": 0})
     data["count"] += 1
@@ -57,8 +65,27 @@ def measured(stage, metric):
     def decorate(function):
         @wraps(function)
         def call(*args, **kwargs):
-            with span(stage, metric):
-                return function(*args, **kwargs)
+            live = LIVE.get()
+            visible = live is not None and stage and metric in {
+                "stage", "graph_projection", "plan_lookup", "verify_finding", "commit_verdict",
+            }
+            if not visible:
+                with span(stage, metric):
+                    return function(*args, **kwargs)
+            token = CURRENT.set(stage)
+            started = perf_counter()
+            failed = True
+            try:
+                live.enter(stage)
+                with span(stage, metric):
+                    result = function(*args, **kwargs)
+                if stage in {3, 4}:
+                    live.pages(result)
+                failed = False
+                return result
+            finally:
+                CURRENT.reset(token)
+                live.leave(stage, (perf_counter() - started) * 1000, failed)
         return call
     return decorate
 

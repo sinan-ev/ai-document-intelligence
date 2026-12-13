@@ -124,7 +124,7 @@ Open **Claim evidence** below a finding for a cited original PDF page. Calculati
 
 See [frontend deployment](frontend/DEPLOYMENT.md) for Community Cloud configuration, hosted authorization gates, and the follow-up integration contract. The sidebar API status check is also available directly at [FastAPI health](http://127.0.0.1:8000/health).
 
-Use **Process Email** only for an authorized new EML. Streamlit may stage a selected file locally. FastAPI intake starts only when you click **Process Email** with the consent checkbox selected. A new Groq call may consume quota or incur charges. If the API restarts, reopen the saved review from **Document History** and resume only when needed. Committed verdicts are read back from PostgreSQL. A preview renders a bounded PNG from the verified original PDF and outlines the selected citation box. Page and document JSON retain raw evidence and limitations.
+Use **Process Email** only for an authorized new EML. Streamlit may stage a selected file locally. The disclosure beside **Process Email** explains that clicking the button authorizes sending email content and selected evidence to Groq after malware clearance. A new Groq call may consume quota or incur charges. Progress follows backend stage events and measured counts. Refresh the run URL to reconnect. After a worker interruption, resume from the progress screen using the existing scan-cleared receipt. The committed report opens automatically. Independent evaluation runs separately. Committed verdicts are read back from PostgreSQL. A preview renders a bounded PNG from the verified original PDF and outlines the selected citation box. Page and document JSON retain raw evidence and limitations.
 
 ## Authorized EML intake
 

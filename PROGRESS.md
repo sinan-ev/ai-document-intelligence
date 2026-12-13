@@ -706,3 +706,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_app.ps1 -SkipDocker -Re
 ```
 
 Open http://127.0.0.1:8501. Live dashboard testing under the restricted account requires the operator's Windows session. Phase 12 remains paused.
+
+### Single-action frontend review
+
+Process Email queues the original EML and supplies server-side cloud authorization through the action disclosed beside the button. The API gates document work on the preserved scan receipt. The browser polls authenticated, atomically saved operational progress for the run in its URL and opens the committed report after success. Independent evaluation stays outside live processing. A stopped run can resume against existing validated checkpoints through an explicit resume action.
+
+Focused synthetic controls covered original-byte upload, held scans, duplicate active jobs, browser refresh, persisted failure and restart state, and automatic report display. The restricted runtime startup preflight passed. Manual testing and explicit approval are pending before Phase 12.

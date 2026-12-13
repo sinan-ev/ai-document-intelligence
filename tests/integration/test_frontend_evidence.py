@@ -1,11 +1,13 @@
 """Focused UI/API tests. The opt-in replay only reads an existing synthetic run."""
 
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import time
 from types import SimpleNamespace
+from threading import Event
 from uuid import UUID
 
 import httpx
@@ -16,8 +18,11 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from app.api.intake import intake_router
+from app.api.workflow_progress import WorkflowProgress
 from app.core.browser_access import approve
 from app.core.config import load_settings
+from app.core.exceptions import StorageError
+from app.core.performance import measured, record
 from app.ingestion.service import IntakeService
 from app.main import create_app
 from app.schemas.intake import ScanResult, ScanVerdict
@@ -183,22 +188,30 @@ def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings, mo
     upload.name, upload.size = FIXTURE.name, len(original)
     run_id = "00000000-0000-4000-8000-000000000001"
     seen = []
+    complete = False
 
     def respond(request):
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         seen.append((request.method, request.url.path))
         if request.url.path == "/intake/history":
             return httpx.Response(200, json={"items": [], "more": False})
-        if request.url.path == "/intake/eml":
+        if request.url.path == "/workflow/eml":
             assert request.read() == original
             assert request.headers["Content-Type"] == "message/rfc822"
-            return httpx.Response(201, json={"run_id": run_id, "status": "accepted", "attachments": []})
-        if request.method == "GET" and request.url.path == f"/workflow/{run_id}":
-            return httpx.Response(404)
-        if request.method == "POST":
-            assert request.url.params["cloud_authorized"] == "true"
-            return httpx.Response(202, json={"status": "running"})
-        return httpx.Response(200, json={"status": "running", "stage": "calculating_and_verifying"})
+            assert dict(request.url.params) == {"cloud_authorized": "true", "background": "true"}
+            return httpx.Response(202, json={"run_id": run_id, "status": "running"})
+        if request.url.path == f"/workflow/{run_id}":
+            return httpx.Response(200, json={
+                "verdict_id": "synthetic", "objective": "Synthetic report", "status": "completed",
+                "findings": [], "limitations": [], "instructions": [], "documents": [],
+                "planning_uncertainties": [], "ai_audit": [],
+            })
+        assert request.url.path == f"/workflow/{run_id}/progress"
+        if complete:
+            return httpx.Response(200, json={"run_id": run_id, "status": "complete", "stage": "verdict_committed"})
+        return httpx.Response(200, json={"run_id": run_id, "status": "running", "stage": "verification",
+                                         "elapsed_ms": 2450, "pages": {"doc": {"total": 2, "accounted": 2,
+                                                                                 "extracted": 2}}})
 
     client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
@@ -228,14 +241,25 @@ def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings, mo
     seen.clear()
     ui.sidebar.radio[0].set_value("Process Email").run()
     assert seen == []
-    next(item for item in ui.button if item.label == "Process Email").click().run()
-    assert seen == [] and any("confirm cloud processing" in item.value for item in ui.error)
-    ui.checkbox[0].check()
+    assert not ui.checkbox
+    assert any("authorize sending email content" in item.value for item in ui.caption)
     next(item for item in ui.button if item.label == "Process Email").click().run()
     assert not ui.exception and not ui.error
-    assert seen[:3] == [("POST", "/intake/eml"), ("GET", f"/workflow/{run_id}"),
-                        ("POST", f"/workflow/{run_id}/start")]
-    assert any(item.value == "Calculating and verifying findings" for item in ui.info)
+    assert seen == [("POST", "/workflow/eml"), ("GET", f"/workflow/{run_id}/progress")]
+    assert any(item.value == "Verification and report publication" for item in ui.info)
+    assert any("PDF pages discovered: 2" in item.value for item in ui.caption)
+    if mode == "trusted":
+        seen.clear()
+        refreshed = AppTest.from_file(FRONTEND)
+        refreshed.query_params["run"] = run_id
+        refreshed.run()
+        assert not refreshed.exception and not refreshed.error
+        assert seen == [("GET", f"/workflow/{run_id}/progress")]
+        complete = True
+        refreshed.run()
+        assert not refreshed.exception and not refreshed.error
+        assert refreshed.sidebar.radio[0].value == "AI Analysis"
+        assert any(item.value == "Business verdict" for item in refreshed.subheader)
 
 
 def test_upload_and_background_progress_are_authorized(settings, clear_scanner, monkeypatch):
@@ -273,6 +297,73 @@ def test_upload_and_background_progress_are_authorized(settings, clear_scanner, 
         assert client.get(url + "/progress").json()["stage"] == "verdict_committed"
 
 
+def test_single_action_progress_persists_and_recovers_without_duplicate_jobs(settings, clear_scanner, monkeypatch):
+    service = IntakeService(settings, clear_scanner)
+
+    def application():
+        api = FastAPI()
+        api.include_router(intake_router(settings, service))
+        return api
+
+    entered, released = Event(), Event()
+    calls = []
+    monkeypatch.setattr("app.storage.postgres.open_engine", lambda _: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr("app.generation.workflow.read_verdict", lambda *args, **kwargs: None)
+
+    @measured(4, "stage")
+    def extract(receipt):
+        record("extraction_checkpoint_jobs_saved", 2)
+        entered.set()
+        assert released.wait(10)
+        if len(calls) == 1:
+            raise StorageError("synthetic worker failure")
+        record("checkpoint_hits")
+        return SimpleNamespace(document_id=receipt.attachments[0].attachment_id,
+                               page_count=2, pages=[SimpleNamespace(status="extracted")] * 2)
+
+    def workflow(engine, configuration, receipt, *, cloud_authorized, progress):
+        assert cloud_authorized and receipt.attachments[0].scan.verdict == ScanVerdict.CLEAN
+        calls.append(receipt.run_id)
+        extract(receipt)
+        return {"status": "completed"}
+
+    monkeypatch.setattr("app.generation.workflow.execute_workflow", workflow)
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "message/rfc822",
+               "X-EML-Filename": FIXTURE.name}
+    url = "/workflow/eml?background=true"
+    original = FIXTURE.read_bytes()
+    with TestClient(application(), headers=headers) as client, ThreadPoolExecutor() as pool:
+        assert client.post(url, content=original).status_code == 403
+        pending = pool.submit(client.post, url + "&cloud_authorized=true", content=original)
+        try:
+            assert entered.wait(10)
+            run = calls[0]
+            route = f"/workflow/{run}/progress"
+            state = client.get(route).json()
+            assert state["stage"] == "extraction" and state["extraction_jobs"] == 2
+            assert state["stages"]["intake"]["status"] == state["stages"]["security"]["status"] == "complete"
+            assert state["stages"]["evaluation"]["status"] == "independent"
+            assert client.get(route, headers={"Authorization": ""}).status_code == 401
+            assert client.post(url + "&cloud_authorized=true", content=original).status_code == 202
+            assert client.post(url + "&cloud_authorized=true", content=original + b"\r\n").status_code == 409
+            assert calls == [run]
+        finally:
+            released.set()
+        assert pending.result(10).status_code == 202
+    with TestClient(application(), headers=headers) as fresh:
+        failure = fresh.get(route).json()
+        assert failure["status"] == failure["stages"]["extraction"]["status"] == "failed"
+        crashed = WorkflowProgress(settings.processed_dir, run, recovery=True)
+        crashed.enter(4)
+        interrupted = fresh.get(route).json()
+        assert interrupted["status"] == interrupted["stages"]["extraction"]["status"] == "interrupted"
+        assert fresh.post(f"/workflow/{run}/start?cloud_authorized=true").status_code == 202
+        recovered = fresh.get(route).json()
+        assert recovered["status"] == "complete" and recovered["recovery"]
+        assert recovered["stages"]["extraction"]["checkpoint_hits"] == 1
+        assert recovered["pages"][str(service.status(run).attachments[0].attachment_id)]["extracted"] == 2
+
+
 def test_held_intake_cannot_start_or_expose_document(settings):
     scanner = SimpleNamespace(scan=lambda *args: ScanResult(verdict=ScanVerdict.UNVERIFIED))
     api = FastAPI()
@@ -287,6 +378,12 @@ def test_held_intake_cannot_start_or_expose_document(settings):
         root = f"/workflow/{held['run_id']}"
         doc = f"{root}/documents/{held['attachments'][0]['attachment_id']}/{'0' * 64}"
         assert client.post(root + "/start", params={"cloud_authorized": "true"}).status_code == 423
+        queued = client.post("/workflow/eml?background=true&cloud_authorized=true",
+                             content=FIXTURE.read_bytes(), headers={
+                                 "Content-Type": "message/rfc822", "X-EML-Filename": FIXTURE.name,
+                             })
+        assert queued.status_code == 202
+        assert client.get(root + "/progress").json()["status"] == "held"
         assert client.get(doc, params={"view": "preview", "page": 1}).status_code == 423
         assert client.get(doc, params={"view": "export"}).status_code == 423
 

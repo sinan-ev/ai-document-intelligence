@@ -2,11 +2,14 @@
 
 import asyncio
 import secrets
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
 from subprocess import TimeoutExpired
 from tempfile import TemporaryFile
 from threading import Lock
 from urllib.parse import unquote
-from uuid import UUID
+from uuid import NAMESPACE_OID, UUID, uuid5
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request
@@ -15,8 +18,10 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
+from app.api.workflow_progress import WorkflowProgress, read_progress
 from app.core.config import Settings
 from app.core.exceptions import ExtractionError, PipelineError, SecurityError, StorageError
+from app.core.performance import LIVE
 from app.extraction.service import PdfExtractionService
 from app.generation.follow_up import FollowUpNotFound, FollowUpRequest, answer_follow_up
 from app.ingestion.eml import InvalidEmail, valid_filename
@@ -221,46 +226,116 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
             raise HTTPException(423, "Intake is held. Document processing was blocked.")
         return receipt
 
+    def saved_progress(run_id):
+        try:
+            return read_progress(settings.processed_dir, run_id)
+        except (OSError, StorageError, ValueError):
+            raise HTTPException(503, "Saved progress is unavailable.") from None
+
+    def reserve_job(run_id, *, recovery):
+        with job_lock:
+            if job.get("run_id"):
+                if job["run_id"] != run_id:
+                    raise HTTPException(409, "Another document is being processed.")
+                return None
+            try:
+                previous = saved_progress(run_id)
+                tracker = WorkflowProgress(
+                    settings.processed_dir, run_id,
+                    recovery=recovery or bool(previous and previous["status"] != "complete"),
+                )
+            except (OSError, StorageError):
+                raise HTTPException(503, "Workflow progress storage is unavailable.") from None
+            job["run_id"] = run_id
+            return tracker
+
+    @contextmanager
+    def claim_synchronous_job(run_id):
+        with job_lock:
+            if job.get("run_id"):
+                raise HTTPException(409, "Another workflow is active.")
+            job["run_id"] = run_id
+        try:
+            yield
+        finally:
+            with job_lock:
+                job.clear()
+
+    def run_job(tracker, run_id, *, receipt=None, source=None, filename=None):
+        token = LIVE.set(tracker)
+        status, stage, detail = "failed", "workflow_interrupted", "Processing stopped. Committed checkpoints are retained."
+        try:
+            if source is not None:
+                receipt = service.ingest(source, filename)
+                if receipt.run_id != run_id:
+                    raise SecurityError("Intake identity mismatch")
+            if receipt.status != IntakeStatus.ACCEPTED:
+                status, stage, detail = "held", "intake_blocked", "The email did not pass intake and scan admission."
+                if tracker.data["stages"]["security"]["status"] == "complete":
+                    tracker.data["stages"]["security"]["status"] = "blocked"
+                return
+            if tracker.data["stages"]["intake"]["status"] == "pending":
+                tracker.data["stages"]["intake"]["status"] = "reused"
+            if tracker.data["stages"]["security"]["status"] == "pending":
+                tracker.data["stages"]["security"]["status"] = "reused"
+            if source is not None:
+                try:
+                    verdict_operation(run_id, receipt)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                else:
+                    status, stage, detail = "complete", "verdict_committed", None
+                    return
+            verdict_operation(run_id, receipt, run=True, cloud_authorized=True, progress=tracker.activity)
+            status, stage, detail = "complete", "verdict_committed", None
+        except HTTPException as exc:
+            detail = exc.detail
+        except (InvalidEmail, PipelineError, OSError, ValueError):
+            pass
+        finally:
+            LIVE.reset(token)
+            try:
+                tracker.finish(status, stage, detail)
+            finally:
+                try:
+                    if source is not None:
+                        source.close()
+                finally:
+                    with job_lock:
+                        job.clear()
+
     @router.post("/workflow/{run_id:uuid}/start", status_code=202)
     def start_workflow(run_id: UUID, request: Request, tasks: BackgroundTasks, cloud_authorized: bool = False):
         authorize(request)
         if not cloud_authorized:
             raise HTTPException(403, "External reasoning requires authorization for this intake.")
         receipt = require_intake(run_id)
-        with job_lock:
-            if job.get("status") == "running":
-                if job["run_id"] != run_id:
-                    raise HTTPException(409, "Another document is being processed.")
-                return dict(job)
-            job.update(run_id=run_id, status="running", stage="queued", detail=None)
-
-        def run():
-            def progress(stage):
-                with job_lock:
-                    job["stage"] = stage
-
-            succeeded = False
-            detail = None
-            try:
-                verdict_operation(run_id, receipt, run=True, cloud_authorized=True, progress=progress)
-                succeeded = True
-            except HTTPException as exc:
-                detail = exc.detail
-            finally:
-                with job_lock:
-                    job.update(status="complete" if succeeded else "failed",
-                               stage="verdict_committed" if succeeded else "workflow_interrupted", detail=detail)
-
-        tasks.add_task(run)
+        tracker = reserve_job(run_id, recovery=True)
+        if tracker is not None:
+            tasks.add_task(run_job, tracker, run_id, receipt=receipt)
         return {"run_id": run_id, "status": "running", "stage": "queued"}
 
     @router.get("/workflow/{run_id:uuid}/progress")
-    def workflow_progress(run_id: UUID, request: Request):
+    def workflow_progress(run_id: UUID, request: Request, response: Response):
         authorize(request)
-        receipt = require_intake(run_id)
+        response.headers["Cache-Control"] = "no-store"
         with job_lock:
-            if job.get("run_id") == run_id:
-                return dict(job)
+            state = saved_progress(run_id)
+            if state:
+                if state["status"] == "running":
+                    if job.get("run_id") == run_id:
+                        start = datetime.fromisoformat(state["started_at"])
+                        state["elapsed_ms"] = max(state["elapsed_ms"], round(
+                            (datetime.now(timezone.utc) - start).total_seconds() * 1000))
+                    else:
+                        state.update(status="interrupted", stage="workflow_interrupted",
+                                     detail="The worker stopped. Committed checkpoints are retained.")
+                        for item in state["stages"].values():
+                            if item["status"] == "running":
+                                item["status"] = "interrupted"
+                return state
+        receipt = require_intake(run_id)
         try:
             verdict_operation(run_id, receipt)
         except HTTPException as exc:
@@ -392,14 +467,16 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         authorize(request)
         if not cloud_authorized:
             raise HTTPException(403, "External reasoning requires authorization for this intake.")
-        return verdict_operation(run_id, service.status(run_id), run=True, cloud_authorized=True)
+        with claim_synchronous_job(run_id):
+            return verdict_operation(run_id, service.status(run_id), run=True, cloud_authorized=True)
 
     @router.post("/workflow/eml", status_code=201)
     @router.post(
         "/intake/eml", status_code=201, response_model=IntakeReceipt,
         responses={422: {"description": "Invalid EML"}, 423: {"description": "Held in quarantine"}},
     )
-    async def receive_eml(request: Request, cloud_authorized: bool = False) -> JSONResponse:
+    async def receive_eml(request: Request, tasks: BackgroundTasks, cloud_authorized: bool = False,
+                          background: bool = False) -> JSONResponse:
         authorize(request)
         workflow = request.url.path == "/workflow/eml"
         if workflow and not cloud_authorized:
@@ -426,20 +503,34 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
                 await workers.acquire()
         except TimeoutError:
             raise HTTPException(503, "Intake is busy.") from None
+        source = None
+        handed_off = False
         try:
             received = 0
-            with TemporaryFile(mode="w+b", dir=service.quarantine_root()) as source:
-                async with asyncio.timeout(settings.request_timeout_seconds):
-                    async for block in request.stream():
-                        received += len(block)
-                        if received > settings.max_email_bytes:
-                            raise HTTPException(413, "EML size limit exceeded.")
-                        if source.write(block) != len(block):
-                            raise StorageError("Upload write was incomplete")
-                if declared is not None and int(declared) != received:
-                    raise HTTPException(400, "Content length does not match received bytes.")
-                source.seek(0)
-                receipt = await run_in_threadpool(service.ingest, source, filename)
+            digest = sha256() if workflow and background else None
+            source = TemporaryFile(mode="w+b", dir=service.quarantine_root())
+            async with asyncio.timeout(settings.request_timeout_seconds):
+                async for block in request.stream():
+                    received += len(block)
+                    if received > settings.max_email_bytes:
+                        raise HTTPException(413, "EML size limit exceeded.")
+                    if source.write(block) != len(block):
+                        raise StorageError("Upload write was incomplete")
+                    if digest is not None:
+                        digest.update(block)
+            if declared is not None and int(declared) != received:
+                raise HTTPException(400, "Content length does not match received bytes.")
+            source.seek(0)
+            if digest is not None:
+                run_id = uuid5(NAMESPACE_OID, "eml:" + digest.hexdigest())
+                tracker = reserve_job(run_id, recovery=False)
+                if tracker is not None:
+                    tasks.add_task(run_job, tracker, run_id, source=source, filename=filename)
+                    handed_off = True
+                return JSONResponse(status_code=202, content={
+                    "run_id": str(run_id), "status": "running", "stage": "queued",
+                })
+            receipt = await run_in_threadpool(service.ingest, source, filename)
         except TimeoutError:
             raise HTTPException(408, "EML upload timed out.") from None
         except ClientDisconnect:
@@ -450,6 +541,8 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         except (OSError, StorageError):
             raise HTTPException(503, "Intake storage is unavailable.") from None
         finally:
+            if source is not None and not handed_off:
+                source.close()
             workers.release()
         status_code = {
             IntakeStatus.ACCEPTED: 201, IntakeStatus.REJECTED: 422, IntakeStatus.HELD: 423,
@@ -457,8 +550,9 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         content = receipt.model_dump(mode="json")
         if workflow and receipt.status == IntakeStatus.ACCEPTED:
             try:
-                verdict = await run_in_threadpool(
-                    verdict_operation, receipt.run_id, receipt, run=True, cloud_authorized=True)
+                with claim_synchronous_job(receipt.run_id):
+                    verdict = await run_in_threadpool(
+                        verdict_operation, receipt.run_id, receipt, run=True, cloud_authorized=True)
             except HTTPException as exc:
                 return JSONResponse(status_code=exc.status_code, content={"intake": content, "detail": exc.detail})
             content = {"intake": content, "verdict": verdict}
