@@ -214,10 +214,10 @@ def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings, mo
         origin = {"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"}
         monkeypatch.setattr(st, "context", SimpleNamespace(headers=origin, ip_address=None, is_embedded=False))
         monkeypatch.setattr("app.core.config.load_settings", lambda: settings)
-        monkeypatch.setattr("frontend.access.is_restricted_windows_runtime", lambda: False)
+        origin["X-Forwarded-For"] = "127.0.0.1"
         denied = AppTest.from_file(FRONTEND).run()
         assert not denied.sidebar.radio and not seen
-        monkeypatch.setattr("frontend.access.is_restricted_windows_runtime", lambda: True)
+        del origin["X-Forwarded-For"]
         origin["Origin"] = "http://untrusted.example"
         denied = AppTest.from_file(FRONTEND).run()
         assert not denied.sidebar.radio and not seen

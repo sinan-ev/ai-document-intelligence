@@ -51,7 +51,7 @@ Or launch Docker services (`postgres`, `clamav`, `neo4j`), FastAPI, and Streamli
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\start_app.ps1
 ```
-Pass `-DryRun` to inspect commands without starting processes, `-SkipDocker` if containers are already managed by another user session, `-SkipGraph` to omit Neo4j, or `-FrontendMode trusted` when running under the restricted Windows runtime account (`*\DocIntelRuntime`). Local development overrides can be passed via `-DataDir D:\DocIntelRuntimeData -PostgresPort 15432 -ClamavTimeoutSeconds 420 -PaddleVlEnabled true`.
+Pass `-DryRun` to inspect commands without starting processes, `-SkipDocker` if containers are already managed by another user session, `-SkipGraph` to omit Neo4j, or `-FrontendMode trusted` for direct local dashboard access. Local development overrides can be passed via `-DataDir D:\DocIntelRuntimeData -PostgresPort 15432 -ClamavTimeoutSeconds 420 -PaddleVlEnabled true`.
 
 3. **Verify service health**:
 - FastAPI: `GET http://127.0.0.1:8000/health` returns `{"status":"ok","scope":"application"}` (allow ~7–10 s for cold module import).
@@ -66,7 +66,7 @@ Example local assessment-laptop overrides (set in shell or `.env` as appropriate
 - `POSTGRES_PORT=15432`
 - `CLAMAV_TIMEOUT_SECONDS=420`
 - `PADDLE_VL_ENABLED=true`
-- `DOCINTEL_FRONTEND_MODE=trusted` (requires direct loopback access under `SINAN\DocIntelRuntime` and matching `Host`/`Origin` headers)
+- `DOCINTEL_FRONTEND_MODE=trusted` (requires direct loopback access and matching `Host`/`Origin` headers)
 
 ## Local Windows setup
 
@@ -116,7 +116,7 @@ See the [performance benchmark procedure](scripts/PERFORMANCE_BENCHMARK.md) for 
 
 For a read-only local demo, set `DOCINTEL_FRONTEND_MODE=demo`, `DOCINTEL_DEMO_RUN_ID` and `DOCINTEL_DEMO_EMAIL_SHA256` in the Streamlit terminal before running the same command. Use the run ID and original EML hash from the approved saved synthetic intake receipt. Open the exact loopback URL above. The demo opens Home directly and only permits authenticated reads for that review. Use the authenticated `local` mode for uploads, resume and Ask AI. Do not put the demo behind a proxy or expose its port.
 
-For an interactive walkthrough on the trusted assessment laptop, set `$env:DOCINTEL_FRONTEND_MODE = 'trusted'` before the Streamlit launch under `SINAN\DocIntelRuntime`. Open exactly `http://127.0.0.1:8501`. This mode skips the terminal approval screen and gives the direct local browser the authorized workspace. It requires matching loopback Host and Origin headers, CORS and XSRF protection, and rejects forwarding headers and non-loopback connections. Keep the listener off proxies and tunnels. Upload and Ask AI still require explicit cloud consent, and attachments still go through the API scanner.
+For an interactive local walkthrough, use `-FrontendMode trusted` with the startup helper. Open exactly `http://127.0.0.1:8501`. This mode skips the terminal approval screen and gives the direct local browser the authorized workspace. It requires matching loopback Host and Origin headers, CORS and XSRF protection, and rejects forwarding headers and non-loopback connections. Keep the listener off proxies and tunnels. Upload and Ask AI still require explicit cloud consent, and attachments still go through the API scanner.
 
 Choose **Document History** and select a saved synthetic review. Search the displayed history page by email subject, attachment filename, status or run ID. Open **AI Analysis** for the verdict, extracted evidence and original source previews. Viewing saved evidence requires neither an upload nor cloud consent. **Evaluation** shows measured execution evidence and labels unmeasured values. Independent accuracy and regression results remain offline. **Ask AI** accepts follow-up questions about a selected indexed attachment after explicit Groq consent. It uses the committed revision and preserves the original verdict.
 
@@ -274,7 +274,7 @@ PostgreSQL with pgvector is the default service. ClamAV with FreshClam uses the 
 ## Security controls and known limitations
 
 - **Fail-closed malware gate**: ClamAV/FreshClam scans all decoded MIME attachments and nested messages before parsing or rendering. Unsafe, encrypted, limit-exceeded, or unscannable inputs are held in quarantine without downstream access.
-- **Access & isolation**: Bearer token authentication is required on all intake, workflow, evidence, and Ask AI endpoints (`INTAKE_API_KEY`). `DOCINTEL_FRONTEND_MODE=trusted` is restricted to direct loopback access under `SINAN\DocIntelRuntime`; `hosted` mode requires OIDC and run-owner authorization; `demo` mode is strictly read-only for one explicitly configured synthetic run. Email/PDF content and model outputs are treated as untrusted data.
+- **Access & isolation**: Bearer token authentication is required on all intake, workflow, evidence, and Ask AI endpoints (`INTAKE_API_KEY`). `DOCINTEL_FRONTEND_MODE=trusted` is restricted to direct loopback access; `hosted` mode requires OIDC and run-owner authorization; `demo` mode is strictly read-only for one explicitly configured synthetic run. Email/PDF content and model outputs are treated as untrusted data.
 - **Confidentiality & evaluation isolation**: `.env`, `assessment/`, `tests/references/`, `.venv*`, `.cache/`, `data/`, and `logs/` are excluded from Git and Docker build contexts. Independent reference material must never enter runtime inputs or external AI requests.
 - **Known limitations**:
   - Full financial assessment accuracy has **not** been independently established or claimed. The registered financial EML completed malware-scanned intake (HTTP 201, verified hashes); downstream revision and verdict creation remain pending separate authorization and an independently frozen grading population.

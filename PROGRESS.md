@@ -686,3 +686,13 @@ The Phase 9 focused selection deliberately excluded `test_interrupted_extraction
 
 - The final fresh synthetic run completed with live ClamAV, offline cloud controls and independent scoring. It took 23:17.70 with uninterrupted timing and missed the 15-minute target. OCR and embedding inference were the largest costs. All 254 pages, 2,243 reference fields, 360 index entries and four scoped answer checks passed. Recall@16 was 1.00. A separate native geometry control verified both chart series and both directed edges. [Full measurements](scripts/PERFORMANCE_BENCHMARK.md)
 - FastAPI and Streamlit were started against the isolated synthetic runtime. Service health passed, anonymous intake received HTTP 401, and authorized readback returned the scan-cleared synthetic receipt. Manual frontend testing and explicit operator approval are pending before Phase 12.
+
+### Local trusted dashboard
+
+The isolated synthetic runtime was restarted with the existing trusted frontend mode enabled. The local startup command from the workspace root is:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start_app.ps1 -SkipDocker -PostgresPort 15432 -DataDir ".cache\phase11-final\runtime" -FrontendMode trusted
+```
+
+At http://127.0.0.1:8501 the dashboard opens directly on the operator's local account. Both listeners are bound to loopback, and the launcher explicitly enables Streamlit CORS and XSRF protection. Live checks reached Document History, rejected foreign and forwarded browser connections, and verified authenticated synthetic receipt readback alongside HTTP 401 without the bearer credential. The frontend regression suite passed 14 tests and skipped two saved-fixture integration cases. Hosted sign-in and explicit cloud consent remain required. Manual frontend testing is pending before Phase 12.

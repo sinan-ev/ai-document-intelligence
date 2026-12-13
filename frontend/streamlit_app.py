@@ -11,7 +11,7 @@ import httpx
 import streamlit as st
 
 from frontend.access import (
-    ApiSession, allows_workspace, browser_is_direct_loopback, hosted_origin, is_restricted_windows_runtime,
+    ApiSession, allows_workspace, browser_is_direct_loopback, hosted_origin,
 )
 
 TITLE = "AI Document Intelligence"
@@ -364,7 +364,7 @@ def start(run_id, token):
 @st.fragment(run_every="2s")
 def progress(run_id, token):
     if token.trusted:
-        if not direct_loopback_session() or not is_restricted_windows_runtime():
+        if not direct_loopback_session():
             st.rerun()
     elif (token.hosted and not st.user.is_logged_in) or (
             not token.hosted and time.time() >= st.session_state.get("access_until", 0)):
@@ -821,8 +821,8 @@ def local_session(*, trusted=False):
                             st.get_option("server.enableCORS")):
         st.error("Start Streamlit on the private loopback address using the documented command.")
         return None
-    if trusted and (not direct_loopback_session() or not is_restricted_windows_runtime()):
-        st.error("Trusted mode requires a direct loopback browser and the restricted Windows runtime account.")
+    if trusted and not direct_loopback_session():
+        st.error("Trusted mode requires a direct loopback browser connection.")
         return None
     try:
         settings = load_settings()

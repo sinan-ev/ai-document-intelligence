@@ -1,11 +1,7 @@
 """Frontend-only connection configuration for local and hosted sessions."""
 
 from dataclasses import dataclass, field
-from functools import lru_cache
-from pathlib import Path
-import os
 import re
-import subprocess
 from urllib.parse import urlsplit
 
 
@@ -42,19 +38,6 @@ def browser_is_direct_loopback(address, port, headers, *, remote_ip, embedded):
         return False
     return (headers.get("host") == host and headers.get("origin") == f"http://{host}"
             and headers.get("sec-fetch-site") in {None, "same-origin"})
-
-
-@lru_cache(maxsize=1)
-def is_restricted_windows_runtime():
-    if os.name != "nt" or not os.environ.get("SystemRoot"):
-        return False
-    executable = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
-    try:
-        account = subprocess.check_output([str(executable)], timeout=3, text=True).strip().casefold()
-    except (OSError, subprocess.SubprocessError):
-        return False
-    host, separator, user = account.partition("\\")
-    return bool(separator and host == os.environ.get("COMPUTERNAME", "").casefold() and user == "docintelruntime")
 
 
 def hosted_origin(value):

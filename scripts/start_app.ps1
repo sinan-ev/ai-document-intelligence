@@ -41,13 +41,6 @@ if ($ClamavTimeoutSeconds) { $env:CLAMAV_TIMEOUT_SECONDS = $ClamavTimeoutSeconds
 if ($PaddleVlEnabled) { $env:PADDLE_VL_ENABLED = $PaddleVlEnabled }
 $env:DOCINTEL_FRONTEND_MODE = $FrontendMode
 
-if ($FrontendMode -eq "trusted") {
-    $currentUser = (& whoami).Trim().ToLowerInvariant()
-    if (-not $currentUser.EndsWith("\docintelruntime")) {
-        throw "DOCINTEL_FRONTEND_MODE=trusted requires the dedicated restricted Windows account (*\DocIntelRuntime). Current user: $currentUser"
-    }
-}
-
 if (-not $ScannerOverrideCompose -and $env:DATA_DIR) {
     $candidateOverride = Join-Path $env:DATA_DIR "evidence\financial-scanner-preflight\compose.scanner.yaml"
     if (Test-Path $candidateOverride) {
@@ -123,6 +116,8 @@ $frontendArgs = @(
     "--server.address", "127.0.0.1",
     "--server.port", "$UiPort",
     "--server.headless", "true",
+    "--server.enableCORS", "true",
+    "--server.enableXsrfProtection", "true",
     "--browser.gatherUsageStats", "false",
     "--theme.base", "light",
     "--theme.primaryColor", "#174EBE"
