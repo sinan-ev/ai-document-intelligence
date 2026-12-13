@@ -42,7 +42,8 @@ def model_fingerprint(tool: str, cache_dir: Path, worker_env: Path | None = None
             except FileNotFoundError:
                 digest.update(b"missing")
 
-    include(Path(__file__).parent, ("pdf_worker.py", "pdf_adapters.py", "image_geometry.py", "native_geometry.py", "visual_vl.py"))
+    include(Path(__file__).parent, ("pdf_worker.py", "pdf_adapters.py", "image_geometry.py", "native_geometry.py",
+                                  "ruled_table.py", "visual_vl.py"))
     if worker_env is not None:
         include(worker_env, ("pyvenv.cfg",))
         packages = (worker_env / "Lib/site-packages" if (worker_env / "Lib").is_dir()

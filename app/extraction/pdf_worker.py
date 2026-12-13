@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from collections import deque
 from contextlib import ExitStack
 from hashlib import sha256
 from importlib.metadata import version
@@ -18,11 +19,34 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.extraction import pdf_adapters as adapters
+from app.schemas.extracted_pdf import InferenceDiagnostic, InferenceSite
 
 MAX_REQUEST_BYTES = 32 * 1024**2
 DEFAULT_MIN_AVAILABLE_RAM_BYTES = 768 * 1024**2
 DEFAULT_MAX_WORKER_RSS_BYTES = 2800 * 1024**2
 OUTPUT_PATTERN = re.compile(r"^worker-result(?:-\d+)?\.json$")
+TABLE_TOOLS = {"PP-StructureV3", "Docling"}
+DIAGNOSTIC_FIELDS = {"res", "table_res_list", "cell_box_list", "pred_html", "parsing_res_list", "block_label",
+                     "block_order", "overall_ocr_res", "rec_texts", "rec_polys", "rec_scores"}
+
+
+def inference_diagnostic(exc, phase):
+    sites = deque(maxlen=4)
+    trace = exc.__traceback__
+    while trace:
+        module = trace.tb_frame.f_globals.get("__name__", "")
+        component = {"__main__": "worker", "app.extraction.pdf_worker": "worker",
+                     "app.extraction.pdf_adapters": "adapter"}.get(module, module.split(".", 1)[0])
+        if component in {"worker", "adapter", "paddleocr", "paddlex", "paddle", "docling", "docling_core",
+                          "rapidocr", "onnxruntime"}:
+            sites.append(InferenceSite(component=component, line=trace.tb_lineno))
+        trace = trace.tb_next
+    category = next((label for kind, label in ((KeyError, "key"), (AttributeError, "attribute"),
+                     (TypeError, "type"), (ValueError, "value"), (IndexError, "index"), (MemoryError, "memory"),
+                     (OSError, "io"), (RuntimeError, "runtime")) if isinstance(exc, kind)), "other")
+    key = exc.args[0] if category == "key" and exc.args and type(exc.args[0]) is str else None
+    return InferenceDiagnostic(phase=phase, category=category, field=key if key in DIAGNOSTIC_FIELDS else None,
+                               sites=list(sites)).model_dump(mode="json", exclude_none=True)
 
 
 def run(request, stack):
@@ -76,6 +100,7 @@ def execute_batch(
     *,
     decoded_cache: dict,
     worker_reused: bool,
+    init_diagnostic=None,
 ) -> tuple[dict, int, int, bool]:
     decoded_cache.clear()
     outputs = {}
@@ -90,9 +115,12 @@ def execute_batch(
     for job in request["jobs"]:
         started = perf_counter()
         result = dict(status="failed", elements=[], error=None)
+        phase = "image"
         try:
             if reader is None:
                 result["error"] = init_error
+                if init_diagnostic:
+                    result["diagnostic"] = init_diagnostic
             elif request["tool"] == "PyMuPDF":
                 then = perf_counter()
                 result["elements"] = reader(job)
@@ -122,6 +150,7 @@ def execute_batch(
                     if int(gray.max()) - int(gray.min()) <= 5:
                         result["status"] = "blank"
                 if result["status"] != "blank":
+                    phase = "inference"
                     then, cpu = perf_counter(), process_time()
                     try:
                         if request["tool"] == "PaddleOCR-VL":
@@ -134,8 +163,10 @@ def execute_batch(
                         metrics["inference_cpu_ms"] += (process_time() - cpu) * 1000
             if reader is not None and result["status"] != "blank":
                 result["status"] = "extracted" if result["elements"] else "empty"
-        except Exception:
+        except Exception as exc:
             result.update(status="failed", elements=[], error="region_inference_failed")
+            if request["tool"] in TABLE_TOOLS:
+                result["diagnostic"] = inference_diagnostic(exc, phase)
         result["duration_ms"] = (perf_counter() - started) * 1000
         outputs[job["key"]] = result
     gc.collect()
@@ -171,18 +202,23 @@ def init_engine(request: dict, stack: ExitStack):
 
     init = perf_counter()
     init_error = None
+    diagnostic = None
     try:
         reader, build = run(request, stack)
     except VisualInitializationError as exc:
         reader, build = None, None
         init_error = str(exc)
-    except (FileNotFoundError, ImportError):
+    except (FileNotFoundError, ImportError) as exc:
         reader, build = None, None
         init_error = "local_engine_or_model_unavailable"
-    except Exception:
+        if request["tool"] in TABLE_TOOLS:
+            diagnostic = inference_diagnostic(exc, "initialization")
+    except Exception as exc:
         reader, build = None, None
         init_error = "engine_initialization_failed"
-    return reader, build, (perf_counter() - init) * 1000, init_error
+        if request["tool"] in TABLE_TOOLS:
+            diagnostic = inference_diagnostic(exc, "initialization")
+    return reader, build, (perf_counter() - init) * 1000, init_error, diagnostic
 
 
 def run_persistent() -> int:
@@ -214,7 +250,7 @@ def run_persistent() -> int:
             identity = (request["tool"], request["cache"], request["sha256"])
             if session_identity is None:
                 session_identity = identity
-                reader, build, init_ms, init_error = init_engine(request, stack)
+                reader, build, init_ms, init_error, init_diagnostic = init_engine(request, stack)
                 worker_reused = False
             elif identity != session_identity:
                 protocol_out.write(json.dumps({"ok": False, "error": "worker_identity_mismatch"}) + "\n")
@@ -231,6 +267,7 @@ def run_persistent() -> int:
                 init_error,
                 decoded_cache=decoded_cache,
                 worker_reused=worker_reused,
+                init_diagnostic=init_diagnostic,
             )
             ack = {
                 "ok": True,
@@ -255,7 +292,7 @@ def main():
         return 2
     decoded_cache: dict = {}
     with ExitStack() as stack:
-        reader, build, init_ms, init_error = init_engine(request, stack)
+        reader, build, init_ms, init_error, init_diagnostic = init_engine(request, stack)
         execute_batch(
             request,
             reader,
@@ -263,6 +300,7 @@ def main():
             init_ms,
             init_error,
             decoded_cache=decoded_cache,
+            init_diagnostic=init_diagnostic,
             worker_reused=False,
         )
     return 0

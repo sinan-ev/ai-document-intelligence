@@ -4,7 +4,7 @@ from math import isfinite
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.intake import Sha256
 from app.schemas.pdf_analysis import Box, Tool
@@ -38,6 +38,24 @@ class SourceElement(BaseModel):
         return polygon
 
 
+class InferenceSite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    component: Literal["worker", "adapter", "paddleocr", "paddlex", "paddle", "docling", "docling_core",
+                       "rapidocr", "onnxruntime"]
+    line: int = Field(ge=1, le=100_000)
+
+
+class InferenceDiagnostic(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    phase: Literal["initialization", "image", "inference"]
+    category: Literal["key", "attribute", "type", "value", "index", "runtime", "memory", "io", "other"]
+    field: Literal["res", "table_res_list", "cell_box_list", "pred_html", "parsing_res_list", "block_label",
+                   "block_order", "overall_ocr_res", "rec_texts", "rec_polys", "rec_scores"] | None = None
+    sites: list[InferenceSite] = Field(max_length=4)
+
+
 class Attempt(BaseModel):
     tool: Tool
     status: Literal["extracted", "blank", "empty", "failed"]
@@ -49,6 +67,7 @@ class Attempt(BaseModel):
     peak_working_set_bytes: int | None = Field(default=None, ge=0)
     version: str | None = None
     dispatched: bool = Field(default=True, exclude_if=lambda value: value)
+    diagnostic: InferenceDiagnostic | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ExtractionRegion(BaseModel):

@@ -138,7 +138,7 @@ def paddle_tables(engine, image, to_source):
     result = result.json
     result = result.get("res", result)
     observed = []
-    for index, table in enumerate(result["table_res_list"]):
+    for index, table in enumerate(result.get("table_res_list", ())):
         html = table["pred_html"]
         soup = BeautifulSoup(html, "html.parser")
         tags = soup.select("tr")
@@ -162,8 +162,8 @@ def paddle_tables(engine, image, to_source):
         if cells:
             table_boxes = [cell["polygon"] for cell in cells if cell["polygon"]]
             points = [point for polygon in table_boxes for point in polygon]
-            blocks = [block for block in result["parsing_res_list"] if block["block_label"] == "table"]
-            reading_order = blocks[index]["block_order"] if index < len(blocks) else None
+            blocks = [block for block in result.get("parsing_res_list", ()) if block.get("block_label") == "table"]
+            reading_order = blocks[index].get("block_order") if index < len(blocks) else None
             reading = element("table", rectangle(bounding_box(points)) if points else (), label="table",
                               raw_html=html, cell_coordinates_complete=coordinates,
                               block_order=reading_order)
@@ -188,6 +188,8 @@ def docling_reader(cache: Path):
     from docling_core.types.io import DocumentStream
     from PIL import Image
     import rapidocr
+
+    from app.extraction.ruled_table import ruled_cells
 
     files = (
         "docling-project--docling-layout-heron/model.safetensors",
@@ -223,12 +225,15 @@ def docling_reader(cache: Path):
         page_size = document.pages[1].size
         h, w = image.shape[:2]
 
-        def points(box):
+        def pixel_box(box):
             if box is None:
-                return ()
+                return None
             top = box.to_top_left_origin(page_size.height)
-            return to_source(rectangle((top.l*w/page_size.width, top.t*h/page_size.height,
-                                       top.r*w/page_size.width, top.b*h/page_size.height)))
+            return (top.l*w/page_size.width, top.t*h/page_size.height,
+                    top.r*w/page_size.width, top.b*h/page_size.height)
+
+        def points(box):
+            return to_source(rectangle(pixels)) if (pixels := pixel_box(box)) is not None else ()
 
         readings = []
         for table in document.tables:
@@ -244,6 +249,20 @@ def docling_reader(cache: Path):
                         row_section=cell.row_section)
                 for cell in table.data.table_cells
             ]
+            if reading["cells"] and len(document.tables) == 1:
+                grid = ruled_cells(image, [pixel_box(cell.bbox) for cell in table.data.table_cells])
+                if grid == []:
+                    reading["attributes"]["ruled_grid_conflict"] = True
+                elif grid:
+                    for cell, (row, column, row_span, column_span, box) in zip(reading["cells"], grid, strict=True):
+                        polygon = to_source(rectangle(box))
+                        cell["attributes"].update(ocr_bbox=cell["bbox"], row=row, column=column,
+                                                  row_span=row_span, column_span=column_span)
+                        cell.update(polygon=polygon, bbox=bounding_box(polygon))
+                    vertices = [point for cell in reading["cells"] for point in cell["polygon"]]
+                    reading["bbox"] = bounding_box(vertices)
+                    reading["polygon"] = rectangle(reading["bbox"])
+                    reading["attributes"]["ruled_grid_verified"] = True
             if reading["cells"]:
                 readings.append(reading)
         readings.extend(

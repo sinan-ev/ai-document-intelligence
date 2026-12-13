@@ -9,6 +9,11 @@ from app.schemas.prepared_document import Outcome, Reconstruction, Unit
 
 MARKER = re.compile(r"\[(\d+)\]")
 PERIOD = re.compile(r"\b(?:FY\s*)?\d{4}(?:\s*[-–/]\s*\d{2,4})?\b", re.IGNORECASE)
+MONETARY_SCALE = re.compile(
+    r"(AED|AUD|BRL|CAD|CHF|CLP|CNY|CZK|DKK|EGP|EUR|GBP|HKD|HUF|IDR|ILS|INR|ISK|JPY|"
+    r"KRW|MXN|MYR|NGN|NOK|NZD|PHP|PKR|PLN|RON|SAR|SEK|SGD|THB|TRY|TWD|USD|VND|ZAR)"
+    r"\s*(thousands?|millions?|billions?)"
+)
 NUMERIC = re.compile(r"(?P<sign>[+−-])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?")
 BENCHMARK = re.compile(
     r"(?P<period>FY\s+\d{4})\s+(?P<metric>[\w][\w /-]{1,90}\s+(?:target|benchmark|goal|budget))"
@@ -127,7 +132,11 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
             infer_raster_headers(cells)
             for cell in cells:
                 if cell.role == "column_header":
-                    cell.attributes["periods"] = PERIOD.findall(cell.text)
+                    cell.attributes["periods"] = [re.sub(r"^FY\s*", "FY ", period, flags=re.I)
+                                                  for period in PERIOD.findall(cell.text)]
+                    if PERIOD.fullmatch(cell.text.strip()):
+                        for key in ("numeric_literal", "sign"):
+                            cell.attributes.pop(key, None)
             for cell in cells:
                 col_headers = [c for c in cells if c.role == "column_header" and c.row < cell.row
                                and c.column < cell.column+cell.column_span and cell.column < c.column+c.column_span]
@@ -260,25 +269,43 @@ def infer_raster_headers(cells):
     for cell in body:
         if "numeric_literal" in cell.attributes:
             numeric_rows[cell.column].add(cell.row)
-    if len(first) < 2 or any(not cell.text.strip() or "numeric_literal" in cell.attributes for cell in first):
-        return
     columns = {col for col, rows in numeric_rows.items() if len(rows) >= 2}
-    periods = [cell for cell in first if PERIOD.fullmatch(cell.text.strip()) and cell.column in numeric_rows
-               and cell.row_span == cell.column_span == 1]
-    period_grid = (len(periods) >= 2 and len({c.text.strip().casefold() for c in periods}) == len(periods)
-                   and len({c.column for c in periods}) == len(periods))
+    periods_by_row = defaultdict(list)
+    for cell in cells:
+        literal = cell.text.strip()
+        if (PERIOD.fullmatch(literal) and (cell.row == 0 or literal.upper().startswith("FY")
+                                          or cell.role == "column_header")
+                and cell.row_span == cell.column_span == 1
+                and any(row > cell.row for row in numeric_rows[cell.column])):
+            periods_by_row[cell.row].append(cell)
+    period_grid = []
+    for row, periods in sorted(periods_by_row.items()):
+        if (len(periods) >= 2 and len({compact(c.text).casefold() for c in periods}) == len(periods)
+                and len({c.column for c in periods}) == len(periods)
+                and not any(r < row for c in periods for r in numeric_rows[c.column])):
+            period_grid = periods
+            break
     if period_grid:
-        for cell in periods:
+        period_columns = {cell.column for cell in period_grid}
+        period_row = period_grid[0].row
+        for cell in period_grid:
             if cell.role == "value":
                 cell.role = "column_header"
                 cell.attributes["role_basis"] = "explicit_period_above_numeric_body"
-    elif columns and not any(cell.role == "column_header" for cell in cells):
+        for cell in cells:
+            if (cell.row + cell.row_span <= period_row and MONETARY_SCALE.fullmatch(cell.text.strip())
+                    and any(cell.column <= col < cell.column+cell.column_span for col in period_columns)):
+                cell.role = "column_header"
+                cell.attributes["role_basis"] = "explicit_scale_above_period_columns"
+    elif (len(first) >= 2 and all(cell.text.strip() and "numeric_literal" not in cell.attributes for cell in first)
+          and columns and not any(cell.role == "column_header" for cell in cells)):
         for cell in first:
             cell.role = "column_header"
             cell.attributes["role_basis"] = "inferred_text_header_above_repeating_numeric_column"
     if columns and min(columns) > 0:
         for cell in body:
-            if cell.column == 0 and cell.text.strip() and "numeric_literal" not in cell.attributes:
+            if (cell.column == 0 and cell.text.strip() and "numeric_literal" not in cell.attributes
+                    and any(cell.row in numeric_rows[column] for column in columns)):
                 cell.role = "row_header"
                 cell.attributes["role_basis"] = "inferred_label_left_of_repeating_numeric_column"
     for cell in body:
@@ -288,7 +315,7 @@ def infer_raster_headers(cells):
         if (cell.text.strip() and "numeric_literal" not in cell.attributes and len(peers) >= 2
                 and all("numeric_literal" in c.attributes and c.row_span == c.column_span == 1
                         and any(h.column == c.column and h.role == "column_header"
-                                and PERIOD.search(h.text) for h in first) for c in peers)):
+                                and h.row < cell.row and PERIOD.search(h.text) for h in cells) for c in peers)):
             cell.role = "row_header"
             cell.attributes["role_basis"] = "label_left_of_distinct_period_values"
 
@@ -318,6 +345,17 @@ def reading_order(units, analysis):
     return ordered
 
 
+def monetary_context(text):
+    if match := MONETARY_SCALE.fullmatch(text.strip()):
+        return {"currency": match[1], "reported_scale": match[2].rstrip("s") + "s"}
+    fields = {}
+    if currency := re.search(r"\bcurrency\s*:\s*([A-Z]{3})\b", text, re.IGNORECASE):
+        fields["currency"] = currency[1].upper()
+    if scale := re.search(r"\bfigures\s+in\s+([^,.]+)", text, re.IGNORECASE):
+        fields["reported_scale"] = scale[1].strip()
+    return fields
+
+
 def attach_context(units):
     notes = [u for u in units if u.kind == "footnote"]
     tables = {u.id: u for u in units if u.kind == "table"}
@@ -337,6 +375,8 @@ def attach_context(units):
         if "numeric_literal" not in unit.attributes or unit.attributes.get("unit") == "percent":
             continue
         table = tables[unit.parent_table]
+        header_context = [(header, context) for key in unit.links.get("column_headers", [])
+                          if (context := monetary_context((header := by_id[key]).text))]
         for header_id in unit.links.get("row_headers", []):
             header = by_id[header_id]
             count_unit = re.fullmatch(r".+\(([A-Za-z][A-Za-z -]{0,30})\)\s*", header.text)
@@ -344,16 +384,19 @@ def attach_context(units):
                 unit.attributes["unit"] = count_unit[1].casefold()
         declarations = [u for u in units if u.page == unit.page and u.kind == "text" and u.bbox
                         and table.bbox and u.bbox[3] <= table.bbox[1]
-                        and re.search(r"\b(?:currency|units?|figures\s+in)\s*[: ]", u.text, re.IGNORECASE)]
-        if declarations:
-            declared = declarations[-1]
-            unit.links["unit_context"] = [declared.id]
-            currency = re.search(r"\bcurrency\s*:\s*([A-Z]{3})\b", declared.text, re.IGNORECASE)
-            if currency:
-                unit.attributes["currency"] = currency.group(1).upper()
-            scale = re.search(r"\bfigures\s+in\s+([^,.]+)", declared.text, re.IGNORECASE)
-            if scale:
-                unit.attributes["reported_scale"] = scale.group(1).strip()
+                        and (MONETARY_SCALE.fullmatch(u.text.strip()) or
+                             re.search(r"\b(?:currency|units?|figures\s+in)\s*[: ]", u.text, re.IGNORECASE))]
+        contexts = header_context + ([(declarations[-1], monetary_context(declarations[-1].text))] if declarations else [])
+        if contexts:
+            unit.links["unit_context"] = [source.id for source, _ in contexts]
+            fields = defaultdict(set)
+            for _, context in contexts:
+                for field, value in context.items():
+                    fields[field].add(value)
+            if any(len(values) > 1 for values in fields.values()) or (fields and unit.attributes.get("unit")):
+                unit.attributes["unit_context_conflict"] = True
+            else:
+                unit.attributes.update({field: next(iter(values)) for field, values in fields.items()})
     for cell in units:
         if cell.kind != "cell" or cell.role != "value":
             continue

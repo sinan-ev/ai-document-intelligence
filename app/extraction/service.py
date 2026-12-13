@@ -39,7 +39,7 @@ from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 9
+EXTRACTION_REVISION = 10
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -423,6 +423,7 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                                 peak_working_set_bytes=outcome["peak_working_set_bytes"], version=outcome["version"],
                                 scope_id=key, scope_bbox=job.get("bbox"),
                                 input_artifact_sha256=job.get("artifact", {}).get("sha256"),
+                                diagnostic=item.get("diagnostic"),
                             )
                             if (attempt.status == "failed") != bool(attempt.error):
                                 raise ValueError("Worker result error differs from status")
@@ -654,6 +655,8 @@ def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
 
 def table_geometry_error(table):
     cells = table.get("cells", [])
+    if table.get("attributes", {}).get("ruled_grid_conflict"):
+        return "structured_table_conflicts_with_ruled_grid"
     if not table.get("bbox") or not cells or any(not c.get("bbox") for c in cells):
         return "table_source_coordinates_incomplete"
     rows = defaultdict(list)
@@ -752,10 +755,12 @@ def materialize(report, records, pending, *, fallback=False):
                 continue
             alternative = {"Docling": "PP-StructureV3", "PP-StructureV3": "Docling", "PaddleOCR": "Tesseract"}.get(tool)
             if alternative:
+                alternate = dict(job)
                 if parent := job.get("parent_artifact"):
-                    retry[alternative].append(dict(job, artifact=parent))
-                else:
-                    retry[alternative].append(job)
+                    alternate["artifact"] = parent
+                if tool in {"Docling", "PP-StructureV3"} and full_page:
+                    alternate["bbox"] = full_page["output_scope"]
+                retry[alternative].append(alternate)
     return retry
 
 

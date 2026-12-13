@@ -159,7 +159,7 @@ from app.extraction.visual_vl import MIN_AVAILABLE_BYTES
 assert MIN_AVAILABLE_BYTES == 3072 * 1024**2
 with patch('psutil.virtual_memory', return_value=SimpleNamespace(available=MIN_AVAILABLE_BYTES-1)):
     with ExitStack() as stack:
-        reader, build, _, error = pdf_worker.init_engine(
+        reader, build, _, error, _ = pdf_worker.init_engine(
             {'tool': 'PaddleOCR-VL', 'cache': sys.argv[1]}, stack,
         )
 assert reader is None and build is None and error == 'visual_insufficient_available_ram', error

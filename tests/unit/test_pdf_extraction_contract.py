@@ -43,18 +43,21 @@ def test_reported_columns_must_agree_with_cell_positions():
     table["cells"][-1]["attributes"]["column"] = 0
     assert table_geometry_error(table) is None
 
-def test_visual_crop_failure_retries_full_page_with_same_source_scope():
+def test_visual_crop_failure_retries_wider_context_with_same_source_scope():
     from app.extraction.service import materialize
 
     figure = (20, 20, 120, 120)
     record = ExtractionRegion(region_id="p:1", bbox=figure, status="blocked", reason="unverified")
-    full_page = dict(key="p:1", region="p:1", bbox=(0, 0, 500, 500), figure_bbox=figure)
-    cropped = dict(full_page, bbox=(10, 10, 130, 130), full_page=full_page)
+    artifact = {"sha256": "a"*64}
+    wider = dict(key="p:1", region="p:1", bbox=(0, 0, 145, 145), figure_bbox=figure, artifact=artifact)
+    cropped = dict(wider, bbox=(10, 10, 130, 130), visual_wider_scope=wider)
     attempt = Attempt(tool="PaddleOCR-VL", status="extracted", scope_id="p:1", scope_bbox=cropped["bbox"])
     unverified_chart = {"kind": "chart_or_figure", "label": "visual_candidate", "bbox": figure,
-                        "raw_text": "North 7", "supporting": True}
+                        "raw_text": "North 7", "supporting": True, "attributes": {
+                            "input_scope_bbox": cropped["bbox"], "input_artifact_sha256": artifact["sha256"],
+                        }}
     retry = materialize({"p:1": (attempt, [unverified_chart])}, {"p:1": record}, {"PaddleOCR-VL": [cropped]})
-    assert retry["PaddleOCR-VL"][0]["bbox"] == full_page["bbox"]
+    assert retry["PaddleOCR-VL"][0]["bbox"] == wider["bbox"]
     assert retry["PaddleOCR-VL"][0]["figure_bbox"] == figure
     assert record.attempts[0].error == "visual_relationships_unverified"
     assert record.elements[0].supporting and record.elements[0].label == "visual_region_candidate"
