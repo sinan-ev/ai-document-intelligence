@@ -31,9 +31,15 @@ def task_retrieval_order(documents):
 
 
 def operand_dependencies(candidates, presentable, task, evidence, aliases):
-    periods = set(task.get("periods", ()))
+    if task.get("kind") == "compound":
+        windows = [set(item["periods"] or task["periods"]) for item in task["required_operations"]
+                   if item["operation"] in {"retrieve", "absolute_change", "percent_change"}]
+    else:
+        windows = [set(task.get("periods", ()))]
     companions = {}
-    if len(periods) >= 2 and task.get("kind") in {"calculate", "compare", "retrieve"}:
+    for periods in windows:
+        if len(periods) < 2 or task.get("kind") not in {"calculate", "compare", "retrieve", "compound"}:
+            continue
         groups = defaultdict(dict)
         for identifier in dict.fromkeys([*candidates, *sorted(presentable)]):
             item = evidence[identifier]
@@ -43,7 +49,7 @@ def operand_dependencies(candidates, presentable, task, evidence, aliases):
         for identifier in candidates:
             group = groups.get(evidence[identifier].get("operand_group"), {})
             if periods <= group.keys():
-                companions[identifier] = tuple(group.values())
+                companions[identifier] = (*companions.get(identifier, ()), *group.values())
     if re.search(r"\b(?:highest|lowest|greatest|smallest|maximum|minimum)\b", task["objective"], re.I):
         figures = defaultdict(list)
         for identifier in sorted(presentable):

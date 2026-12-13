@@ -10,10 +10,11 @@ from typing import Literal
 
 import httpx
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
+from app.calculations.decimal_ops import Operation
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import PipelineError
 from app.core.logging import Event, Stage
@@ -42,16 +43,97 @@ class RequestDisposition(StrictModel):
     status: Literal["applicable", "superseded", "uncertain", "informational"]
 
 
-class BusinessTask(StrictModel):
+class RequiredOperation(StrictModel):
+    operation: Operation | Literal["retrieve", "conclude"]
+    periods: list[str] = Field(max_length=12)
+
+
+def require_operation_field(schema):
+    # Fresh model output declares the list explicitly. Older stored tasks can still omit it.
+    schema.setdefault("required", []).append("required_operations")
+
+
+class TaskRequirements(StrictModel):
+    model_config = ConfigDict(json_schema_extra=require_operation_field)
+
+    kind: Literal["retrieve", "calculate", "compare", "verify_decision", "compound"]
+    calculation_intent: str | None
+    periods: list[str]
+    required_operations: list[RequiredOperation] = Field(default_factory=list, max_length=14,
+                                                         exclude_if=lambda operations: not operations)
+
+    @model_validator(mode="after")
+    def validate_operations(self):
+        if self.kind == "compound":
+            specified = {period for item in self.required_operations for period in item.periods}
+            if not self.periods:
+                self.periods = sorted(specified)
+            requirements = {(item.operation, frozenset(item.periods or self.periods))
+                            for item in self.required_operations}
+            operations = {operation for operation, _ in requirements}
+            if (len(operations) < 2 or not operations - {"retrieve", "conclude"}
+                    or not (self.calculation_intent or "").strip()
+                    or not specified <= set(self.periods)
+                    or len(requirements) != len(self.required_operations)
+                    or any(len(set(item.periods)) != len(item.periods)
+                           or any(not p.strip() or len(p) > 120 for p in item.periods)
+                           for item in self.required_operations)):
+                raise ValueError("compound_task_operations_invalid")
+        elif self.required_operations:
+            raise ValueError("required_operations_reserved_for_compound_tasks")
+        return self
+
+
+class BusinessTask(TaskRequirements):
     objective: str
-    kind: Literal["retrieve", "calculate", "compare", "verify_decision"]
     source_ids: list[str]
     scope: str
-    periods: list[str]
     deadline: str | None
     evidence_requirements: list[str]
     search_terms: list[str]
-    calculation_intent: str | None
+
+
+RECONCILIATION_REQUEST = re.compile(
+    r"\breconcile\b[^.?!]{0,120}\b(?:balance|total|amount|figure|difference|value|assets?|liabilit(?:y|ies)|"
+    r"ledger|accounts?|arithmetically)\w*\b"
+    r"|\b(?:calculate|compute|check)\b[^.?!]{0,75}\b(?:arithmetic|numeric) reconciliation\b", re.I,
+)
+ARITHMETIC_REQUEST = re.compile(r"\b(?:calculate|compute|recalculate)\b", re.I)
+REPORT_REQUEST = re.compile(
+    r"^\s*(?:report|retrieve|list|state|give|show|extract)\b"
+    r"|\b(?:report|retrieve|list|state|give|show|extract)\b[^.?!]{0,160}"
+    r"\b(?:and|then)\b[^.?!]{0,40}\b(?:calculate|compute|reconcile)\b", re.I,
+)
+FORMAL_DECISION_REQUEST = re.compile(
+    r"\b(?:whether|if)\b[^.?!]{0,80}\b(?:approved|rejected|authorized)\b"
+    r"|\b(?:verify|establish|confirm)\b[^.?!]{0,45}\b(?:formal|official) (?:approval|decision)\b", re.I,
+)
+
+
+def validate_planned_operations(task):
+    """Reject explicit numerical deliverables lost in a fresh plan. Saved plans keep their original schema."""
+    objective = task.objective
+    operations = {item.operation for item in task.required_operations}
+    reconciles = RECONCILIATION_REQUEST.search(objective)
+    arithmetic = ARITHMETIC_REQUEST.search(objective)
+    if task.kind == "compound" and FORMAL_DECISION_REQUEST.search(objective):
+        raise PlanningError("formal_decision_requires_separate_task")
+    if reconciles and "reconcile" not in operations:
+        raise PlanningError("required_reconciliation_not_planned")
+    if arithmetic and task.kind in {"retrieve", "verify_decision"}:
+        raise PlanningError("required_calculation_not_planned")
+    if REPORT_REQUEST.search(objective) and (arithmetic or reconciles) and "retrieve" not in operations:
+        raise PlanningError("compound_retrieval_not_planned")
+    if task.kind == "compound" and re.search(
+            r"\bcompare\b[^.?!]{0,100}\b(?:against|with|to)\b[^.?!]{0,80}"
+            r"\b(?:target|benchmark|budget|forecast|goal)\b", objective, re.I):
+        if not operations & {"compare", "difference", "percentage_point_difference"}:
+            raise PlanningError("required_comparison_not_planned")
+    if task.kind == "compound" and arithmetic:
+        if re.search(r"\b(?:percent(?:age)?|relative) change\b", objective, re.I) and "percent_change" not in operations:
+            raise PlanningError("required_percentage_change_not_planned")
+        if re.search(r"\babsolute(?: and percentage)? change\b", objective, re.I) and "absolute_change" not in operations:
+            raise PlanningError("required_absolute_change_not_planned")
 
 
 class ProposedPlan(StrictModel):
@@ -108,6 +190,18 @@ def ground_dates(plan, text_by_source):
 
         periods = [period for period in task.periods if stated(period)]
         assumed_years = set()
+        operation_uncertain = False
+        grounded_operations = []
+        for operation in task.required_operations:
+            grounded = [period for period in operation.periods if stated(period)]
+            operation_uncertain |= len(grounded) != len(operation.periods)
+            if grounded != operation.periods:
+                operation = operation.model_copy(update={"periods": grounded})
+            grounded_operations.append(operation)
+        if len({(item.operation, frozenset(item.periods or periods)) for item in grounded_operations}) != len(
+                grounded_operations):
+            raise PlanningError("compound_operation_periods_unconfirmed")
+        task.required_operations = grounded_operations
 
         def mask_year(match):
             value = match.group()
@@ -126,7 +220,7 @@ def ground_dates(plan, text_by_source):
             if (cleaned := year.sub(mask_year, value).replace("[period to verify]", "").strip(' "'))))
         if not task.search_terms:
             task.search_terms = [task.objective.replace("[period to verify]", "").strip()]
-        if len(periods) != len(task.periods) or assumed_years:
+        if len(periods) != len(task.periods) or assumed_years or operation_uncertain:
             plan.unresolved.append("Confirm the reporting periods against source evidence.")
         task.periods = periods
         if task.deadline is not None and not stated(task.deadline):
@@ -187,9 +281,13 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
                 "into source_ids and supply at least one search term. Preserve scope, periods and deadlines as stated, and "
                 "leave unknowns explicit. Split independently answerable tasks, suggest evidence requirements "
                 "and search terms, and describe calculation intent without executing or answering it. "
-                "Emit one task for each atomic deliverable. A single sentence can contain several deliverables. "
-                "Separate calculation, benchmark comparison and verification of a decision into distinct tasks. "
-                "Only calculate and compare tasks may have calculation_intent. A request to determine whether an "
+                "Use a compound task when a single answer must report source values and calculate, compare, "
+                "reconcile or draw a conclusion from them. Include required_operations as objects with operation "
+                "and periods. Include retrieve for reported values, each necessary calculation operation, and "
+                "conclude when a verified calculation must be interpreted. Reconcile requires a reported control "
+                "and a documentary equation establishing component signs. Use each operation's own stated periods. "
+                "Use an empty operations list for standalone tasks. Separate formal approval from arithmetic. "
+                "Only calculate, compare and compound tasks may have calculation_intent. A request to determine whether an "
                 "action was approved requires evidence of an actual decision, even if performance also matters. "
                 "Never invent approval criteria or infer approval from performance. Do not invent reporting "
                 "dates, fiscal labels, periods or deadlines. If periods are only implied, state what periods "
@@ -202,6 +300,8 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
     }
     def accept(output, audit):
         plan = validate_plan(ProposedPlan.model_validate_json(output), aliases.keys())
+        for task in plan.tasks:
+            validate_planned_operations(task)
         ground_dates(plan, {segment["source_id"]: segment["text"] for segment in conversation["segments"]})
         for item in plan.requests:
             item.source_id = aliases[item.source_id]

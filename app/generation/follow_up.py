@@ -5,7 +5,7 @@ import hmac
 import json
 import re
 from time import time
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import Field, StringConstraints
@@ -16,7 +16,8 @@ from app.core.logging import Stage
 from app.generation.verdict import reason
 from app.generation.workflow import read_verdict
 from app.planning.service import (
-    MODEL, BusinessTask, PlanningError, StrictModel, ground_dates, structured_call,
+    MODEL, BusinessTask, PlanningError, StrictModel, TaskRequirements, ground_dates, structured_call,
+    validate_planned_operations,
 )
 from app.retrieval.service import retrieve_tasks
 from app.schemas.intake import Sha256
@@ -31,14 +32,11 @@ class FollowUpRequest(StrictModel):
     cloud_authorized: bool = False
 
 
-class FollowUpTask(StrictModel):
+class FollowUpTask(TaskRequirements):
     objective: str
-    kind: Literal["retrieve", "calculate", "compare", "verify_decision"]
     scope: str
-    periods: list[str]
     evidence_requirements: list[str]
     search_terms: list[str]
-    calculation_intent: str | None
 
 
 class FollowUpModelPlan(StrictModel):
@@ -115,7 +113,10 @@ def plan_follow_up(settings, revision, question, previous):
                 "Use previous turns only to resolve references such as 'that year' or 'its margin'. "
                 "Never treat previous answers as evidence or operands. Preserve explicitly requested scope, "
                 "metric and periods. Use precise search terms. Split distinct deliverables into up to four "
-                "tasks. Group absolute and percentage change of the same metric and periods in one calculate task. "
+                "tasks. Use a compound task when one answer needs reported facts and arithmetic or a "
+                "calculated conclusion. List required_operations with operation and periods, including retrieve "
+                "for reported values, reconcile for a sourced equation and conclude for a computed conclusion. "
+                "Group standalone absolute and percentage change of the same metric and periods in one calculate task. "
                 "A question about documented approval, rejection or an official decision is a verify_decision task. "
                 "Search the selected document for explicit decision authority even if the question does not specify a page. "
                 "Do not assume that evidence is absent before retrieval. "
@@ -136,6 +137,7 @@ def plan_follow_up(settings, revision, question, previous):
         proposed = FollowUpModelPlan.model_validate_json(output)
         tasks = []
         for task in proposed.tasks:
+            validate_planned_operations(task)
             task_data = task.model_dump()
             task_data["search_terms"] = list(dict.fromkeys(
                 term.strip() for term in task.search_terms if term.strip() and len(term) <= 400))[:12]

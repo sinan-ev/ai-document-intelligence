@@ -7,7 +7,7 @@ from typing import Literal
 from app.core.performance import measured
 
 Operation = Literal["sum", "mean", "difference", "absolute_change", "percent_change",
-                    "ratio", "share_percent", "compare", "percentage_point_difference"]
+                    "ratio", "share_percent", "compare", "percentage_point_difference", "reconcile"]
 
 
 class VerificationError(ValueError):
@@ -57,15 +57,54 @@ def period_key(period):
     return int(years[0]) if len(years) == 1 else None
 
 
-@measured(11, "decimal_calculation")
-def calculate(operation: Operation, operands: list[Operand], *, annual=False):
-    if not 2 <= len(operands) <= 32 or (operation not in {"sum", "mean"} and len(operands) != 2):
-        raise VerificationError("operation_arity")
-    first, last = operands[0], operands[-1]
+def require_compatible_operands(operands):
+    first = operands[0]
     if (not first.scope or not first.metric or not first.unit
             or any(o.scope != first.scope or o.dimensions() != first.dimensions()
                    or not o.metric or not o.periods for o in operands)):
         raise VerificationError("incompatible_scope_unit_currency_or_period")
+
+
+@measured(11, "decimal_calculation")
+def reconcile(operands: list[Operand], equation: str):
+    """Check reported components and the control against a verbatim documentary equation."""
+    if not 3 <= len(operands) <= 32:
+        raise VerificationError("reconciliation_arity")
+    require_compatible_operands(operands)
+    control = operands[-1]
+    if any(item.periods != control.periods for item in operands):
+        raise VerificationError("incompatible_comparison_periods")
+    ids = [key for item in operands for key in item.ids]
+    if len(ids) != len(set(ids)):
+        raise VerificationError("duplicate_reconciliation_operand")
+    labels = [" ".join(item.metric.casefold().split()) for item in operands]
+    if len(set(labels)) != len(labels) or any("=" in label for label in labels) or len(equation) > 1200:
+        raise VerificationError("reconciliation_basis_unverified")
+    expression = " ".join(equation.replace("\u2212", "-").casefold().split())
+    pattern = re.escape(labels[-1]) + r"\s*(?:=| equals )\s*"
+    pattern += r"([+-])?\s*" + re.escape(labels[0])
+    for label in labels[1:-1]:
+        pattern += r"\s*([+-])\s*" + re.escape(label)
+    match = re.fullmatch(pattern + r"\.?", expression)
+    if not match:
+        raise VerificationError("reconciliation_basis_unverified")
+    directions = tuple(-1 if sign == "-" else 1 for sign in match.groups())
+    with localcontext() as ctx:
+        ctx.prec = 160
+        total = sum((operand.value * sign for operand, sign in zip(operands[:-1], directions, strict=True)), Decimal(0))
+        residual = total - control.value
+        if ctx.flags[Inexact]:
+            raise VerificationError("reconciliation_precision_unverified")
+    return Operand(residual, tuple(ids), control.periods, control.scope, control.metric,
+                   control.unit, control.currency, control.scale), total, directions
+
+
+@measured(11, "decimal_calculation")
+def calculate(operation: Operation, operands: list[Operand], *, annual=False):
+    if not 2 <= len(operands) <= 32 or (operation not in {"sum", "mean"} and len(operands) != 2):
+        raise VerificationError("operation_arity")
+    require_compatible_operands(operands)
+    first, last = operands[0], operands[-1]
     same_metric = all(o.metric.casefold() == first.metric.casefold() for o in operands)
     equivalent_periods = all(o.periods[-1] == first.periods[-1] for o in operands)
     if operation in {"percent_change", "absolute_change"}:

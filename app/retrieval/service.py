@@ -143,7 +143,7 @@ EXHIBIT_TITLE = re.compile(r"^(.+?)[|:??-]\s*(exhibit|schedule|appendix)\s+(\d{1
 
 def summary_locator(task, evidence, edges, chunks, exact):
     """Resolve an explicit summary request against committed source headings."""
-    if getattr(task, "kind", None) not in {"calculate", "compare", "retrieve"}:
+    if getattr(task, "kind", None) not in {"calculate", "compare", "retrieve", "compound"}:
         return None
     request_text = " ".join([task.objective, task.scope, *task.evidence_requirements,
                              *(evidence.get(key, {}).get("raw_text") or "" for key in task.source_ids)])

@@ -9,14 +9,14 @@ from uuid import uuid4
 from pydantic import Field, ValidationError
 
 from app.calculations.decimal_ops import (
-    Operand, Operation, VerificationError, calculate, comparison_metric_terms, metric_terms, read_number,
+    Operand, Operation, VerificationError, calculate, comparison_metric_terms, metric_terms, read_number, reconcile,
 )
 from app.core.logging import Stage
 from app.core.performance import measured
 from app.core.exceptions import StorageError
 from app.generation.prompt_evidence import bounded_evidence, task_retrieval_order
 from app.generation.thread_evidence import ProposedThreadFact, requested_thread_facts, thread_quotes
-from app.planning.service import MODEL, PlanningError, StrictModel, structured_call
+from app.planning.service import FORMAL_DECISION_REQUEST, MODEL, PlanningError, StrictModel, structured_call
 from app.storage.document import digest
 from app.storage.intake import check_path, write_artifact
 
@@ -25,15 +25,17 @@ class ProposedOperation(StrictModel):
     key: str
     operation: Operation
     operands: list[str]
+    basis: str | None = None
 
 
 class ProposedFinding(StrictModel):
     task: str
-    mode: Literal["calculate", "quote", "decision", "thread", "abstain"]
+    mode: Literal["calculate", "compound", "quote", "decision", "thread", "abstain"]
     citations: list[str] = Field(default_factory=list)
     calculations: list[ProposedOperation] = Field(default_factory=list)
     decision: Literal["approved", "rejected"] | None = None
     thread_facts: list[ProposedThreadFact] = Field(default_factory=list, max_length=10)
+    conclusions: list[str] = Field(default_factory=list, max_length=12)
 
 
 class ReasoningBatch(StrictModel):
@@ -110,7 +112,7 @@ def capture_rejected_proposal(settings, task, attempt, code, proposal, aliases, 
     proposal = proposal or {}
     mode = proposal.get("mode")
     operations = {"sum", "mean", "difference", "absolute_change", "percent_change", "ratio",
-                  "share_percent", "compare", "percentage_point_difference"}
+                  "share_percent", "compare", "percentage_point_difference", "reconcile"}
     calculations = []
     for step in sequence(proposal.get("calculations"), 12):
         if not isinstance(step, dict):
@@ -122,7 +124,7 @@ def capture_rejected_proposal(settings, task, attempt, code, proposal, aliases, 
             "operands": [reference(item) for item in sequence(step.get("operands"), 32)],
         })
     data = {"task": task, "attempt": attempt, "reason": code,
-            "mode": mode if mode in ("calculate", "quote", "decision", "thread", "abstain") else "invalid_mode",
+            "mode": mode if mode in ("calculate", "compound", "quote", "decision", "thread", "abstain") else "invalid_mode",
             "citations": [reference(item) for item in sequence(proposal.get("citations"), 24)],
             "calculations": calculations}
     folder = settings.processed_dir / "reasoning-diagnostics"
@@ -255,9 +257,96 @@ def verify_thread_finding(proposal, task, allowed, sources, aliases, identities)
             "citations": [cited[key] for key in sorted(cited)], **unresolved}
 
 
+def reconciliation_basis(reference, allowed, aliases, sources, scopes, operands, inputs):
+    key = aliases.get(reference)
+    if key not in allowed or any("source_id" not in item for item in inputs):
+        raise VerificationError("reconciliation_basis_unverified")
+    row = sources[key]
+    scope = scopes.get((key[0], row["page"]))
+    if (row["kind"] != "unit" or row["payload"].get("kind") == "email" or not row["page"]
+            or not row["raw_text"] or not scope
+            or operands[-1].scope != f"{key[0]}:{scope[1].casefold()}"
+            or any(item["revision_id"] != key[0] for item in inputs)
+            or row["page"] != sources[key[0], inputs[-1]["source_id"]]["page"]):
+        raise VerificationError("reconciliation_basis_unverified")
+    return key, row["raw_text"]
+
+
+def cover_compound_operation(operation, periods, required, remaining):
+    actual = frozenset(periods)
+    matches = {item for item in required if item[0] == operation and item[1] <= actual}
+    if not matches:
+        reason = "requested_period_missing" if any(name == operation for name, _ in required) else "unplanned_compound_operation"
+        raise VerificationError(reason)
+    pending = matches & remaining
+    if pending:
+        exact = operation, actual
+        if exact in pending:
+            remaining.remove(exact)
+        else:
+            remaining.remove(min(pending, key=lambda item: (-len(item[1]), sorted(item[1]))))
+
+
+def compound_outputs(proposal, task, reported, known, required, remaining, cited, sources, scopes, blocked):
+    output = {}
+    retrieval = {item for item in required if item[0] == "retrieve"}
+    if retrieval:
+        periods = sorted(set().union(*(periods for _, periods in retrieval)))
+        anchored, context = verify_follow_up_quotes({**task, "periods": periods}, reported,
+                                                    sources, scopes, blocked, mixed_benchmark=True)
+        if anchored.keys() != reported:
+            raise VerificationError("compound_reported_evidence_unverified")
+        cited.update(context)
+        lines = []
+        for key in sorted(anchored, key=lambda key: (sources[key]["page"] or 0, key)):
+            row = sources[key]
+            if value := anchored[key]:
+                time = ", ".join(value.periods)
+                dimensions = " ".join(part for part in (value.currency or value.unit, value.scale) if part)
+                lines.append(f"{value.metric} ({time}) · {row['raw_text']} {dimensions}")
+            else:
+                if re.search(r"\b(?:approved|rejected|authorized|formal approval|formal decision)\b",
+                             row["raw_text"], re.I):
+                    raise VerificationError("compound_decision_requires_authority_task")
+                lines.append(row["raw_text"])
+        output["answer"] = "\n".join(lines)
+        remaining.difference_update(retrieval)
+    elif reported:
+        raise VerificationError("unplanned_compound_retrieval")
+    if len(set(proposal.conclusions)) != len(proposal.conclusions):
+        raise VerificationError("duplicate_compound_conclusion")
+    conclusions = []
+    for ref in proposal.conclusions:
+        if ref not in known:
+            raise VerificationError("unsupported_compound_conclusion")
+        value, item = known[ref]
+        operation = item["operation"]
+        if operation == "reconcile":
+            outcome = item["reconciliation"]["status"]
+        elif "comparison" in item:
+            outcome = item["comparison"]
+        elif operation in {"absolute_change", "percent_change"}:
+            outcome = "increased" if value.value > 0 else "decreased" if value.value < 0 else "unchanged"
+        else:
+            raise VerificationError("unsupported_compound_conclusion")
+        cover_compound_operation("conclude", value.periods, required, remaining)
+        conclusions.append({"calculation_id": item["id"], "operation": operation, "outcome": outcome})
+    if conclusions:
+        output["conclusions"] = conclusions
+    if remaining:
+        missing = "_".join(sorted({name for name, _ in remaining}))
+        raise VerificationError(f"required_compound_operations_missing_{missing}")
+    return output
+
+
 @measured(12, "verify_finding")
 def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, identities, *,
                    verification_scope=None, strict_quotes=False):
+    compound = task["kind"] == "compound"
+    if proposal.conclusions and proposal.mode != "compound":
+        raise VerificationError("unexpected_compound_conclusions")
+    if (compound and proposal.mode not in {"compound", "abstain"}) or (not compound and proposal.mode == "compound"):
+        raise VerificationError("compound_finding_mode_required")
     if proposal.mode == "thread":
         return verify_thread_finding(proposal, task, allowed, sources, aliases, identities)
     if proposal.thread_facts:
@@ -268,13 +357,23 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
         raise VerificationError("invalid_finding_citation")
     cited = {aliases[ref] for ref in proposal.citations}
     if proposal.mode == "abstain":
+        if compound and (proposal.calculations or proposal.decision is not None):
+            raise VerificationError("invalid_compound_finding")
         return {"status": "abstained", "reason": "insufficient_verified_evidence",
                 "citations": [citation(sources[key], identities[key[0]]) for key in sorted(cited)],
                 "calculations": []}
 
-    if proposal.mode == "calculate":
-        if task["kind"] not in {"calculate", "compare"} or not proposal.calculations:
+    compound_output = {}
+    if proposal.mode in {"calculate", "compound"}:
+        if task["kind"] not in {"calculate", "compare", "compound"} or not proposal.calculations:
             raise VerificationError("unexpected_calculation")
+        if compound and (proposal.decision is not None or FORMAL_DECISION_REQUEST.search(task["objective"])
+                         or any(sources[key]["payload"].get("kind") == "email" for key in cited)):
+            raise VerificationError("invalid_compound_finding")
+        required = {(item["operation"], frozenset(item["periods"] or task["periods"]))
+                    for item in task.get("required_operations", ())}
+        remaining = required.copy()
+        reported = cited.copy() if compound else set()
         known, calculated = {}, []
         for step in proposal.calculations:
             if not re.fullmatch(r"R[1-9][0-9]?", step.key) or step.key in known or len(set(step.operands)) != len(step.operands):
@@ -298,8 +397,25 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
                 else:
                     raise VerificationError("unknown_operand")
                 operands.append(value)
-            value, rounded = calculate(step.operation, operands, annual=bool(re.search(
-                r"\b(?:annual|year.on.year|year.over.year)\b", task["objective"], re.IGNORECASE)))
+            reconciliation = {}
+            if step.operation == "reconcile":
+                if not compound:
+                    raise VerificationError("unplanned_compound_operation")
+                basis, equation = reconciliation_basis(step.basis, allowed, aliases, sources, scopes, operands, inputs)
+                value, total, directions = reconcile(operands, equation)
+                cited.add(basis)
+                rounded = False
+                reconciliation = {"reconciliation": {
+                    "calculated_total": format(total, "f"), "reported_total": inputs[-1]["value"],
+                    "component_directions": ["add" if sign > 0 else "subtract" for sign in directions],
+                    "basis": {"revision_id": basis[0], "source_id": basis[1]},
+                    "status": "balanced" if value.value == 0 else "difference_detected",
+                }}
+            else:
+                if step.basis is not None:
+                    raise VerificationError("unexpected_calculation_basis")
+                value, rounded = calculate(step.operation, operands, annual=bool(re.search(
+                    r"\b(?:annual|year.on.year|year.over.year)\b", task["objective"], re.IGNORECASE)))
             objective_terms = comparison_metric_terms(task["objective"] + " " + " ".join(task["search_terms"]))
             if not all(comparison_metric_terms(operand.metric) & objective_terms for operand in operands):
                 raise VerificationError("operand_metric_outside_task")
@@ -308,9 +424,12 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
             if (re.search(r"entire company|company.wide|all (?:regions|business units)", requested_scope)
                     and re.search(r"\b(?:region|division|subsidiary)\s+\w+", declared)):
                 raise VerificationError("operand_scope_outside_task")
-            if task["periods"] and not all(period in value.periods for period in task["periods"]):
+            if compound:
+                cover_compound_operation(step.operation, value.periods, required, remaining)
+            elif task["periods"] and not all(period in value.periods for period in task["periods"]):
                 raise VerificationError("requested_period_missing")
-            if task["kind"] == "compare" and step.operation in {"difference", "compare", "percentage_point_difference"}:
+            if task["kind"] in {"compare", "compound"} and step.operation in {
+                    "difference", "compare", "percentage_point_difference"}:
                 benchmark = re.compile(r"\b(?:target|benchmark|budget|forecast|goal)\b", re.IGNORECASE)
                 if benchmark.search(task["objective"]) and (
                         benchmark.search(operands[0].metric) or not benchmark.search(operands[1].metric)):
@@ -318,7 +437,8 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
             item = {"operation": step.operation, "inputs": inputs, "value": format(value.value, "f"),
                     "periods": list(value.periods), "currency": value.currency, "unit": value.unit,
                     "scale": value.scale, "scope": value.scope.split(":", 1)[1], "metric": value.metric,
-                    "rounded": rounded, "precision_decimal_places": max(0, -value.value.as_tuple().exponent)}
+                    "rounded": rounded, "precision_decimal_places": max(0, -value.value.as_tuple().exponent),
+                    **reconciliation}
             item["id"] = digest(item)
             if step.operation in {"difference", "compare", "percentage_point_difference"}:
                 item["comparison"] = "above" if value.value > 0 else "below" if value.value < 0 else "equal"
@@ -330,6 +450,9 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
                                                        task["objective"], re.IGNORECASE)
                 and not any(item["operation"] == "percent_change" for item in calculated)):
             raise VerificationError("relative_change_missing")
+        if compound:
+            compound_output = compound_outputs(proposal, task, reported, known, required, remaining, cited,
+                                               sources, scopes, blocked)
         calculated = with_comparison_margins(calculated)
         status, reason = "calculated", None
     else:
@@ -360,8 +483,9 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
         if any(sources[key]["payload"].get("kind") == "email" for key in cited):
             raise VerificationError("request_is_not_documentary_evidence")
         if strict_quotes and status == "reported" and answer is None:
-            cited = verify_follow_up_quotes(task, cited, sources, scopes, blocked)
-    return {"status": status, "reason": reason, "calculations": calculated,
+            reported, context = verify_follow_up_quotes(task, cited, sources, scopes, blocked)
+            cited = reported.keys() | context
+    return {"status": status, "reason": reason, "calculations": calculated, **compound_output,
             **({"answer": answer or " ".join(sources[key]["raw_text"] for key in sorted(cited, key=lambda k: (
                 sources[k]["page"] or 0, sources[k]["payload"].get("bbox") or [], k)))
                 } if status == "reported" else {}),
@@ -432,14 +556,14 @@ def verified_chart_extremum(task, cited, sources):
             {key for row in rows for key in row[1:]} | period_context)
 
 
-def verify_follow_up_quotes(task, cited, sources, scopes, blocked):
+def verify_follow_up_quotes(task, cited, sources, scopes, blocked, *, mixed_benchmark=False):
     """Return literal source quotes and confirm any numeric answer with its context."""
     anchors = metric_terms(task["objective"]) - {
         "company", "group", "total", "fiscal", "financial", "year", "period",
         "the", "of", "for", "what", "was", "were", "reported", "amount",
     }
     benchmark = re.compile(r"\b(?:target|benchmark|budget|forecast|goal)\b", re.I)
-    verified = set()
+    verified = {}
     context = set()
     requested_periods = set(task["periods"])
     covered_periods = set()
@@ -448,8 +572,10 @@ def verify_follow_up_quotes(task, cited, sources, scopes, blocked):
         payload = row["payload"]
         if row["kind"] == "reported_fact":
             operand, links = source_operand(key, sources, scopes, blocked)
-            if not anchors & metric_terms(operand.metric) or (
-                    bool(benchmark.search(task["objective"])) != bool(benchmark.search(operand.metric))):
+            needs_benchmark = bool(benchmark.search(task["objective"]))
+            is_benchmark = bool(benchmark.search(operand.metric))
+            if (not anchors & metric_terms(operand.metric)
+                    or (needs_benchmark != is_benchmark and not (mixed_benchmark and needs_benchmark))):
                 continue
             periods = set(operand.periods)
             if requested_periods and not requested_periods & periods:
@@ -457,15 +583,15 @@ def verify_follow_up_quotes(task, cited, sources, scopes, blocked):
             if (re.search(r"entire company|company.wide|all (?:regions|business units)", task["scope"], re.I)
                     and re.search(r"\b(?:region|division|subsidiary)\b", operand.scope, re.I)):
                 continue
-            verified.add(key)
+            verified[key] = operand
             covered_periods.update(periods)
             context.update(links)
         elif not task["periods"] and not payload["attributes"].get("numeric_literal") and (
                 anchors & metric_terms(row["raw_text"] or "")):
-            verified.add(key)
+            verified[key] = None
     if not verified or not requested_periods <= covered_periods:
         raise VerificationError("follow_up_quote_relevance_unconfirmed")
-    return verified | context
+    return verified, context
 
 
 def with_comparison_margins(calculations):
@@ -586,9 +712,9 @@ def reason(settings, plan, documents, identities, *, retained=(), strict_quotes=
         "it first within the same task. Do not use unrelated entities, scopes, periods, currencies or units. "
         "When abstaining you may cite nearby evidence that explains the gap. Each task gets exactly one finding. "
         "Use empty lists for fields that are inapplicable and null decision unless proposing a formal decision. "
-        "The exact calculation operation names are sum, mean, difference, absolute_change, percent_change, "
+        "The ordinary calculation operation names are sum, mean, difference, absolute_change, percent_change, "
         "ratio, share_percent, compare, percentage_point_difference. Do not invent aliases. "
-        "Use mode calculate for comparisons. A valid step shape is "
+        "Use mode calculate for standalone comparisons. A valid step shape is "
         '{"key":"R2","operation":"compare","operands":["R1","E3"]}.'
     )
     if any(thread_kinds.values()):
@@ -601,6 +727,16 @@ def reason(settings, plan, documents, identities, *, retained=(), strict_quotes=
             "It cannot establish attachment facts, supply operands or prove formal approval. For a decision task "
             "with supported thread facts but no formal authority, use mode thread to report the facts and leave "
             "approval unresolved. Use mode decision only with verified formal authority."
+        )
+    if any(task["kind"] == "compound" for task in tasks.values()):
+        system += (
+            " For a compound task use mode compound. Fulfill every required operation and its stated periods. "
+            "Use citations for the original reported values when retrieve is required. Propose only the planned "
+            "calculation operations, including intermediates. For reconcile give the direct component E IDs in the "
+            "order of the documentary equation and put the reported control E ID last. Set basis to the E ID of "
+            "the equation on the control's page. Keep source signs and use the exact printed equation. "
+            "For conclude, list verified calculation R IDs in conclusions. Supply no free-text conclusion or formal "
+            "decision. Abstain if any required operation lacks verified inputs or authority."
         )
     schema = json.dumps(ReasoningBatch.model_json_schema(), separators=(",", ":"))
     for attempt in range(2):

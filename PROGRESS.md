@@ -738,3 +738,11 @@ A read-only replay of the saved financial retrieval checkpoint intercepted promp
 | `test_saved_chart_renders_raw_values_and_coordinate_uncertainty` | Set `FRONTEND_SAVED_CHART_RECEIPT` to a checked synthetic extraction receipt containing a figure-scope candidate with unverified mark relationships. Passed with the retained visual control. A later receipt with verified native geometry does not exercise this warning. |
 
 The combined verification passed 55 tests, including the three saved-fixture checks, with four live tests deselected.
+
+### Corrective verification of compound business tasks
+
+Initial and follow-up planning now represent compound deliverables as typed required operations with stated periods. The verifier checks the operation coverage, validates original reported facts separately from derived results, and generates conclusion outcomes only from verified calculation references. Financial reconciliation uses signed Decimal components and a quoted equation from the reported control's page. It records the calculated total, reported total and residual. A missing basis or incompatible operands cannot establish a reconciliation or conclusion. Formal approval retains its separate authority checks.
+
+Read-only replay of the committed financial plan verified its original digest and all nine saved task records. The fresh-plan guard found two structural gaps. T3 was calculation-only despite also requesting reported figures, and T4 was retrieval-only despite requesting reconciliation. A calculation proposal for the unchanged T4 task still returns `unexpected_calculation`. The replay left the committed plan and verdict intact and did not evaluate financial answers.
+
+The combined verification passed 77 tests with seven live or writable-fixture tests deselected. A focused rerun after the final prompt wording adjustment passed 28 tests with Groq blocked.

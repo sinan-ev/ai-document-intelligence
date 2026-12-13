@@ -197,13 +197,22 @@ def display_finding(finding, token, run_id, documents, key):
     citations = finding["citations"]
     for index, calculation in enumerate(calculations):
         value = " ".join(filter(None, (calculation["value"], calculation["currency"] or calculation["unit"])))
-        st.text(f"{calculation['operation'].replace('_', ' ').title()}: {value}")
+        if reconciliation := calculation.get("reconciliation"):
+            scale = calculation.get("scale") or ""
+            st.text(f"Calculated total {reconciliation['calculated_total']} · "
+                    f"Reported total {reconciliation['reported_total']} · Residual {value} {scale}".rstrip())
+        else:
+            st.text(f"{calculation['operation'].replace('_', ' ').title()}: {value}")
         if calculation.get("comparison"):
             st.text(f"Comparison: {calculation['comparison']}")
         sources = calculation_sources(calculations, calculation)
         operand_citations = [cite for cite in citations if (cite["revision_id"], cite["source_id"]) in sources]
         display_evidence(token, run_id, documents, operand_citations, f"{key}-operand-{index}",
                          label="Calculation operand evidence")
+    for conclusion in finding.get("conclusions", ()):
+        operation = conclusion["operation"].replace("_", " ").capitalize()
+        outcome = conclusion["outcome"].replace("_", " ")
+        st.text(f"{operation} · {outcome}")
     display_evidence(token, run_id, documents, citations, key,
                      label="Evidence explaining the abstention" if finding["status"] == "abstained" else "Claim evidence")
     with st.expander("Source citations and calculation operands"):
