@@ -696,3 +696,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_app.ps1 -SkipDocker -Po
 ```
 
 At http://127.0.0.1:8501 the dashboard opens directly on the operator's local account. Both listeners are bound to loopback, and the launcher explicitly enables Streamlit CORS and XSRF protection. Live checks reached Document History, rejected foreign and forwarded browser connections, and verified authenticated synthetic receipt readback alongside HTTP 401 without the bearer credential. The frontend regression suite passed 14 tests and skipped two saved-fixture integration cases. Hosted sign-in and explicit cloud consent remain required. Manual frontend testing is pending before Phase 12.
+
+### Restricted runtime handoff
+
+The retained synthetic API was stopped and its runtime marked `.api-start-blocked` so normal API startup cannot reopen it. All retained data stays in place. The same accepted, scan-cleared receipt already exists in `D:\DocIntelRuntimeData` and passed authenticated read-only API verification. PostgreSQL with pgvector, Neo4j and the live read-only ClamAV override were verified. Start the services from the workspace root in a PowerShell session signed in as `SINAN\DocIntelRuntime`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start_app.ps1 -SkipDocker -RequireScannerOverride -PostgresPort 15432 -ClamavTimeoutSeconds 420 -PaddleVlEnabled true -DataDir 'D:\DocIntelRuntimeData' -FrontendMode trusted
+```
+
+Open http://127.0.0.1:8501. Live dashboard testing under the restricted account requires the operator's Windows session. Phase 12 remains paused.
