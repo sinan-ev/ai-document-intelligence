@@ -681,3 +681,8 @@ The Phase 9 focused selection deliberately excluded `test_interrupted_extraction
 
 - Confirmed identical populations of 51 raster inputs and 360 embedding bodies. The slow attempts had no model recycling or allocation retries. Historical CPU contention and paging remain unquantified. Windows standby and a 14,377.900 s clock correction align with the reranker timeout. A bounded 50-pair request completed in 105.40 s on an uninterrupted host.
 - The default embedding route returns to two CPU threads and batches of four. Traces now separate inference CPU from elapsed time and record host headroom, swap, CPU and timing gaps. Both fresh bounded revisions ranked the summary first and preserved all candidates and exact values. The focused regression passed 24 tests. No full-scale benchmark or Phase 12 work was started. [Measurements and reproduction](scripts/PERFORMANCE_BENCHMARK.md)
+
+### Phase 11 final verification
+
+- The final fresh synthetic run completed with live ClamAV, offline cloud controls and independent scoring. It took 23:17.70 with uninterrupted timing and missed the 15-minute target. OCR and embedding inference were the largest costs. All 254 pages, 2,243 reference fields, 360 index entries and four scoped answer checks passed. Recall@16 was 1.00. A separate native geometry control verified both chart series and both directed edges. [Full measurements](scripts/PERFORMANCE_BENCHMARK.md)
+- FastAPI and Streamlit were started against the isolated synthetic runtime. Service health passed, anonymous intake received HTTP 401, and authorized readback returned the scan-cleared synthetic receipt. Manual frontend testing and explicit operator approval are pending before Phase 12.

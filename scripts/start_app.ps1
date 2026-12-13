@@ -259,7 +259,7 @@ if (Test-LoopbackPort $UiPort) {
     throw "Port $UiPort is already in use. Stop the existing Streamlit process or pass -UiPort."
 }
 
-$apiProcess = Start-Process -FilePath $VenvPython -ArgumentList $backendArgs -WorkingDirectory $RepoRoot -PassThru
+$apiProcess = Start-Process -FilePath $VenvPython -ArgumentList $backendArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru
 $apiReady = $false
 for ($i = 0; $i -lt 60; $i++) {
     if ($apiProcess.HasExited) {
@@ -281,7 +281,7 @@ if (-not $apiReady) {
 }
 Write-Host "FastAPI healthy at http://127.0.0.1:$ApiPort/health (PID $($apiProcess.Id))."
 
-$uiProcess = Start-Process -FilePath $VenvPython -ArgumentList $frontendArgs -WorkingDirectory $RepoRoot -PassThru
+$uiProcess = Start-Process -FilePath $VenvPython -ArgumentList $frontendArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru
 $uiReady = $false
 for ($i = 0; $i -lt 60; $i++) {
     if ($uiProcess.HasExited) {

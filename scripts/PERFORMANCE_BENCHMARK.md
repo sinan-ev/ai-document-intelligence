@@ -230,3 +230,28 @@ On 32 identical chunks, the two-thread/four-item control took 25.71 s inference 
 Traces now retain host RAM and swap usage, host CPU samples, worker inference CPU time, OCR batch populations and maximum sampling gaps. A gap of at least ten seconds marks the timing as interrupted, including in offline benchmark timing receipts. Accuracy and completeness scoring remain available for any completed evidence.
 
 The bounded retrieval parity control can be run with `.\.venv\Scripts\python.exe -B -m scripts.retrieval_scope_control`. It creates two fresh, four-chunk PostgreSQL revisions with distinct IDs, fixed query vectors and live Neo4j and BGE reranking. Both ranked the requested summary first, reranked 4/4 candidates, and retained both exact-value matches. Reranker model time was 56.25 s and 22.23 s respectively. Both traces recorded uninterrupted timing. No full-scale rerun was started.
+
+### Final fresh Phase 11 run
+
+On 13 December 2026, a new 254-page synthetic delivery passed live ClamAV and ran from intake to committed evidence readback with offline planning and proposal controls. Available RAM before launch was 3,656 MiB. The trace accepted 1,397.70 s (23:17.70) with a maximum sampling gap of 1.27 s. The run exceeded the 15-minute target by 497.70 s. Independent scoring took 1.22 s afterward. Production cloud latency and provider output quality were outside this measurement.
+
+| Sequential runner step | Seconds |
+|---|---:|
+| Intake and scanning | 1.08 |
+| Document preparation | 798.97 |
+| PostgreSQL storage | 12.70 |
+| Vector index | 463.20 |
+| Neo4j projection | 9.81 |
+| Offline planning control | 0.68 |
+| Retrieval | 98.10 |
+| Offline verification control | 2.76 |
+| Scoped verification | 0.01 |
+| Committed evidence readback | 3.14 |
+
+Within preparation, analysis took 25.13 s, extraction 737.21 s, reconstruction 0.40 s and chunk partitioning 9.27 s (51.39 s including chunk worker lifecycle). PaddleOCR inference consumed 665.82 s across 51 pages and five batches, with one initialization (23.85 s) and no recycling. There were 203 native jobs and no PaddleOCR-VL calls in this fixture. BGE-M3 index inference consumed 385.15 s in 90 batches at two threads, with one initialization (11.71 s), 360 fresh embeddings and zero allocation retries. Retrieval initialized BGE-M3 once more (4.17 s) and BGE reranking once (14.60 s). Reranking completed all 52 pairs in seven batches with zero retries, 23.14 s of inference and 37.77 s of model time. OCR and index inference alone totaled 1,050.96 s.
+
+Peak sampled process-tree RSS was 3,137 MiB, minimum available host RAM 349 MiB and peak reported host swap use 743 MiB. The trace averaged 49.1% host CPU. The separate Windows typeperf sampler collected 1,369 valid samples across launch and shutdown, averaging 47.9% CPU (88.5% peak), 89.9 page reads/s (2,289.3 peak) and 2,167.0 pages input/s (244,370.2 peak). These are host-wide rates that include file-backed paging and unrelated processes.
+
+Independent scoring verified 254/254 extracted pages, 2,243/2,243 matched and chunk-covered fields, 52/52 table structures, 51/51 chart structures and 4/4 scoped answer checks. Fresh retrieval achieved Recall@16 of 1.00 on three controls at ranks 1, 3 and 2. Readback reconciled 360/360 chunks, vectors and lexical entries, plus 8,375 nodes and 11,860 edges. It reported zero source exceptions, chunk failures or unresolved reconstruction records. A separate fresh, scan-cleared native geometry control verified all six grouped-chart values across Actual and Plan and both directed diagram edges by their exact endpoints. Model-only visual extraction remains subject to the limitations recorded above.
+
+Use a fresh attempt ID and output directory with the existing offline runner and score from the separately generated synthetic reference directory. Sample host paging and CPU with Windows typeperf counters Memory\Page Reads/sec, Memory\Pages Input/sec and Processor(_Total)\% Processor Time at one-second intervals. Accept elapsed time only when timing_interrupted is explicitly false. The scoped verdict was generated inside the fresh runner. The scorer's historical --summary-replay flag selects that persisted verdict.
