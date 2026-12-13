@@ -123,6 +123,7 @@ def test_visual_checkpoints_and_deferral_preserve_all_regions(settings, visual_d
     _, planned = service.plan_jobs(analysis, enable_visual=True)
     first, second, *remaining = [job["key"] for job in planned["PaddleOCR-VL"]]
     calls = []
+    sessions = []
     restarting = False
     monkeypatch.setattr(service, "model_fingerprint", lambda *args: "synthetic-routing-control")
 
@@ -130,6 +131,7 @@ def test_visual_checkpoints_and_deferral_preserve_all_regions(settings, visual_d
         results = {}
         for job in jobs:
             if tool == "PaddleOCR-VL":
+                sessions.append(service._ACTIVE_WORKER_SESSION.get())
                 assert len(jobs) == 1
                 artifact = job["artifact"]
                 assert sha256((stage / artifact["name"]).read_bytes()).hexdigest() == artifact["sha256"]
@@ -154,8 +156,10 @@ def test_visual_checkpoints_and_deferral_preserve_all_regions(settings, visual_d
     assert calls == [(first, False), (second, False)]
     restarting = True
     calls.clear()
+    sessions.clear()
     result = analyze(analysis.run_id, analysis.document_id)
     assert calls == [(second, False), (first, True)]
+    assert sessions[0] is sessions[1]
     assert result.status == "partial" and result.page_count == 2
     regions = {r.region_id: r for p in result.pages for r in p.regions}
     assert regions[first].visual_outcome == "failed" and len(regions[first].attempts) == 2

@@ -36,6 +36,24 @@ class NoVisualRedirect(HTTPRedirectHandler):
         return None
 
 
+def close_server(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3)
+
+
+def require_startup_memory():
+    deadline = monotonic() + 3
+    while psutil.virtual_memory().available < MIN_AVAILABLE_BYTES:
+        if monotonic() >= deadline:
+            raise VisualInitializationError("visual_insufficient_available_ram")
+        sleep(.25)
+
+
 def parse_chart(text):
     lines = [[cell.strip() for cell in line.strip().strip("|").split("|")]
              for line in text.splitlines() if "|" in line and not re.fullmatch(r"[\s|:-]+", line)]
@@ -68,26 +86,25 @@ def open_reader(root, stack):
             raise VisualInitializationError("visual_asset_missing") from None
         except PermissionError:
             raise VisualInitializationError("visual_asset_access_denied") from None
-    if psutil.virtual_memory().available < MIN_AVAILABLE_BYTES:
-        raise VisualInitializationError("visual_insufficient_available_ram")
+    require_startup_memory()
     with socket.socket() as endpoint:
         endpoint.bind(("127.0.0.1", 0))
         port = endpoint.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
     token = secrets.token_hex(24)
     try:
-        proc = stack.enter_context(subprocess.Popen(
+        proc = subprocess.Popen(
             [str(root / SERVER), "-m", str(root / MODEL), "--mmproj", str(root / PROJECTOR),
              "-ngl", "0", "--no-mmproj-offload", "--no-warmup", "-c", "4096", "-t", "4",
              "--parallel", "1", "--host", "127.0.0.1", "--port", str(port), "--api-key", token],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,
-        ))
+        )
     except PermissionError:
         raise VisualInitializationError("visual_executable_access_denied") from None
     except OSError:
         raise VisualInitializationError("visual_executable_launch_failed") from None
-    stack.callback(proc.terminate)
+    stack.callback(close_server, proc)
     local = build_opener(ProxyHandler({}), NoVisualRedirect())
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     deadline = monotonic() + 25

@@ -39,7 +39,7 @@ from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 10
+EXTRACTION_REVISION = 11
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -343,7 +343,7 @@ def visual_result_in_scope(elements, job):
 
 
 def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None,
-             stage_image=None, analysis_dir=None, image_byte_limit=None):
+             stage_image=None, analysis_dir=None, image_byte_limit=None, visual_session=None):
     reports = {}
     if checkpoint is not None:
         model_fps = model_fps if model_fps is not None else {}
@@ -368,7 +368,9 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
         if not remaining_jobs:
             continue
         model_fp = (model_fps or {}).get(tool)
-        with PersistentWorkerSession(tool, stage, source_hash, timeout) as worker:
+        session = (nullcontext(visual_session) if tool == "PaddleOCR-VL" and visual_session is not None
+                   else PersistentWorkerSession(tool, stage, source_hash, timeout))
+        with session as worker:
             token = _ACTIVE_WORKER_SESSION.set(worker)
             start = 0
             last_per_job_ms = None
@@ -842,6 +844,14 @@ def corroborate_visual_text(candidate, native, page_id):
     if max(mark.bbox[3] for mark in marks) - min(mark.bbox[3] for mark in marks) > 1:
         return
     rows = []
+    by_id = {reading.element_id: reading for reading in native}
+
+    def baseline(reference, default):
+        reading = by_id[reference["source_element_id"]]
+        spans = reading.attributes.get("spans", ())
+        origins = {tuple(span["origin"])[1] for span in spans if span.get("origin")}
+        return next(iter(origins)) if len(origins) == 1 else default
+
     for label, value in chart["rows"]:
         if not re.fullmatch(r"\d+(?:\.\d+)?", value):
             return
@@ -849,9 +859,12 @@ def corroborate_visual_text(candidate, native, page_id):
         if "bbox" not in x or "bbox" not in y:
             return
         xb, yb = x["bbox"], y["bbox"]
+        label_y = baseline(x, xb[1])
+        value_y = baseline(y, yb[3])
         matched = [mark for mark in marks if (b := mark.bbox)
                    and b[0] <= (xb[0]+xb[2])/2 <= b[2] and b[0] <= (yb[0]+yb[2])/2 <= b[2]
-                   and 0 <= xb[1]-b[3] <= 40 and 0 <= b[1]-yb[3] <= 25]
+                   and xb[1] >= b[3]-1 and yb[3] <= b[1]+1
+                   and 0 <= label_y-b[3] <= 40 and 0 <= b[1]-value_y <= 25]
         if len(matched) != 1:
             return
         rows.append({"label": x["source_element_id"], "value": y["source_element_id"],
@@ -1101,6 +1114,18 @@ class PdfExtractionService:
                             checkpoint=checkpoint, model_fps=model_fps, stage_source=stage_source,
                         )
                         staging = {"analysis_dir": analysis_dir, "image_byte_limit": analysis.options.max_artifact_bytes}
+                        if visual := jobs.pop("PaddleOCR-VL", []):
+                            pending_visual = {"PaddleOCR-VL": visual}
+                            timeout = settings.pdf_extraction_timeout_seconds
+                            with PersistentWorkerSession("PaddleOCR-VL", stage, analysis.sha256, timeout) as visual_session:
+                                options = dict(checkpoint=checkpoint, model_fps=model_fps,
+                                               visual_session=visual_session, **staging)
+                                visual_results = run_jobs(stage, pending_visual, analysis.sha256, timeout, **options)
+                                visual_retry = materialize(visual_results, records, pending_visual)
+                                if visual_retry:
+                                    retried = run_jobs(stage, visual_retry, analysis.sha256, timeout,
+                                                       phase="fallback", **options)
+                                    materialize(retried, records, visual_retry, fallback=True)
 
                         results = run_jobs(
                             stage, jobs, analysis.sha256, settings.pdf_extraction_timeout_seconds,
