@@ -1,5 +1,6 @@
 """Selective PDF extraction with verified inputs and atomic local receipts."""
 
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import json
 import os
@@ -11,6 +12,7 @@ from threading import Thread
 from collections import defaultdict
 from decimal import Decimal
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -27,6 +29,7 @@ from app.extraction.checkpoints import (
     BatchCheckpointStore, extraction_config_fingerprint, model_fingerprint, validate_job_elements,
 )
 from app.extraction.image_geometry import pixel_bounds
+from app.preprocessing.render_batches import PAGE_ARTIFACT, RenderStoragePause, require_disk_space
 from app.preprocessing.service import (
     PdfAnalysisService, analysis_request, analysis_revision, read_checked_manifest, read_result, stage_manifest,
 )
@@ -281,7 +284,54 @@ def adaptive_batch_size(
     return min(cap, remaining)
 
 
-def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None, stage_image=None):
+def bounded_image_count(jobs, limit):
+    sizes = {}
+    total = 0
+    for index, job in enumerate(jobs):
+        image = job["artifact"]
+        if image["name"] not in sizes:
+            size = image["size_bytes"]
+            if total + size > limit:
+                if not index:
+                    raise StorageError("Extraction image exceeds its staging budget")
+                return index
+            sizes[image["name"]] = size
+            total += size
+    return len(jobs)
+
+
+@contextmanager
+def stage_job_images(stage, analysis_dir, batch):
+    images = {job["artifact"]["name"]: job["artifact"] for job in batch}
+    staged = []
+    try:
+        for name, image in images.items():
+            if not PAGE_ARTIFACT.fullmatch(name):
+                raise StorageError("Invalid extraction stage image name")
+            target = stage / name
+            check_path(target)
+            if target.exists():
+                raise StorageError("Extraction stage image already exists")
+            integrity = Integrity(sha256=image["sha256"], size_bytes=image["size_bytes"])
+            try:
+                require_disk_space(stage, integrity.size_bytes)
+            except RenderStoragePause as exc:
+                raise StorageError("extraction_staging_disk_headroom") from exc
+            with verified_artifact(analysis_dir / name, integrity) as handle:
+                staged.append(target)
+                if write_artifact(target, iter(lambda: handle.read(CHUNK_SIZE), b"")) != integrity:
+                    raise SecurityError("Analysis image changed while staging")
+        yield
+    finally:
+        # These copies are private to the finished worker batch. The checked analysis
+        # and any fallback or recovery inputs remain at their original paths.
+        for path in staged:
+            check_path(path)
+            path.unlink(missing_ok=True)
+
+
+def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None,
+             stage_image=None, analysis_dir=None, image_byte_limit=None):
     reports = {}
     if checkpoint is not None:
         model_fps = model_fps if model_fps is not None else {}
@@ -323,6 +373,8 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                         last_failed=last_failed,
                         available_bytes=available_bytes,
                     )
+                    if analysis_dir is not None:
+                        count = bounded_image_count(remaining_jobs[start:start+count], image_byte_limit)
                     batch = remaining_jobs[start : start + count]
                     by_key = {job["key"]: job for job in batch}
                     if stage_image is not None:
@@ -331,8 +383,10 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
                     try:
                         record("worker_batch_items", len(batch))
                         started = perf_counter()
-                        with span(None, "engine_batch"):
-                            outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
+                        with (stage_job_images(stage, analysis_dir, batch) if analysis_dir is not None
+                              else nullcontext()):
+                            with span(None, "engine_batch"):
+                                outcome = run_extraction_worker(tool, stage, batch, source_hash, timeout)
                         elapsed_ms = (perf_counter() - started) * 1000.0
                         init_ms = 0.0 if outcome.get("worker_reused") else float(outcome.get("initialization_ms") or 0.0)
                         last_per_job_ms = max(elapsed_ms - init_ms, 1.0) / len(batch)
@@ -494,8 +548,10 @@ def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
             else:
                 tool = "PaddleOCR"
                 boxes = [region.bbox]
-                for covered in (*table_scopes.values(), *previous_images):
+                for covered in chain(table_scopes.values(), previous_images):
                     boxes = [piece for box in boxes for piece in subtract(box, covered)]
+                    if not boxes:
+                        break
                     if len(boxes) > 48:
                         record.reason = "overlap_partition_limit"
                         boxes = None
@@ -950,40 +1006,29 @@ class PdfExtractionService:
                             stage, jobs, records, analysis.sha256, settings.pdf_extraction_timeout_seconds,
                             checkpoint=checkpoint, model_fps=model_fps, stage_source=stage_source,
                         )
-                        staged = set()
-
-                        def stage_image(image):
-                            name = image["name"]
-                            if name not in staged:
-                                integrity = Integrity(sha256=image["sha256"], size_bytes=image["size_bytes"])
-                                with verified_artifact(analysis_dir / name, integrity) as handle:
-                                    if write_artifact(stage / name, iter(lambda: handle.read(CHUNK_SIZE), b"")) != integrity:
-                                        raise SecurityError("Analysis image changed while staging")
-                                staged.add(name)
+                        staging = {"analysis_dir": analysis_dir, "image_byte_limit": analysis.options.max_artifact_bytes}
 
                         results = run_jobs(
                             stage, jobs, analysis.sha256, settings.pdf_extraction_timeout_seconds,
-                            checkpoint=checkpoint, phase="primary", model_fps=model_fps, stage_image=stage_image,
+                            checkpoint=checkpoint, phase="primary", model_fps=model_fps, **staging,
                         )
                         retry = materialize(results, records, jobs)
                         if retry:
                             record("fallback_jobs", sum(len(group) for group in retry.values()))
                             alternates = run_jobs(
                                 stage, retry, analysis.sha256, settings.pdf_extraction_timeout_seconds,
-                                checkpoint=checkpoint, phase="fallback", model_fps=model_fps, stage_image=stage_image,
+                                checkpoint=checkpoint, phase="fallback", model_fps=model_fps, **staging,
                             )
                             wide = materialize(alternates, records, retry, fallback=True)
                             if wide:
                                 record("full_page_fallback_jobs", sum(map(len, wide.values())))
                                 wide_results = run_jobs(
                                     stage, wide, analysis.sha256, settings.pdf_extraction_timeout_seconds,
-                                    checkpoint=checkpoint, phase="wide", model_fps=model_fps, stage_image=stage_image,
+                                    checkpoint=checkpoint, phase="wide", model_fps=model_fps, **staging,
                                 )
                                 materialize(wide_results, records, wide, fallback=True)
                         completed = finish_pages(analysis, pages)
                         verify_extraction_completeness(analysis, completed)
-                        for name in staged:
-                            (stage / name).unlink()
                         if staged_source:
                             (stage / "source.pdf").unlink()
                         result = ExtractedPdf(

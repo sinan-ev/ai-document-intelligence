@@ -1,10 +1,11 @@
 """Paddle environment entry point for lightweight PDF analysis."""
 
+import errno
 import json
 import os
 import sys
+from contextlib import nullcontext
 from hashlib import sha256
-from itertools import islice
 from math import ceil, degrees, atan2
 from pathlib import Path
 from time import perf_counter
@@ -18,10 +19,19 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.extraction.image_geometry import pixel_bounds
-from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions, PdfAnalysis
+from app.core.exceptions import SecurityError, StorageError
+from app.preprocessing.render_batches import (
+    RenderJournal, RenderStoragePause, batch_summary, render_stage_lock, require_disk_space,
+)
+from app.schemas.pdf_analysis import (
+    DEFAULT_RETAINED_ARTIFACT_BYTES, REGION_PADDING, RENDER_BATCH_PAGES, RENDER_LAYOUT_REVISION,
+    AnalysisOptions, PdfAnalysis,
+)
 
-MAX_REGIONS = 48
 MAX_ACCOUNTED_PAGES = 10_000
+DEFAULT_MAX_OBSERVATIONS = 16_384
+DEFAULT_MAX_REGIONS = 4096
+PAGE_MANIFEST_BUDGET = 31 * 1024**2
 
 
 def plan(kind, sparse=False):
@@ -47,8 +57,15 @@ def plan(kind, sparse=False):
 
 def visual_regions(drawings, bounds):
     """Group nearby drawings before looking for grid lines or chart marks."""
-    groups = []
-    for drawing in drawings:
+    groups = {}
+    bins = {}
+
+    def cells(box):
+        x0, x1 = (min(31, max(0, int((x-bounds.x0) / bounds.width * 32))) for x in (box.x0, box.x1))
+        y0, y1 = (min(31, max(0, int((y-bounds.y0) / bounds.height * 32))) for y in (box.y0, box.y1))
+        return ((x, y) for x in range(x0, x1+1) for y in range(y0, y1+1))
+
+    for index, drawing in enumerate(drawings):
         rect = fitz.Rect(drawing["rect"])
         if rect.is_infinite or not rect.is_valid:
             continue
@@ -56,16 +73,26 @@ def visual_regions(drawings, bounds):
         padded = fitz.Rect(rect.x0-3, rect.y0-3, rect.x1+3, rect.y1+3) & bounds
         if padded.is_empty:
             continue
-        found = [(box, items) for box, items in groups if box.intersects(padded)]
-        for box, _ in found:
+        candidates = set().union(*(bins.get(cell, ()) for cell in cells(padded)))
+        found = [key for key in sorted(candidates) if groups[key][0].intersects(padded)]
+        members = None
+        for key in found:
+            box, items = groups.pop(key)
+            for cell in cells(box):
+                bins[cell].remove(key)
             padded |= box
-        members = [drawing]
-        for pair in found:
-            groups.remove(pair)
-            members.extend(pair[1])
-        groups.append((padded, members))
+            if members is None:
+                members = items
+            else:
+                members.extend(items)
+        if members is None:
+            members = []
+        members.append(drawing)
+        groups[index] = padded, members
+        for cell in cells(padded):
+            bins.setdefault(cell, set()).add(index)
 
-    for box, items in groups:
+    for box, items in groups.values():
         if box.width < 30 or box.height < 20:
             continue
         horizontal, vertical = set(), set()
@@ -90,7 +117,18 @@ def visual_regions(drawings, bounds):
             yield ("unknown", box, "unclassified_vector_graphics")
 
 
-def text_observations(page):
+class CensusLimitError(Exception):
+    pass
+
+
+def observation(row, kind, count, limit):
+    row["observation_counts"][kind] = count
+    if count > limit:
+        row["uncertainty"].append(f"{kind}_limit_exceeded")
+        raise CensusLimitError
+
+
+def text_observations(page, row, limit):
     boxes = []
     rotations = []
     chars = 0
@@ -103,10 +141,13 @@ def text_observations(page):
             if count:
                 chars += count
                 dx, dy = line["dir"]
-                if (abs(dy) > .2 or dx < 0) and len(rotations) < MAX_REGIONS:
+                if abs(dy) > .2 or dx < 0:
                     rotations.append((fitz.Rect(line["bbox"]), degrees(atan2(dy, dx))))
-                if len(boxes) < 512:
-                    boxes.append(fitz.Rect(line["bbox"]))
+                boxes.append(fitz.Rect(line["bbox"]))
+                if len(boxes) > limit:
+                    observation(row, "text_lines", len(boxes), limit)
+    observation(row, "text_lines", len(boxes), limit)
+    observation(row, "rotated_lines", len(rotations), limit)
     return chars, boxes, rotations
 
 
@@ -154,14 +195,15 @@ def skew_angle(gray, options):
     return None
 
 
-def raster_grids(gray):
+def raster_grids(gray, row, limit):
     height, width = gray.shape
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     horizontal = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((1, max(18, width//12)), np.uint8))
     vertical = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((max(18, height//12), 1), np.uint8))
     intersections = cv2.bitwise_and(horizontal, vertical)
     contours, _ = cv2.findContours(cv2.bitwise_or(horizontal, vertical), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for contour in islice(contours, MAX_REGIONS):
+    observation(row, "raster_contours", len(contours), limit)
+    for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
         if w >= width*.15 and h >= height*.08:
             crossings = intersections[y:y+h, x:x+w]
@@ -195,6 +237,8 @@ class Images:
         self.root = root
         self.options = options
         self.total = 0
+        self.page_total = 0
+        self.before_save = None
         self.metrics = metrics
 
     def save(self, name, pixels, mapping, operations):
@@ -203,17 +247,23 @@ class Images:
         if not ok:
             raise RenderFailure
         data = encoded.tobytes()
-        if self.total + len(data) > self.options.max_artifact_bytes:
+        if self.page_total + len(data) > self.options.max_artifact_bytes:
             raise RenderBudgetError
-        self.total += len(data)
+        if self.total + len(data) > (self.options.max_retained_artifact_bytes or DEFAULT_RETAINED_ARTIFACT_BYTES):
+            raise RenderStoragePause("pdf_analysis_retained_budget_exceeded")
+        if self.before_save is not None:
+            self.before_save(self.page_total + len(data))
+        require_disk_space(self.root, len(data))
         if self.metrics is not None:
             self.metrics["png_encode_ms"] += (perf_counter()-started)*1000
             started = perf_counter()
         with (self.root / name).open("xb") as output:
             if output.write(data) != len(data):
-                raise RenderFailure
+                raise OSError("Analysis artifact write was incomplete")
             output.flush()
             os.fsync(output.fileno())
+        self.page_total += len(data)
+        self.total += len(data)
         if self.metrics is not None:
             self.metrics["png_write_ms"] += (perf_counter()-started)*1000
             self.metrics["png_write_bytes"] += len(data)
@@ -224,7 +274,7 @@ class Images:
                     operations=operations)
 
 
-def prepare(page, bounds, row, images, options, add_region):
+def prepare(page, bounds, row, images, options, add_region, observation_limit):
     factor = options.dpi / 72
     if ceil(page.rect.width*factor) * ceil(page.rect.height*factor) > options.max_pixels:
         raise RenderBudgetError
@@ -264,40 +314,13 @@ def prepare(page, bounds, row, images, options, add_region):
         row["regions"].clear()
         return
     if row["content"] in {"raster", "mixed"}:
-        for grid in raster_grids(gray):
+        for grid in raster_grids(gray, row, observation_limit * 8):
             box = (grid * ~mapping) & bounds
             if not box.is_empty:
                 add_region("table", box, True, "table", "raster_grid_intersection_candidate")
     parent = artifacts[-1]
-    crop_mapping = mapping
-    crops = []
-    for number, region in enumerate(row["regions"], 1):
-        if region["kind"] not in {"image", "table", "chart_or_figure"}:
-            continue
-        padding = REGION_PADDING.get(region["kind"], 0)
-        x0, y0, x1, y1 = region["bbox"]
-        scope = (max(bounds.x0, x0-padding), max(bounds.y0, y0-padding),
-                 min(bounds.x1, x1+padding), min(bounds.y1, y1+padding))
-        x0, y0, x1, y1 = pixel_bounds(scope, parent)
-        if x0 < x1 and y0 < y1 and (x1-x0)*(y1-y0) < .85*parent["width"]*parent["height"]:
-            crops.append((number, region, x0, y0, x1, y1))
-
-    def save_crops(*, prepared_page=False):
-        for number, region, x0, y0, x1, y1 in crops:
-            if prepared_page and region["kind"] == "image":
-                continue
-            name = f"{prefix}-r{number}-crop.png"
-            try:
-                artifact = images.save(name, pixels[y0:y1, x0:x1],
-                                       crop_mapping * fitz.Matrix(1, 0, 0, 1, -x0, -y0),
-                                       [*parent["operations"], "crop"])
-            except RenderBudgetError:
-                return
-            artifacts.append(artifact)
-            region["crop"] = name
-
     if row["content"] != "raster":
-        save_crops()
+        save_crops(row, bounds, images, prefix, (parent, pixels), (parent, pixels))
         return
     angle = skew_angle(gray, options)
     row["skew_degrees"] = angle
@@ -331,7 +354,42 @@ def prepare(page, bounds, row, images, options, add_region):
         changes.append("local_contrast_enhancement")
     if changes:
         artifacts.append(images.save(prefix+"-prepared.png", prepared, mapping, changes))
-    save_crops(prepared_page=bool(changes))
+    save_crops(row, bounds, images, prefix, (parent, pixels),
+               (artifacts[-1], prepared) if changes else (parent, pixels))
+
+
+def save_crops(row, bounds, images, prefix, table_source, image_source):
+    windows = {}
+    reused = skipped = 0
+    for number, region in enumerate(row["regions"], 1):
+        kind = region["kind"]
+        if kind not in {"image", "table", "chart_or_figure"}:
+            continue
+        parent, pixels = table_source if kind == "table" else image_source
+        padding = REGION_PADDING.get(kind, 0)
+        x0, y0, x1, y1 = region["bbox"]
+        scope = (max(bounds.x0, x0-padding), max(bounds.y0, y0-padding),
+                 min(bounds.x1, x1+padding), min(bounds.y1, y1+padding))
+        x0, y0, x1, y1 = pixel_bounds(scope, parent)
+        if not (x0 < x1 and y0 < y1 and (x1-x0)*(y1-y0) < .85*parent["width"]*parent["height"]):
+            continue
+        window = parent["name"], x0, y0, x1, y1
+        if window in windows:
+            region["crop"] = windows[window]
+            reused += 1
+            continue
+        name = f"{prefix}-r{number}-crop.png"
+        transform = fitz.Matrix(*parent["source_to_image"]) * fitz.Matrix(1, 0, 0, 1, -x0, -y0)
+        try:
+            artifact = images.save(name, pixels[y0:y1, x0:x1], transform, [*parent["operations"], "crop"])
+        except (RenderBudgetError, RenderStoragePause):
+            # The full parent remains available for the same region and coordinates.
+            skipped += 1
+            continue
+        row["artifacts"].append(artifact)
+        windows[window] = region["crop"] = name
+    if reused or skipped:
+        row["observation_counts"].update(reused_crops=reused, budget_fallback_crops=skipped)
 
 
 def analyze_page(page, row, images, options):
@@ -350,16 +408,18 @@ def analyze_page(page, row, images, options):
             page.set_rotation(rotation)
     row.update(source_box=tuple(bounds), media_box=tuple(page.mediabox), crop_box=tuple(page.cropbox),
                rotation=rotation, pdf_to_source=pdf_to_source)
-    chars, text_boxes, rotated_lines = text_observations(page)
+    limit = options.max_page_observations or DEFAULT_MAX_OBSERVATIONS
+    row["observation_counts"] = {}
+    chars, text_boxes, rotated_lines = text_observations(page, row, limit)
     page_images = page.get_image_info()
-    raster_boxes = [fitz.Rect(img["bbox"]) & bounds for img in islice(page_images, 512)]
+    observation(row, "images", len(page_images), limit)
+    raster_boxes = [fitz.Rect(img["bbox"]) & bounds for img in page_images]
     raster_boxes = [b for b in raster_boxes if not b.is_empty]
     coverage = image_coverage(raster_boxes, bounds)
     drawings = page.get_drawings()
-    vectors = list(visual_regions(drawings[:2000], bounds))
+    observation(row, "drawings", len(drawings), limit)
+    observation(row, "drawing_items", sum(len(item["items"]) for item in drawings), limit * 32)
     uncertainty = row["uncertainty"]
-    if len(page_images) > 512 or len(drawings) > 2000:
-        uncertainty.append("observation_limit_reached")
     if 0 < chars < options.min_native_chars or (coverage >= options.substantial_raster and chars):
         uncertainty.append("possible_incomplete_text_layer")
     if chars:
@@ -375,16 +435,13 @@ def analyze_page(page, row, images, options):
                multi_column=columns(text_boxes, bounds), content=content)
 
     def add(kind, box, inferred, route, reason=None, rotation=None):
-        if len(row["regions"]) >= MAX_REGIONS:
-            if "region_limit_reached" not in uncertainty:
-                uncertainty.append("region_limit_reached")
-            return
+        observation(row, "regions", len(row["regions"]) + 1, options.max_page_regions or DEFAULT_MAX_REGIONS)
         row["regions"].append(dict(region_id=f'{row["page_id"]}:{len(row["regions"])+1}',
                                    kind=kind, bbox=tuple(box), inferred=inferred,
                                    uncertainty=[reason] if reason else [], plan=plan(route),
                                    rotation_degrees=rotation))
 
-    for kind, box, reason in vectors:
+    for kind, box, reason in visual_regions(drawings, bounds):
         add(kind, box, True, kind, reason)
     for box in raster_boxes:
         add("image", box, False, "raster", "image_content_not_yet_recognized")
@@ -399,7 +456,7 @@ def analyze_page(page, row, images, options):
     if content == "unknown" and not row["regions"]:
         add("unknown", bounds, True, "unknown", "unsupported_visible_content")
     if raster_boxes or drawings or page.rotation or rotated_lines or content == "unknown":
-        prepare(page, bounds, row, images, options, add)
+        prepare(page, bounds, row, images, options, add, limit)
     kinds = {r["kind"] for r in row["regions"]}
     route = (
         "chart_or_figure" if "chart_or_figure" in kinds else
@@ -408,11 +465,11 @@ def analyze_page(page, row, images, options):
     row["plan"] = plan(route, sparse=chars < options.min_native_chars)
 
 
-def analyze(source, request, root, metrics=None, *, page_completed=None):
+def analyze(source, request, root, metrics=None, *, page_completed=None, journal=None):
     started = perf_counter()
     options = AnalysisOptions.model_validate(request["options"])
     report = dict(run_id=request["run_id"], document_id=request["document_id"], sha256=request["sha256"],
-                  status="failed", options=options, pages=[])
+                  status="failed", options=options, pages=[], render_batches=[])
     document_id = request["document_id"].replace("-", "")
     images = Images(root, options, metrics)
     try:
@@ -434,8 +491,35 @@ def analyze(source, request, root, metrics=None, *, page_completed=None):
             elif not count:
                 report["error"] = "pdf_has_no_accessible_pages"
             if count is not None and count <= MAX_ACCOUNTED_PAGES:
-                for index in range(count):
+                if journal is not None:
+                    pages, batches, images.total = journal.load(count, options.max_artifact_bytes,
+                        options.max_retained_artifact_bytes or DEFAULT_RETAINED_ARTIFACT_BYTES)
+                    report.update(pages=pages, render_batches=batches)
+                    if pages and page_completed is not None:
+                        page_completed(len(pages))
+                manifest_bytes = sum(len(json.dumps(p).encode("utf-8")) for p in report["pages"])
+                pending = []
+                batch_bytes = 0
+
+                def commit_pending():
+                    nonlocal batch_bytes
+                    if not pending:
+                        return
+                    if journal is not None:
+                        journal.save(len(report["render_batches"]) + 1, pending)
+                    report["render_batches"].append(batch_summary(pending))
+                    pending.clear()
+                    batch_bytes = 0
+
+                def reserve_batch_bytes(active_page_bytes):
+                    if batch_bytes + active_page_bytes > options.max_artifact_bytes:
+                        commit_pending()
+
+                images.before_save = reserve_batch_bytes
+
+                for index in range(len(report["pages"]), count):
                     then = perf_counter()
+                    images.page_total = 0
                     row = dict(page_index=index, page_number=index+1, page_id=f"{document_id}:{index+1}",
                                status="analyzed", regions=[], artifacts=[], uncertainty=[])
                     if report.get("error"):
@@ -445,14 +529,30 @@ def analyze(source, request, root, metrics=None, *, page_completed=None):
                             analyze_page(document.load_page(index), row, images, options)
                         except RenderBudgetError:
                             row.update(status="failed", error="render_budget_exceeded")
+                        except CensusLimitError:
+                            row.update(status="failed", error="analysis_census_budget_exceeded")
+                        except RenderStoragePause:
+                            commit_pending()
+                            raise
                         except (RenderFailure, cv2.error):
                             row.update(status="failed", error="render_failed")
                         except (RuntimeError, ValueError, IndexError):
                             row.update(status="failed", error="page_inaccessible")
                     row["duration_ms"] = (perf_counter()-then)*1000
+                    manifest_bytes += len(json.dumps(row).encode("utf-8"))
+                    if manifest_bytes > PAGE_MANIFEST_BUDGET:
+                        commit_pending()
+                        raise RenderStoragePause("pdf_analysis_manifest_budget_exceeded")
+                    if batch_bytes + images.page_total > options.max_artifact_bytes:
+                        commit_pending()
+                    pending.append(row)
+                    batch_bytes += images.page_total
                     report["pages"].append(row)
+                    if len(pending) == RENDER_BATCH_PAGES:
+                        commit_pending()
                     if page_completed is not None:
                         page_completed(index + 1)
+                commit_pending()
                 report["coverage_complete"] = True
             if count and "error" not in report:
                 partial = report["repaired"] or any(p["status"] != "analyzed" for p in report["pages"])
@@ -464,16 +564,10 @@ def analyze(source, request, root, metrics=None, *, page_completed=None):
     return PdfAnalysis.model_validate(report)
 
 
-def main():
-    cv2.setNumThreads(1)
-    root = Path.cwd()
-    request = json.loads(sys.stdin.buffer.read(8192))
-    if request["version"] != 1:
-        return 2
+def run_analysis(root, request, journal):
     source = (root / "source.pdf").read_bytes()
     if sha256(source).hexdigest() != request["sha256"]:
         return 2
-    import os
     metrics = (dict(png_encode_ms=0, png_write_ms=0, png_write_bytes=0, png_artifacts=0)
                if os.environ.get("DOCINTEL_PERFORMANCE_TRACE") == "1" else None)
     def page_completed(count):
@@ -482,7 +576,7 @@ def main():
         except PermissionError:
             pass  # A concurrent Windows reader can briefly prevent opening the file for writing.
 
-    result = analyze(source, request, root, metrics, page_completed=page_completed)
+    result = analyze(source, request, root, metrics, page_completed=page_completed, journal=journal)
     (root / "worker.json").write_text(result.model_dump_json(), encoding="utf-8")
     if metrics is not None:
         try:
@@ -490,6 +584,26 @@ def main():
         except OSError:
             pass
     return 0
+
+
+def main():
+    cv2.setNumThreads(1)
+    root = Path.cwd()
+    try:
+        request = json.loads(sys.stdin.buffer.read(8192))
+        if request["version"] != 1:
+            return 2
+        checkpointed = request.get("region_crop_revision") == RENDER_LAYOUT_REVISION
+        with (render_stage_lock(root) if checkpointed else nullcontext()):
+            journal = RenderJournal(root, request) if checkpointed else None
+            return run_analysis(root, request, journal)
+    except RenderStoragePause as exc:
+        return {"pdf_analysis_disk_headroom": 3, "pdf_analysis_retained_budget_exceeded": 4,
+                "pdf_analysis_manifest_budget_exceeded": 5, "pdf_analysis_stage_busy": 7}[str(exc)]
+    except OSError as exc:
+        return 3 if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112 else 1
+    except (StorageError, SecurityError, ValueError, KeyError, TypeError):
+        return 6
 
 
 if __name__ == "__main__":

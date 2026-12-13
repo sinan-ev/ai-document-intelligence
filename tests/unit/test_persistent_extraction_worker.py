@@ -178,9 +178,9 @@ def test_persistent_worker_timeout_cleans_up_child_processes(tmp_path, monkeypat
     fake_worker.write_text(
         "import json, subprocess, sys, time\n"
         "from pathlib import Path\n"
-        "req = json.loads(sys.stdin.buffer.readline())\n"
         f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         f"Path({str(child_pid_file)!r}).write_text(str(p.pid), encoding='ascii')\n"
+        "json.loads(sys.stdin.buffer.readline())\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
@@ -197,6 +197,11 @@ def test_persistent_worker_timeout_cleans_up_child_processes(tmp_path, monkeypat
         from threading import Thread
         session.queue = Queue()
         Thread(target=session._pump_stdout, args=(session.process.stdout, session.queue), daemon=True).start()
+        # Exercise timeout cleanup only after the test's process tree exists.
+        deadline = time.monotonic() + 10
+        while not child_pid_file.exists():
+            assert session.process.poll() is None and time.monotonic() < deadline, "Test worker did not start"
+            time.sleep(.02)
 
     monkeypatch.setattr(session, "_spawn", spawn_fake)
     with session:

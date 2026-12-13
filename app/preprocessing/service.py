@@ -7,7 +7,6 @@ import os
 import subprocess
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import UUID
 
@@ -19,7 +18,8 @@ from app.core.exceptions import ExtractionError, SecurityError, StorageError
 from app.core.performance import TRACE, measured, record
 from app.core.worker_process import run_worker_process
 from app.schemas.intake import Integrity
-from app.schemas.pdf_analysis import AnalysisOptions, PdfAnalysis
+from app.preprocessing.render_batches import RenderStoragePause, render_stage_lock, require_disk_space
+from app.schemas.pdf_analysis import RENDER_LAYOUT_REVISION, AnalysisOptions, PdfAnalysis
 from app.storage.intake import (
     CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact,
 )
@@ -50,7 +50,7 @@ def analysis_request(settings, run_id, document_id, source_hash, options):
     return {
         "version": 1, "run_id": str(run_id), "document_id": str(document_id),
         "sha256": source_hash, "options": options.model_dump(mode="json"),
-        "max_pages": settings.max_document_pages, "region_crop_revision": 3,
+        "max_pages": settings.max_document_pages, "region_crop_revision": RENDER_LAYOUT_REVISION,
     }
 
 
@@ -115,7 +115,9 @@ def verify_images(root: Path, result: PdfAnalysis, *, parallel=False) -> None:
     """Verify files in manifest order. The caller must hold the worker slot to opt in."""
     images = [image for page in result.pages for image in page.artifacts]
     total = sum(image.size_bytes for image in images)
-    if total > result.options.max_artifact_bytes:
+    # Legacy receipts used a document-wide cap. New receipts validate their exact batch
+    # ledger when loaded, then read and hash every referenced artifact here.
+    if getattr(result, "render_batches", None) is None and total > result.options.max_artifact_bytes:
         raise StorageError("Artifact budget exceeded")
     remaining = iter(images)
     if parallel and len(images) >= VERIFY_WORKERS and total >= MIN_PARALLEL_ARTIFACT_BYTES:
@@ -163,7 +165,10 @@ def run_worker(stage: Path, request: dict, timeout: float) -> PdfAnalysis:
     except OSError:
         raise ExtractionError("pdf_worker_unavailable") from None
     if returncode:
-        raise ExtractionError("pdf_worker_failed")
+        error = {3: "pdf_analysis_disk_headroom", 4: "pdf_analysis_retained_budget_exceeded",
+                 5: "pdf_analysis_manifest_budget_exceeded", 6: "pdf_analysis_checkpoint_invalid",
+                 7: "pdf_analysis_stage_busy"}
+        raise ExtractionError(error.get(returncode, "pdf_worker_failed"))
     try:
         result = PdfAnalysis.model_validate_json(read_result(stage / "worker.json"))
         if TRACE.get() is not None:
@@ -218,30 +223,55 @@ class PdfAnalysisService:
                     verify_images(folder, result)
                     return result
 
-                # The global lock keeps worker peak memory bounded across API processes.
+                # This namespace is private until the final directory rename. Keep verified
+                # batches there across attempts, including failures after the worker returns.
                 with intake_lock(root.parent / ".worker.lock"):
-                    with TemporaryDirectory(prefix=".pending-", dir=root) as pending:
-                        stage = Path(pending)
-                        target = stage / "source.pdf"
-                        verified = write_artifact(target, iter(lambda: source.read(CHUNK_SIZE), b""))
-                        if verified != receipt.integrity:
-                            raise SecurityError("PDF changed after scan verification")
+                    stage = root / f".analysis-{revision}"
+                    check_path(stage)
+                    target = stage / "source.pdf"
+                    draft = stage / "source-pending.pdf"
+                    try:
+                        with render_stage_lock(stage):
+                            stage.mkdir(exist_ok=True)
+                            check_path(target)
+                            check_path(draft)
+                            draft.unlink(missing_ok=True)
+                            if not target.exists():
+                                require_disk_space(stage, receipt.integrity.size_bytes)
+                                verified = write_artifact(draft, iter(lambda: source.read(CHUNK_SIZE), b""))
+                                if verified != receipt.integrity:
+                                    raise SecurityError("PDF changed after scan verification")
+                                draft.rename(target)
+                            with verified_artifact(target, receipt.integrity):
+                                pass
+                            # An old heartbeat or report cannot describe the new child process.
+                            worker_files = ("worker-progress", "worker.json", "worker-performance.json")
+                            for name in worker_files:
+                                path = stage / name
+                                check_path(path)
+                                path.unlink(missing_ok=True)
                         result = run_worker(stage, identity, settings.pdf_analysis_timeout_seconds)
-                        (stage / "worker-progress").unlink(missing_ok=True)
-                        self.verify_identity(result, identity)
-                        # The PDF worker has exited and this process still owns its slot.
-                        verify_images(stage, result, parallel=True)
-                        target.unlink()
-                        (stage / "worker.json").unlink()
-                        data = result.model_dump_json().encode("utf-8")
-                        stage_manifest(stage, data)
-                        stage.rename(folder)
-                        return result
+                        with render_stage_lock(stage):
+                            self.verify_identity(result, identity)
+                            verify_images(stage, result, parallel=True)
+                            data = result.model_dump_json().encode("utf-8")
+                            require_disk_space(stage, len(data) + 64)
+                            for name in (*worker_files, "manifest.json", "manifest.sha256"):
+                                path = stage / name
+                                check_path(path)
+                                path.unlink(missing_ok=True)
+                            stage_manifest(stage, data)
+                            target.unlink()
+                            stage.rename(folder)
+                    except RenderStoragePause as exc:
+                        raise ExtractionError(str(exc)) from None
+                    return result
 
     @staticmethod
     def verify_identity(result: PdfAnalysis, identity: dict) -> None:
         if (
             str(result.run_id) != identity["run_id"] or str(result.document_id) != identity["document_id"]
             or result.sha256 != identity["sha256"] or result.options.model_dump(mode="json") != identity["options"]
+            or (identity.get("region_crop_revision") == RENDER_LAYOUT_REVISION and result.render_batches is None)
         ):
             raise StorageError("Analysis source or configuration differs from its receipt")

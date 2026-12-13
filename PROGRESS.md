@@ -756,3 +756,29 @@ Of the seven checks deselected in the preceding verification, two had offline pa
 Four checks still require a provider call: `test_live_provider_accepts_bounded_required_evidence`, `test_live_planning`, `test_live_synthetic_verdict` and `test_live_streamlit_upload`. `test_live_visual_candidates_and_independent_geometry` still needs its independent geometry inputs. The saved-chart test now separately verifies artifact identity and the candidate's cited text anchors without opening those inputs. No financial artifacts were changed.
 
 The regression selection passed 87 tests. Six were deselected in that invocation, including the separately passed local-model retrieval check. A three-second Streamlit test startup timeout was resolved with a bounded 20-second test-only allowance and unchanged assertions.
+
+### Corrective PDF rendering and region census
+
+The previous worker counted every rendered PNG against one 256 MiB document allowance. Later pages could fail after earlier pages consumed it, and the parent applied the same cumulative check during publication. The analyzer also capped the streams of image, drawing, text, and raster-grid observations and could report an analyzed page after dropping regions.
+
+Render layout revision 4 applies the PNG byte allowance to each batch of up to eight physical pages, processes pixels one page at a time, and preserves the existing per-page pixel limit. A private, revision-owned checkpoint directory retains checksummed batch receipts and their SHA-256-verified artifacts across interruptions. A stage lock prevents cleanup or reuse while a surviving child owns that revision. Publication occurs only after the complete page and byte ledgers have been validated. Recovery discards only uncommitted worker PNGs after the verified page prefix. Published images and their coordinate transforms remain available to primary extraction, fallbacks and recovery. The separate retained-image allowance defaults to 4 GiB, with a 512 MiB free-disk reserve. Exhaustion pauses publication and preserves verified checkpoints.
+
+Observation and region enumeration now records counts, preserves distinct region IDs, and explicitly fails the affected page if its census exceeds the configured bound. Defaults are 16,384 observations per primary stream and 4,096 regions per page. Crop reuse requires the same parent image and identical transformed pixel bounds. A missing optional crop leaves the full parent available. Extraction stages checked image copies only for its current worker batch and cleans those copies after the worker returns.
+
+The same scan-cleared 84-page synthetic PDF was measured on the prior worker at `28da04d` and the corrective renderer. Peak RAM is the Windows PDF worker working set. Peak disk is the sampled analysis workspace footprint, including the temporary PDF and metadata. Timings are single observations on a shared host.
+
+| Measurement | Prior | Corrective |
+|---|---:|---:|
+| Analyzed pages | 66 of 84 | 84 of 84 |
+| Failed physical pages | 18, starting at page 67 | 0 |
+| Retained PNGs | 254.77 MiB | 324.26 MiB |
+| Sampled peak analysis disk | 256.22 MiB | 325.84 MiB |
+| Peak PDF worker RAM | 106.45 MiB | 107.15 MiB |
+| PDF worker elapsed | 451.86 s | 321.03 s |
+| End-to-end analysis and verification | 457.19 s | 333.23 s |
+
+The corrective renderer committed 11 batches. The largest held 30.88 MiB. In a separate interruption test it reused the eight checked pages and reprocessed only the uncommitted suffix. A smaller byte-limited test independently verified pause on a held stage lock, recovery after interruption, and byte-triggered rollover before the eight-page threshold. Checked readback rejected deliberately altered artifacts.
+
+The dense synthetic control reported 48 image regions on the prior renderer and 620 on the corrective renderer, with one shared crop and 620 downstream region records. It examined 2,107 vector drawings, retained the chart beyond the old cutoff, and counted all 600 rotated lines. The three-page control took 3.61 s before and 4.44 s after, with 119.03 MiB and 121.47 MiB peak worker RAM respectively. The separate raster control retained all 54 grids. Deliberately small observation and region budgets produced explicit page failures with a complete physical page census.
+
+The focused verification passed 25 PDF analysis, recovery, byte-cap, region, and integrity checks alongside the separately passed 84-page interruption scenario and seven persistent-worker checks. The latter suite exposed a race in its test fixture. Waiting until the test child exists before starting the timeout check corrected the fixture without changing the production timeout. The broader offline regression selection passed 76 checks with five live or saved-fixture checks deselected. The existing financial revision, its original files and checkpoints, and the frozen submission candidate were untouched.

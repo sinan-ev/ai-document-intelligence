@@ -1,11 +1,14 @@
 import subprocess
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
-from app.core.exceptions import ExtractionError
+from app.core.exceptions import ExtractionError, SecurityError
 from app.core.worker_process import _wait_for_progress
+from app.extraction.service import bounded_image_count, stage_job_images
+from app.preprocessing.render_batches import RenderJournal
 from app.preprocessing.service import run_worker
 from app.schemas.pdf_analysis import AnalysisOptions, Artifact, PdfAnalysis
 
@@ -25,6 +28,53 @@ def test_invalid_coordinate_mapping_is_rejected():
             source_to_image=(1, 0, 0, 1, 5, 0), image_to_source=(1, 0, 0, 1, 0, 0),
             operations=["render"],
         )
+
+
+def test_staging_only_removes_finished_batch_copies(tmp_path):
+    analysis, worker = tmp_path / "analysis", tmp_path / "worker"
+    analysis.mkdir()
+    worker.mkdir()
+    name = "p2-r1-crop.png"
+    data = b"synthetic checked crop data"
+    src = analysis / name
+    src.write_bytes(data)
+    image = {"name": name, "size_bytes": len(data), "sha256": sha256(data).hexdigest()}
+    jobs = [{"artifact": image}, {"artifact": image}, {"artifact": {**image, "name": "p3-raw.png"}}]
+    assert bounded_image_count(jobs, len(data)) == 2
+    with pytest.raises(RuntimeError, match="worker stopped"):
+        with stage_job_images(worker, analysis, jobs[:2]):
+            assert [path.name for path in worker.iterdir()] == [name]
+            assert (worker / name).read_bytes() == data
+            raise RuntimeError("worker stopped")
+    assert not list(worker.iterdir())
+    assert src.read_bytes() == data
+
+
+def test_corrupt_batch_artifact_blocks_recovery_before_orphan_cleanup(tmp_path):
+    document = uuid4()
+    request = {"document_id": str(document), "sha256": "0" * 64}
+    journal = RenderJournal(tmp_path, request)
+    name = "p1-raw.png"
+    data = b"checked worker artifact"
+    first = tmp_path / name
+    first.write_bytes(data)
+    page = {"page_index": 0, "page_number": 1, "page_id": f"{document.hex}:1", "status": "analyzed",
+            "duration_ms": 1, "artifacts": [
+                {"name": name, "size_bytes": len(data), "sha256": sha256(data).hexdigest(), "width": 1, "height": 1,
+                 "source_to_image": [1, 0, 0, 1, 0, 0], "image_to_source": [1, 0, 0, 1, 0, 0],
+                 "operations": ["test"]},
+            ]}
+    journal.save(1, [page])
+    orphan = tmp_path / "p2-raw.png"
+    orphan.write_bytes(b"uncommitted")
+    first.write_bytes(b"tampered")
+    with pytest.raises(SecurityError):
+        journal.load(2, 1024, 2048)
+    assert orphan.exists()
+    first.write_bytes(data)
+    verified, batches, retained = journal.load(2, 1024, 2048)
+    assert verified[0]["page_number"] == batches[0]["first_page"] == 1
+    assert retained == len(data) and first.exists() and not orphan.exists()
 
 
 def test_pdf_worker_timeout_is_sanitized(monkeypatch, tmp_path):

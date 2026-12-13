@@ -11,6 +11,10 @@ from app.schemas.intake import Sha256
 Box = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
 REGION_PADDING = {"table": 9, "chart_or_figure": 24}
+RENDER_LAYOUT_REVISION = 4
+RENDER_BATCH_PAGES = 8
+DEFAULT_RETAINED_ARTIFACT_BYTES = 4 * 1024**3
+DISK_RESERVE_BYTES = 512 * 1024**2
 Content = Literal["native_text", "raster", "mixed", "blank", "unknown"]
 Tool = Literal["PyMuPDF", "PaddleOCR", "PP-StructureV3", "Docling", "PaddleOCR-VL", "Tesseract"]
 
@@ -20,6 +24,12 @@ class AnalysisOptions(BaseModel):
     dpi: int = Field(default=120, ge=72, le=300)
     max_pixels: int = Field(default=8_000_000, ge=10_000, le=16_000_000)
     max_artifact_bytes: int = Field(default=256 * 1024**2, ge=1024, le=512 * 1024**2)
+    max_retained_artifact_bytes: int | None = Field(default=None, ge=1024, le=8 * 1024**3,
+                                                   exclude_if=lambda value: value is None)
+    max_page_observations: int | None = Field(default=None, ge=1, le=32_768,
+                                              exclude_if=lambda value: value is None)
+    max_page_regions: int | None = Field(default=None, ge=1, le=16_384,
+                                         exclude_if=lambda value: value is None)
     min_native_chars: int = Field(default=35, ge=1, le=1000)
     substantial_raster: float = Field(default=.15, gt=0, le=1)
     blank_ink_fraction: float = Field(default=.001, ge=0, lt=.05)
@@ -94,6 +104,13 @@ class PageAnalysis(BaseModel):
     plan: ExtractionPlan | None = None
     duration_ms: float = Field(ge=0)
     render_ms: float = Field(default=0, ge=0)
+    observation_counts: dict[str, int] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class RenderBatch(BaseModel):
+    first_page: int = Field(ge=1)
+    last_page: int = Field(ge=1)
+    size_bytes: int = Field(ge=0)
 
 
 class PdfAnalysis(BaseModel):
@@ -112,6 +129,7 @@ class PdfAnalysis(BaseModel):
     duration_ms: float = Field(ge=0)
     peak_working_set_bytes: int | None = Field(default=None, ge=0)
     options: AnalysisOptions
+    render_batches: list[RenderBatch] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_coverage(self):
@@ -137,4 +155,20 @@ class PdfAnalysis(BaseModel):
             for number, region in enumerate(page.regions, 1):
                 if region.region_id != f"{page.page_id}:{number}" or (region.crop and region.crop not in page_names):
                     raise ValueError("Invalid region provenance")
+        if self.render_batches is not None:
+            next_page = 1
+            retained = 0
+            for batch in self.render_batches:
+                if (batch.first_page != next_page or not next_page <= batch.last_page <= len(self.pages)
+                        or batch.last_page - batch.first_page >= RENDER_BATCH_PAGES):
+                    raise ValueError("Invalid render batch page census")
+                actual = sum(asset.size_bytes for page in self.pages[next_page-1:batch.last_page]
+                             for asset in page.artifacts)
+                if batch.size_bytes != actual or actual > self.options.max_artifact_bytes:
+                    raise ValueError("Render batch artifact budget or byte census exceeded")
+                retained += actual
+                next_page = batch.last_page + 1
+            if (next_page != len(self.pages) + 1
+                    or retained > (self.options.max_retained_artifact_bytes or DEFAULT_RETAINED_ARTIFACT_BYTES)):
+                raise ValueError("Render batch coverage or retained artifact budget exceeded")
         return self
