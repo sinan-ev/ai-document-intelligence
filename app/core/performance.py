@@ -74,18 +74,20 @@ def measured(stage, metric):
                     return function(*args, **kwargs)
             token = CURRENT.set(stage)
             started = perf_counter()
-            failed = True
+            failure = None
             try:
                 live.enter(stage)
                 with span(stage, metric):
                     result = function(*args, **kwargs)
                 if stage in {3, 4}:
                     live.pages(result)
-                failed = False
                 return result
+            except BaseException as exc:
+                failure = exc
+                raise
             finally:
                 CURRENT.reset(token)
-                live.leave(stage, (perf_counter() - started) * 1000, failed)
+                live.leave((perf_counter() - started) * 1000, failure)
         return call
     return decorate
 

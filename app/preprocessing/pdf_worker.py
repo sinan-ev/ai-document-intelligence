@@ -408,7 +408,7 @@ def analyze_page(page, row, images, options):
     row["plan"] = plan(route, sparse=chars < options.min_native_chars)
 
 
-def analyze(source, request, root, metrics=None):
+def analyze(source, request, root, metrics=None, *, page_completed=None):
     started = perf_counter()
     options = AnalysisOptions.model_validate(request["options"])
     report = dict(run_id=request["run_id"], document_id=request["document_id"], sha256=request["sha256"],
@@ -451,6 +451,8 @@ def analyze(source, request, root, metrics=None):
                             row.update(status="failed", error="page_inaccessible")
                     row["duration_ms"] = (perf_counter()-then)*1000
                     report["pages"].append(row)
+                    if page_completed is not None:
+                        page_completed(index + 1)
                 report["coverage_complete"] = True
             if count and "error" not in report:
                 partial = report["repaired"] or any(p["status"] != "analyzed" for p in report["pages"])
@@ -474,7 +476,13 @@ def main():
     import os
     metrics = (dict(png_encode_ms=0, png_write_ms=0, png_write_bytes=0, png_artifacts=0)
                if os.environ.get("DOCINTEL_PERFORMANCE_TRACE") == "1" else None)
-    result = analyze(source, request, root, metrics)
+    def page_completed(count):
+        try:
+            (root / "worker-progress").write_text(str(count), encoding="ascii")
+        except PermissionError:
+            pass  # A concurrent Windows reader can briefly prevent opening the file for writing.
+
+    result = analyze(source, request, root, metrics, page_completed=page_completed)
     (root / "worker.json").write_text(result.model_dump_json(), encoding="utf-8")
     if metrics is not None:
         try:

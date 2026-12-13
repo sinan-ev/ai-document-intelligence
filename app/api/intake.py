@@ -209,6 +209,18 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
                 engine.dispose()
         except SecurityError:
             raise HTTPException(423, "The secure workflow could not admit this input.") from None
+        except ExtractionError as exc:
+            messages = {
+                "pdf_worker_timeout": (504, "PDF analysis stopped after exceeding its progress or runtime limit. "
+                                       "Extraction did not start. The original and committed checkpoints are retained."),
+                "pdf_worker_unavailable": (503, "The PDF analysis worker could not start. "
+                                           "Check the worker environment and runtime permissions."),
+                "pdf_worker_failed": (503, "The PDF analysis worker exited before producing a result."),
+                "pdf_worker_invalid_result": (503, "The PDF analysis result could not be validated."),
+            }
+            code, message = messages.get(str(exc), (503, "Document extraction could not finish. "
+                                                  "Committed checkpoints are retained."))
+            raise HTTPException(code, message) from None
         except (PipelineError, SQLAlchemyError, OSError, ValueError):
             raise HTTPException(503, "A workflow stage is unavailable. Committed checkpoints are retained.") from None
         if result is None:

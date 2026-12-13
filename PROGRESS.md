@@ -712,3 +712,11 @@ Open http://127.0.0.1:8501. Live dashboard testing under the restricted account 
 Process Email queues the original EML and supplies server-side cloud authorization through the action disclosed beside the button. The API gates document work on the preserved scan receipt. The browser polls authenticated, atomically saved operational progress for the run in its URL and opens the committed report after success. Independent evaluation stays outside live processing. A stopped run can resume against existing validated checkpoints through an explicit resume action.
 
 Focused synthetic controls covered original-byte upload, held scans, duplicate active jobs, browser refresh, persisted failure and restart state, and automatic report display. The restricted runtime startup preflight passed. Manual testing and explicit approval are pending before Phase 12.
+
+### Restricted PDF analysis timeout follow-up
+
+The saved failed attempt recorded 180.72 s in PDF preprocessing against the 180 s analysis deadline. The short downstream timings were exception unwind and progress publication. Windows logged entry into Modern Standby during the attempt. Historical worker stderr was discarded, so the exact time spent asleep versus doing analysis cannot be reconstructed from these records.
+
+PDF analysis now renews the no-progress deadline when a physical page is accounted for, retains a 30-minute default overall active-time ceiling, and uses Windows active uptime to exclude standby. Timeout terminates the launcher and its worker descendants. Workflow progress distinguishes the failed stage from blocked dependents and gives a sanitized analysis error. Existing receipts and checkpoint formats remain compatible.
+
+Live synthetic PDF analysis and timeout recovery passed with ClamAV. The running restricted service also accepted and analyzed a fresh two-page synthetic control. Its already-loaded backend must be relaunched under the restricted account to load the updated watchdog and progress reporting. No financial run was resumed.

@@ -35,6 +35,7 @@ class WorkflowProgress:
         self.started = monotonic()
         self.active = []
         self.child_ms = []
+        self.failure = None
         self.data = {
             "run_id": str(run_id), "status": "running", "stage": "queued",
             "detail": None, "started_at": utc_now(), "recovery": recovery, "pages": {},
@@ -67,13 +68,20 @@ class WorkflowProgress:
         self.data["stages"][name]["status"] = "running"
         self.activity(name)
 
-    def leave(self, number, duration_ms, failed):
+    def leave(self, duration_ms, failure):
         name = self.active.pop()
         stage = self.data["stages"][name]
         stage["duration_ms"] = round((stage["duration_ms"] or 0) + max(0, duration_ms - self.child_ms.pop()))
         if self.child_ms:
             self.child_ms[-1] += duration_ms
-        stage["status"] = "failed" if failed else "complete"
+        if failure is None:
+            stage["status"] = "complete"
+        elif failure is self.failure:
+            stage["status"] = "blocked"
+        else:
+            self.failure = failure
+            stage["status"] = "failed"
+            self.data["failed_stage"] = name
         self.activity(self.active[-1] if self.active else name)
 
     def metric(self, number, name, value):
@@ -96,5 +104,9 @@ class WorkflowProgress:
             page["failed"] = sum(item.status == "failed" for item in result.pages)
 
     def finish(self, status, stage, detail=None):
+        if status in {"failed", "held"}:
+            for item in self.data["stages"].values():
+                if item["status"] == "pending":
+                    item["status"] = "blocked"
         self.data.update(status=status, stage=stage, detail=detail, finished_at=utc_now())
         self.save()

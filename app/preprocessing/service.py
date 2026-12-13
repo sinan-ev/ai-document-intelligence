@@ -8,6 +8,7 @@ import subprocess
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from uuid import UUID
 
 import psutil
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
 from app.core.performance import TRACE, measured, record
+from app.core.worker_process import run_worker_process
 from app.schemas.intake import Integrity
 from app.schemas.pdf_analysis import AnalysisOptions, PdfAnalysis
 from app.storage.intake import (
@@ -23,6 +25,25 @@ from app.storage.intake import (
 )
 
 MAX_MANIFEST_BYTES = 32 * 1024**2
+
+
+def analysis_clock():
+    """Use Windows active uptime so standby does not consume the worker's budget."""
+    if os.name == "nt":
+        import ctypes
+
+        ticks = ctypes.c_ulonglong()
+        if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+            return ticks.value / 10_000_000
+    return monotonic()
+
+
+def completed_analysis_pages(stage):
+    try:
+        with (stage / "worker-progress").open("rb") as source:
+            return int(source.read(12))
+    except (FileNotFoundError, PermissionError, ValueError):
+        return 0
 
 
 def analysis_request(settings, run_id, document_id, source_hash, options):
@@ -132,16 +153,16 @@ def run_worker(stage: Path, request: dict, timeout: float) -> PdfAnalysis:
         env["DOCINTEL_PERFORMANCE_TRACE"] = "1"
     record("worker_launch_attempts")
     try:
-        completed = subprocess.run(
-            [str(interpreter), "-I", str(script)], cwd=stage, env=env,
-            input=json.dumps(request).encode("ascii"), stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+        returncode = run_worker_process(
+            [str(interpreter), "-I", str(script)], env, stage, json.dumps(request).encode("ascii"), timeout,
+            heartbeat=lambda: completed_analysis_pages(stage), total_timeout=max(1800, timeout),
+            clock=analysis_clock,
         )
     except subprocess.TimeoutExpired:
         raise ExtractionError("pdf_worker_timeout") from None
     except OSError:
         raise ExtractionError("pdf_worker_unavailable") from None
-    if completed.returncode:
+    if returncode:
         raise ExtractionError("pdf_worker_failed")
     try:
         result = PdfAnalysis.model_validate_json(read_result(stage / "worker.json"))
@@ -206,6 +227,7 @@ class PdfAnalysisService:
                         if verified != receipt.integrity:
                             raise SecurityError("PDF changed after scan verification")
                         result = run_worker(stage, identity, settings.pdf_analysis_timeout_seconds)
+                        (stage / "worker-progress").unlink(missing_ok=True)
                         self.verify_identity(result, identity)
                         # The PDF worker has exited and this process still owns its slot.
                         verify_images(stage, result, parallel=True)

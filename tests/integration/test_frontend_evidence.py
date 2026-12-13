@@ -21,7 +21,7 @@ from app.api.intake import intake_router
 from app.api.workflow_progress import WorkflowProgress
 from app.core.browser_access import approve
 from app.core.config import load_settings
-from app.core.exceptions import StorageError
+from app.core.exceptions import ExtractionError
 from app.core.performance import measured, record
 from app.ingestion.service import IntakeService
 from app.main import create_app
@@ -316,7 +316,11 @@ def test_single_action_progress_persists_and_recovers_without_duplicate_jobs(set
         entered.set()
         assert released.wait(10)
         if len(calls) == 1:
-            raise StorageError("synthetic worker failure")
+            @measured(3, "stage")
+            def analyze():
+                raise ExtractionError("pdf_worker_timeout")
+
+            analyze()
         record("checkpoint_hits")
         return SimpleNamespace(document_id=receipt.attachments[0].attachment_id,
                                page_count=2, pages=[SimpleNamespace(status="extracted")] * 2)
@@ -352,7 +356,10 @@ def test_single_action_progress_persists_and_recovers_without_duplicate_jobs(set
         assert pending.result(10).status_code == 202
     with TestClient(application(), headers=headers) as fresh:
         failure = fresh.get(route).json()
-        assert failure["status"] == failure["stages"]["extraction"]["status"] == "failed"
+        assert failure["status"] == failure["stages"]["preprocessing"]["status"] == "failed"
+        assert failure["stages"]["extraction"]["status"] == "blocked"
+        assert failure["stages"]["reconstruction"]["status"] == failure["stages"]["chunking"]["status"] == "blocked"
+        assert "PDF analysis stopped" in failure["detail"]
         crashed = WorkflowProgress(settings.processed_dir, run, recovery=True)
         crashed.enter(4)
         interrupted = fresh.get(route).json()
