@@ -89,7 +89,10 @@ def remember(previous, question, findings):
         context.extend({field: calculation[field] for field in
                         ("value", "unit", "currency", "periods", "metric", "scope")}
                        for calculation in finding["calculations"])
-        context.extend({"quote": cite["quote"]} for cite in finding["citations"] if cite["quote"])
+        if finding.get("thread_facts"):
+            context.extend({"quote": fact["quote"]} for fact in finding["thread_facts"])
+        else:
+            context.extend({"quote": cite["quote"]} for cite in finding["citations"] if cite["quote"])
     entry = {"question": question, "verified_context": []}
     for item in context:
         proposed = [*entry["verified_context"], item]

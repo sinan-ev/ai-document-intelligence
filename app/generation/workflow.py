@@ -67,6 +67,14 @@ def read_verdict(engine, run_id, *, request_key=None, verdict_id=None):
                 or cite["original_sha256"] != (item.email_sha256 if item.payload.get("kind") == "email"
                                                else item.pdf_sha256)):
             raise StorageError("Verdict citation no longer matches committed evidence")
+    for finding in row.payload["findings"]:
+        cited = {(cite["revision_id"], cite["source_id"]) for cite in finding["citations"]}
+        for fact in finding.get("thread_facts", ()):
+            key = fact["revision_id"], fact["source_id"]
+            item = anchors.get(key)
+            if (key not in cited or item is None or item.payload.get("kind") != "email"
+                    or not fact["quote"] or not item.raw_text or fact["quote"] not in item.raw_text):
+                raise StorageError("Verdict thread fact no longer matches committed email evidence")
     return {"verdict_id": row.id, **row.payload}
 
 
@@ -294,7 +302,7 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progr
     payload = {
         "run_id": str(run_id), "email_sha256": receipt.email.sha256,
         "status": "completed_with_limitations" if limitations or plan["plan"]["unresolved"]
-        or any(item["status"] == "abstained" for item in findings) else "completed",
+        or any(item["status"] in {"partial", "abstained"} for item in findings) else "completed",
         "objective": plan["plan"]["objective"], "instructions": requests,
         "plan_id": plan["plan_id"], "findings": findings, "documents": stages,
         "limitations": limitations, "planning_uncertainties": plan["plan"]["unresolved"],

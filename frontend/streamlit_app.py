@@ -182,12 +182,17 @@ def display_finding(finding, token, run_id, documents, key):
         st.text(finding["reason"].replace("_", " "))
     if finding.get("decision"):
         st.text(f"Documented decision: {finding['decision']}")
-    if finding.get("answer"):
+    if finding.get("thread_facts"):
+        for fact in finding["thread_facts"]:
+            st.text(f"{fact['kind'].replace('_', ' ').capitalize()} (email thread) · {fact['quote']}")
+    elif finding.get("answer"):
         st.text(finding["answer"])
     elif finding["status"] == "reported":
         for citation in finding["citations"]:
             if citation.get("quote"):
                 st.text(citation["quote"])
+    if finding.get("approval", {}).get("status") == "abstained":
+        st.warning("Formal approval could not be established from verified evidence.")
     calculations = finding["calculations"]
     citations = finding["citations"]
     for index, calculation in enumerate(calculations):
@@ -210,11 +215,15 @@ def display_verdict(verdict, token, run_id, *, searchable=False):
     st.text(verdict["objective"])
     st.caption(f"Executive summary · {verdict['status'].replace('_', ' ').capitalize()}")
     findings = verdict["findings"]
-    answers = sum(item["status"] != "abstained" for item in findings)
-    answer, abstention, limits = st.columns(3)
+    answers = sum(item["status"] not in {"abstained", "partial"} for item in findings)
+    partial = sum(item["status"] == "partial" for item in findings)
+    columns = st.columns(4 if partial else 3)
+    answer, abstention, limits = columns[:3]
     answer.metric("Answered", answers)
-    abstention.metric("Abstained", len(findings) - answers)
+    abstention.metric("Abstained", len(findings) - answers - partial)
     limits.metric("Recorded limitations", len(verdict["limitations"]))
+    if partial:
+        columns[3].metric("Partial", partial)
     with st.expander("Applicable and superseded instructions", expanded=True):
         for instruction in verdict["instructions"]:
             st.text(f"{instruction['status'].title()}: {instruction['request']}")
