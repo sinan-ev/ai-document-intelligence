@@ -15,6 +15,7 @@ from app.core.logging import Stage
 from app.core.performance import measured
 from app.core.exceptions import StorageError
 from app.generation.prompt_evidence import bounded_evidence, task_retrieval_order
+from app.generation.reconciliation import established_reconciliation
 from app.generation.thread_evidence import ProposedThreadFact, requested_thread_facts, thread_quotes
 from app.planning.service import FORMAL_DECISION_REQUEST, MODEL, PlanningError, StrictModel, structured_call
 from app.storage.document import digest
@@ -401,14 +402,28 @@ def verify_finding(proposal, task, allowed, sources, scopes, aliases, blocked, i
             if step.operation == "reconcile":
                 if not compound:
                     raise VerificationError("unplanned_compound_operation")
-                basis, equation = reconciliation_basis(step.basis, allowed, aliases, sources, scopes, operands, inputs)
-                value, total, directions = reconcile(operands, equation)
-                cited.add(basis)
+                if step.basis is not None:
+                    basis, equation = reconciliation_basis(step.basis, allowed, aliases, sources, scopes, operands, inputs)
+                    value, total, directions = reconcile(operands, equation)
+                    cited.add(basis)
+                    basis_receipt = {"revision_id": basis[0], "source_id": basis[1]}
+                else:
+                    proof = established_reconciliation(
+                        operands, inputs, sources, scopes, lambda key: source_operand(key, sources, scopes, blocked),
+                    )
+                    value, total, directions = reconcile(operands, directions=proof.directions)
+                    cited.update(proof.evidence)
+                    basis_receipt = {
+                        "relationship": proof.relationship, "operand_roles": list(proof.roles),
+                        "liability_presentation": proof.liability_presentation,
+                        "evidence": [{"revision_id": revision, "source_id": source}
+                                     for revision, source in proof.evidence],
+                    }
                 rounded = False
                 reconciliation = {"reconciliation": {
                     "calculated_total": format(total, "f"), "reported_total": inputs[-1]["value"],
                     "component_directions": ["add" if sign > 0 else "subtract" for sign in directions],
-                    "basis": {"revision_id": basis[0], "source_id": basis[1]},
+                    "basis": basis_receipt,
                     "status": "balanced" if value.value == 0 else "difference_detected",
                 }}
             else:
@@ -732,9 +747,12 @@ def reason(settings, plan, documents, identities, *, retained=(), strict_quotes=
         system += (
             " For a compound task use mode compound. Fulfill every required operation and its stated periods. "
             "Use citations for the original reported values when retrieve is required. Propose only the planned "
-            "calculation operations, including intermediates. For reconcile give the direct component E IDs in the "
-            "order of the documentary equation and put the reported control E ID last. Set basis to the E ID of "
-            "the equation on the control's page. Keep source signs and use the exact printed equation. "
+            "calculation operations, including intermediates. For reconcile give the direct component E IDs and "
+            "put the reported control E ID last. If a printed equation is available on the control's page, "
+            "cite its E ID as basis and list components in equation order. Otherwise leave basis null and use only "
+            "complete labeled balance-sheet totals with a common verified scope, period and units. "
+            "The verifier derives directions from recognized roles and documented presentation. Never infer signs "
+            "by choosing the result that matches the reported control. "
             "For conclude, list verified calculation R IDs in conclusions. Supply no free-text conclusion or formal "
             "decision. Abstain if any required operation lacks verified inputs or authority."
         )

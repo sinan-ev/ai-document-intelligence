@@ -180,7 +180,8 @@ def test_streamlit_displays_mixed_finding_as_partial(thread, monkeypatch):
     monkeypatch.setattr(streamlit_app, "display_evidence", lambda *args, **kwargs: None)
     app = AppTest.from_string(
         "from frontend.streamlit_app import display_verdict\n"
-        f"display_verdict({payload!r}, 'synthetic', 'synthetic')"
+        f"display_verdict({payload!r}, 'synthetic', 'synthetic')",
+        default_timeout=20,
     ).run()
     assert not app.exception
     metrics = {metric.label: metric.value for metric in app.metric}

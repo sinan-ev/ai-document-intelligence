@@ -66,8 +66,8 @@ def require_compatible_operands(operands):
 
 
 @measured(11, "decimal_calculation")
-def reconcile(operands: list[Operand], equation: str):
-    """Check reported components and the control against a verbatim documentary equation."""
+def reconcile(operands: list[Operand], equation: str | None = None, *, directions: tuple[int, ...] = ()):
+    """Check a control total against components using verified directions."""
     if not 3 <= len(operands) <= 32:
         raise VerificationError("reconciliation_arity")
     require_compatible_operands(operands)
@@ -77,6 +77,23 @@ def reconcile(operands: list[Operand], equation: str):
     ids = [key for item in operands for key in item.ids]
     if len(ids) != len(set(ids)):
         raise VerificationError("duplicate_reconciliation_operand")
+    if equation is not None:
+        if directions:
+            raise VerificationError("reconciliation_basis_unverified")
+        directions = equation_directions(operands, equation)
+    if len(directions) != len(operands) - 1 or any(type(sign) is not int or sign not in {-1, 1} for sign in directions):
+        raise VerificationError("reconciliation_basis_unverified")
+    with localcontext() as ctx:
+        ctx.prec = 160
+        total = sum((operand.value * sign for operand, sign in zip(operands[:-1], directions, strict=True)), Decimal(0))
+        residual = total - control.value
+        if ctx.flags[Inexact]:
+            raise VerificationError("reconciliation_precision_unverified")
+    return Operand(residual, tuple(ids), control.periods, control.scope, control.metric,
+                   control.unit, control.currency, control.scale), total, directions
+
+
+def equation_directions(operands, equation):
     labels = [" ".join(item.metric.casefold().split()) for item in operands]
     if len(set(labels)) != len(labels) or any("=" in label for label in labels) or len(equation) > 1200:
         raise VerificationError("reconciliation_basis_unverified")
@@ -88,15 +105,7 @@ def reconcile(operands: list[Operand], equation: str):
     match = re.fullmatch(pattern + r"\.?", expression)
     if not match:
         raise VerificationError("reconciliation_basis_unverified")
-    directions = tuple(-1 if sign == "-" else 1 for sign in match.groups())
-    with localcontext() as ctx:
-        ctx.prec = 160
-        total = sum((operand.value * sign for operand, sign in zip(operands[:-1], directions, strict=True)), Decimal(0))
-        residual = total - control.value
-        if ctx.flags[Inexact]:
-            raise VerificationError("reconciliation_precision_unverified")
-    return Operand(residual, tuple(ids), control.periods, control.scope, control.metric,
-                   control.unit, control.currency, control.scale), total, directions
+    return tuple(-1 if sign == "-" else 1 for sign in match.groups())
 
 
 @measured(11, "decimal_calculation")

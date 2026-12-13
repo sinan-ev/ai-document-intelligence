@@ -138,6 +138,152 @@ def test_reconciliation_returns_a_discrepancy_without_claiming_balance(evidence)
     assert result["conclusions"][-1]["outcome"] == "difference_detected"
 
 
+@pytest.fixture
+def balance_rows(evidence):
+    rows = {row["id"]: row for row in evidence if row["id"] != "unit:equation"}
+    for identifier, label in (("assets", "Total assets"), ("liabilities", "Total current liabilities"),
+                              ("adjustments", "Total non-current liabilities")):
+        header = rows["unit:" + identifier]
+        header["raw_text"] = label
+    for name in ("fact:closing", "fact:debt", "fact:adjusted", "fact:total"):
+        row = rows[name]
+        payload = row["payload"]
+        payload.update(role="value", parent_table="statement-p2")
+        header = rows["unit:" + payload["links"]["row_headers"][0]]
+        header["payload"].update(kind="cell", role="row_header", parent_table="statement-p2")
+    non_current = rows["fact:adjusted"]
+    non_current.update(raw_text="25", numeric_value="25")
+    non_current["payload"]["attributes"].update(numeric_literal="25", sign="unsigned")
+    return rows
+
+
+def verify_balance(rows, components=("closing", "debt", "adjusted"), control="total", basis=None):
+    document = {"revision_id": REVISION, "results": [{"evidence": list(rows.values())}]}
+    sources, scopes, eligible, aliases = verdict.evidence_catalog([document])
+    refs = {key[1]: alias for alias, key in aliases.items()}
+    operands = [refs["fact:" + name] for name in (*components, control)]
+    task = planning.BusinessTask(**task_fields(
+        objective="Report total assets, liabilities and net assets and reconcile the reported balance.",
+        periods=[AFTER], required_operations=[{"operation": name, "periods": [AFTER]}
+                                              for name in ("retrieve", "reconcile", "conclude")],
+    )).model_dump()
+    proposal = verdict.ProposedFinding.model_validate({
+        "task": "T1", "mode": "compound", "citations": operands,
+        "calculations": [{"key": "R1", "operation": "reconcile", "operands": operands, "basis": basis}],
+        "conclusions": ["R1"],
+    })
+    return verdict.verify_finding(proposal, task, eligible["T1"], sources, scopes, aliases, set(), IDENTITY)
+
+
+def test_registered_relationship_does_not_require_a_printed_equation(balance_rows):
+    result = verify_balance(balance_rows)
+    item, = result["calculations"]
+    assert item["value"] == "0" and item["reconciliation"]["calculated_total"] == "700"
+    assert item["reconciliation"]["component_directions"] == ["add", "subtract", "subtract"]
+    receipt = item["reconciliation"]["basis"]
+    assert receipt["relationship"] == "net_assets"
+    assert receipt["operand_roles"] == ["assets", "current_liabilities", "non_current_liabilities", "net_assets"]
+    assert {entry["source_id"] for entry in receipt["evidence"]} == {
+        "unit:assets", "unit:liabilities", "unit:adjustments", "unit:net",
+    }
+    assert result["conclusions"][0]["outcome"] == "balanced"
+
+
+def test_cross_page_roles_need_a_common_verified_statement(balance_rows):
+    for name in ("fact:debt", "fact:adjusted", "unit:liabilities", "unit:adjustments"):
+        row = balance_rows[name]
+        row["page"] = 3
+        row["payload"]["parent_table"] = "statement-p3"
+    for page, name, text in ((3, "scope-p3", "Scope: entire company"),
+                             (2, "statement-p2", "Consolidated statement of financial position"),
+                             (3, "statement-p3", "Consolidated statement of financial position (continued)")):
+        row = copy.deepcopy(balance_rows["unit:scope"])
+        row["id"], row["raw_text"], row["page"] = "unit:" + name, text, page
+        row["payload"]["id"] = name
+        balance_rows[row["id"]] = row
+    result = verify_balance(balance_rows)
+    item = result["calculations"][0]
+    assert item["value"] == "0"
+    assert {(cite["source_id"], cite["page"]) for cite in result["citations"]} >= {
+        ("unit:statement-p2", 2), ("unit:statement-p3", 3), ("fact:debt", 3),
+    }
+    balance_rows["unit:statement-p3"]["raw_text"] = "Group balance sheet (continued)"
+    with pytest.raises(VerificationError, match="reconciliation_statement_unverified"):
+        verify_balance(balance_rows)
+
+
+def test_signed_liabilities_need_linked_presentation_evidence(balance_rows):
+    for name, literal, value in (("fact:debt", "(275)", "-275"), ("fact:adjusted", "(25)", "-25")):
+        row = balance_rows[name]
+        row.update(raw_text=literal, numeric_value=value)
+        row["payload"]["attributes"].update(numeric_literal=literal, sign="negative")
+    with pytest.raises(VerificationError, match="reconciliation_sign_unverified"):
+        verify_balance(balance_rows)
+    balance_rows["unit:footnote"]["raw_text"] = "Current liabilities are shown as deductions."
+    with pytest.raises(VerificationError, match="reconciliation_sign_unverified"):
+        verify_balance(balance_rows)
+    balance_rows["unit:footnote"]["raw_text"] = "Liabilities are shown as deductions."
+    item = verify_balance(balance_rows)["calculations"][0]
+    assert item["value"] == "0"
+    assert item["reconciliation"]["component_directions"] == ["add", "add", "add"]
+    assert item["reconciliation"]["basis"]["liability_presentation"] == "signed_deductions"
+    balance_rows["fact:debt"].update(raw_text="275", numeric_value="275")
+    balance_rows["fact:debt"]["payload"]["attributes"].update(numeric_literal="275", sign="unsigned")
+    with pytest.raises(VerificationError, match="reconciliation_sign_unverified"):
+        verify_balance(balance_rows)
+
+
+@pytest.mark.parametrize(("edits", "reason"), [
+    ({"currency": "USD"}, "incompatible_scope_unit_currency_or_period"),
+    ({"reported_scale": "thousands"}, "incompatible_scope_unit_currency_or_period"),
+    ({"periods": [BEFORE]}, "incompatible_comparison_periods"),
+])
+def test_registered_relationship_still_requires_compatible_operands(balance_rows, edits, reason):
+    balance_rows["fact:debt"]["payload"]["attributes"].update(edits)
+    with pytest.raises(VerificationError, match=reason):
+        verify_balance(balance_rows)
+
+
+def test_registered_relationship_rejects_incomplete_or_overlapping_roles(balance_rows):
+    with pytest.raises(VerificationError, match="reconciliation_relationship_unverified"):
+        verify_balance(balance_rows, ("closing", "debt"))
+    liability = copy.deepcopy(balance_rows["fact:debt"])
+    liability.update(id="fact:liabilities", raw_text="300", numeric_value="300")
+    liability["payload"]["id"] = "liabilities"
+    liability["payload"]["attributes"]["numeric_literal"] = "300"
+    liability["payload"]["links"]["row_headers"] = ["total-liabilities"]
+    header = copy.deepcopy(balance_rows["unit:liabilities"])
+    header.update(id="unit:total-liabilities", raw_text="Total liabilities")
+    header["payload"]["id"] = "total-liabilities"
+    balance_rows[header["id"]] = header
+    balance_rows[liability["id"]] = liability
+    assert verify_balance(balance_rows, ("closing", "liabilities"))["calculations"][0]["value"] == "0"
+    with pytest.raises(VerificationError, match="reconciliation_relationship_unverified"):
+        verify_balance(balance_rows, ("closing", "debt", "adjusted", "liabilities"))
+    assert verify_balance(balance_rows, ("debt", "adjusted"), "liabilities")["calculations"][0]["value"] == "0"
+    liability.update(raw_text="301", numeric_value="301")
+    liability["payload"]["attributes"]["numeric_literal"] = "301"
+    with pytest.raises(VerificationError, match="conflicting_reconciliation_role"):
+        verify_balance(balance_rows)
+    with pytest.raises(VerificationError, match="conflicting_reconciliation_role"):
+        verify_balance(balance_rows, ("closing", "liabilities"))
+    assert verify_balance(balance_rows, ("debt", "adjusted"), "liabilities")["calculations"][0]["value"] == "-1"
+
+
+def test_omitting_a_conflicting_printed_equation_cannot_bypass_it(balance_rows):
+    row = copy.deepcopy(balance_rows["unit:scope"])
+    row.update(id="unit:printed-equation", raw_text="Net assets = Total assets + Total current liabilities")
+    balance_rows[row["id"]] = row
+    with pytest.raises(VerificationError, match="reconciliation_basis_unverified"):
+        verify_balance(balance_rows)
+
+
+def test_matching_arithmetic_cannot_promote_an_unverified_subtotal(balance_rows):
+    balance_rows["unit:liabilities"]["raw_text"] = "Trade and other payables"
+    with pytest.raises(VerificationError, match="reconciliation_basis_unverified"):
+        verify_balance(balance_rows)
+
+
 @pytest.mark.parametrize(("identifier", "update", "error"), [
     ("fact:debt", {"currency": "USD"}, "incompatible_scope_unit_currency_or_period"),
     ("fact:debt", {"reported_scale": "thousands"}, "incompatible_scope_unit_currency_or_period"),

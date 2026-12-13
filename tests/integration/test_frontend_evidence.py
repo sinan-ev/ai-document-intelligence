@@ -532,8 +532,22 @@ def test_saved_chart_renders_raw_values_and_coordinate_uncertainty():
     from app.preprocessing.service import read_checked_manifest
 
     receipt = json.loads(read_checked_manifest(Path(folder).resolve()))
-    page, candidate = next((page, element) for page in receipt["pages"] for region in page["regions"]
-                           for element in region["elements"] if "chart" in element["attributes"])
+    page, region, candidate = next(
+        (page, region, element) for page in receipt["pages"] for region in page["regions"]
+        for element in region["elements"] if "chart" in element["attributes"]
+    )
+    attributes = candidate["attributes"]
+    assert candidate["supporting"] and candidate["bbox"]
+    assert attributes["input_artifact_sha256"] in {attempt["input_artifact_sha256"] for attempt in region["attempts"]}
+    assert attributes["relationship_coordinates"] == "unverified"
+    sources = {element["element_id"]: element for region in page["regions"] for element in region["elements"]}
+    matched = [(text, anchor) for text, anchor in attributes["text_anchors"].items()
+               if anchor["status"] == "matched_native_text"]
+    assert matched
+    for text, anchor in matched:
+        original = sources[anchor["source_element_id"]]
+        assert original["bbox"] == anchor["bbox"]
+        assert original["raw_text"].strip() == text
     ui = AppTest.from_string(
         "import json\nfrom frontend.streamlit_app import display_extraction\n"
         f"display_extraction(json.loads({json.dumps(page)!r}))\n"

@@ -11,7 +11,7 @@ import pytest
 from app.core.config import load_settings
 from app.core.logging import configure_logging
 from app.planning.service import (
-    PlanningError, ProposedPlan, commit_plan, committed_conversation, ground_dates, plan_revision, read_plan, validate_plan,
+    PlanningError, ProposedPlan, committed_conversation, ground_dates, plan_revision, read_plan, validate_plan,
 )
 from app.retrieval.service import RERANKER_REVISION, apply_reranking, read_evidence, retrieve_plan, rrf
 from app.storage.postgres import open_engine
@@ -33,6 +33,17 @@ def system():
         yield engine, settings
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def saved_plan(system):
+    if not PLAN.is_file():
+        pytest.skip("requires the saved synthetic plan export matching the committed fixture")
+    engine, _ = system
+    exported = json.loads(PLAN.read_text(encoding="utf-8"))
+    committed = read_plan(engine, REVISION, exported["plan_id"])
+    assert committed == exported
+    return committed
 
 
 def test_plan_does_not_authorize_cloud_or_fabricated_provenance():
@@ -120,14 +131,14 @@ def test_live_planning(system):
     print(json.dumps(result["audit"]))
 
 
-def test_authorized_committed_plan_route(system, pre_scanned):
+def test_authorized_committed_plan_route(system, pre_scanned, saved_plan):
     from app.main import create_app
 
-    engine, settings = system
+    _, settings = system
     fixtures, identities = pre_scanned
     settings = settings.model_copy(update={"originals_dir": fixtures.originals_dir,
                                            "intake_api_key": fixtures.intake_api_key})
-    plan = commit_plan(engine, json.loads(PLAN.read_text(encoding="utf-8")))
+    plan = saved_plan
     run, document = identities["business"]
     resource = f"/intake/{run}/attachments/{document}/storage/{REVISION}/plan"
     headers = {"Authorization": "Bearer synthetic-intake-token"}
@@ -143,15 +154,13 @@ def test_authorized_committed_plan_route(system, pre_scanned):
     asyncio.run(check())
 
 
-def test_live_retrieval(system):
+def test_live_retrieval(system, saved_plan, tmp_path):
     if os.getenv("STEP10_MODELS") != "1":
         pytest.skip("set STEP10_MODELS=1 once both pinned models and Neo4j are ready")
     engine, settings = system
-    plan = json.loads(PLAN.read_text(encoding="utf-8"))
-    committed = commit_plan(engine, plan)
-    assert committed == plan == commit_plan(engine, plan)
+    committed = saved_plan
     with pytest.raises(PlanningError, match="committed_plan_not_found"):
-        read_plan(engine, "0" * 64, plan["plan_id"])
+        read_plan(engine, "0" * 64, committed["plan_id"])
     reranker = os.getenv("STEP10_RERANKER", "1") == "1"
     response = retrieve_plan(engine, settings, REVISION, committed["plan"], use_reranker=reranker)
     assert response["reranker_status"] == ("complete" if reranker else "disabled")
@@ -184,8 +193,7 @@ def test_live_retrieval(system):
     print("Target evidence ranks", {
         channel: min(index for index, key in enumerate(comparison[channel], 1) if key in target_chunks)
         for channel in ("relational_only_rrf", "rrf", "reranked") if channel in comparison})
-    Path(".cache/step10-synthetic-retrieval.json").write_text(json.dumps(response, ensure_ascii=False, indent=2),
-                                                            encoding="utf-8")
+    (tmp_path / "retrieval.json").write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
     assert any(result["channels"]["exact_sql"] for result in response["results"])
     print(response["model_timing"], [
         {key: len(value) for key, value in result["channels"].items()} | {"protected": len(result["protected_ids"])}
