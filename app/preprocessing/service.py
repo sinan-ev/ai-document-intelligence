@@ -19,12 +19,13 @@ from app.core.performance import TRACE, measured, record
 from app.core.worker_process import run_worker_process
 from app.schemas.intake import Integrity
 from app.preprocessing.render_batches import RenderStoragePause, render_stage_lock, require_disk_space
-from app.schemas.pdf_analysis import RENDER_LAYOUT_REVISION, AnalysisOptions, PdfAnalysis
+from app.schemas.pdf_analysis import CLASSIFIER_REVISION, RENDER_LAYOUT_REVISION, AnalysisOptions, PdfAnalysis
 from app.storage.intake import (
     CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact,
 )
 
 MAX_MANIFEST_BYTES = 32 * 1024**2
+MAX_DERIVED_RECEIPT_BYTES = 256 * 1024**2
 
 
 def analysis_clock():
@@ -51,6 +52,7 @@ def analysis_request(settings, run_id, document_id, source_hash, options):
         "version": 1, "run_id": str(run_id), "document_id": str(document_id),
         "sha256": source_hash, "options": options.model_dump(mode="json"),
         "max_pages": settings.max_document_pages, "region_crop_revision": RENDER_LAYOUT_REVISION,
+        "classifier_revision": CLASSIFIER_REVISION,
     }
 
 
@@ -58,8 +60,13 @@ def analysis_revision(identity: dict) -> str:
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def read_checked_manifest(folder: Path, expected_sha256: str | None = None) -> bytes:
-    data = read_result(folder / "manifest.json")
+def read_checked_manifest(
+    folder: Path,
+    expected_sha256: str | None = None,
+    *,
+    max_bytes: int = MAX_MANIFEST_BYTES,
+) -> bytes:
+    data = read_result(folder / "manifest.json", max_bytes=max_bytes)
     digest = sha256(data).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
         raise StorageError("Retrieval part identity mismatch")
@@ -71,20 +78,20 @@ def read_checked_manifest(folder: Path, expected_sha256: str | None = None) -> b
     return data
 
 
-def stage_manifest(stage: Path, data: bytes) -> None:
-    if len(data) > MAX_MANIFEST_BYTES:
+def stage_manifest(stage: Path, data: bytes, *, max_bytes: int = MAX_MANIFEST_BYTES) -> None:
+    if len(data) > max_bytes:
         raise StorageError("Manifest exceeds its limit")
     integrity = write_artifact(stage / "manifest.json", [data])
     write_artifact(stage / "manifest.sha256", [integrity.sha256.encode("ascii")])
 
 
 @measured(None, "artifact_manifest_read")
-def read_result(path: Path) -> bytes:
+def read_result(path: Path, *, max_bytes: int = MAX_MANIFEST_BYTES) -> bytes:
     check_path(path)
     with path.open("rb") as handle:
-        data = handle.read(MAX_MANIFEST_BYTES + 1)
+        data = handle.read(max_bytes + 1)
     record("artifact_manifest_read_bytes", len(data))
-    if len(data) > MAX_MANIFEST_BYTES:
+    if len(data) > max_bytes:
         raise StorageError("Analysis manifest exceeds its limit")
     return data
 

@@ -6,10 +6,12 @@ from math import isfinite
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from pydantic import ValidationError
 
 from app.core.exceptions import StorageError
+from app.core.compute import effective_compute_device
 from app.core.performance import record
 from app.preprocessing.service import read_checked_manifest, stage_manifest
 from app.schemas.extracted_pdf import Attempt, SourceElement
@@ -27,36 +29,49 @@ def job_fingerprint(job: dict) -> str:
     return sha256(_encode(job)).hexdigest()
 
 
-def model_fingerprint(tool: str, cache_dir: Path, worker_env: Path | None = None) -> str:
+def model_fingerprint(
+    tool: str,
+    cache_dir: Path,
+    worker_env: Path | None = None,
+    *,
+    component_hashes: dict | None = None,
+) -> str:
     """Hash engine code, installed package metadata and the actual model bytes."""
     digest = sha256(_encode(tool))
 
-    def include(root, names):
+    details = {"source": {}, "environment": {}, "model": {}}
+
+    def include(component, root, names):
+        values = details.setdefault(component, {})
         for name in sorted(names):
             digest.update(_encode(name))
             path = root / name
             check_path(path.absolute())
             try:
                 with path.open("rb") as handle:
-                    digest.update(file_digest(handle, "sha256").digest())
+                    file_hash = file_digest(handle, "sha256").digest()
+                    digest.update(file_hash)
+                    values[name] = file_hash.hex()
             except FileNotFoundError:
                 digest.update(b"missing")
+                values[name] = "missing"
 
-    include(Path(__file__).parent, ("pdf_worker.py", "pdf_adapters.py", "image_geometry.py", "native_geometry.py",
-                                  "ruled_table.py", "visual_vl.py"))
+    include("source", Path(__file__).parent, ("pdf_worker.py", "pdf_adapters.py", "image_geometry.py",
+                                               "native_geometry.py", "ruled_table.py", "visual_vl.py"))
     if worker_env is not None:
-        include(worker_env, ("pyvenv.cfg",))
+        include("environment", worker_env, ("pyvenv.cfg",))
         packages = (worker_env / "Lib/site-packages" if (worker_env / "Lib").is_dir()
                     else next(iter(sorted(worker_env.glob("lib/python*/site-packages"))), worker_env))
-        include(packages, [p.relative_to(packages).as_posix() for p in packages.glob("*.dist-info/METADATA")])
+        include("environment", packages,
+                [p.relative_to(packages).as_posix() for p in packages.glob("*.dist-info/METADATA")])
         if tool == "Docling":
-            include(packages, (
+            include("environment", packages, (
                 "rapidocr/models/PP-OCRv6_det_small.onnx",
                 "rapidocr/models/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
                 "rapidocr/models/PP-OCRv6_rec_small.onnx",
             ))
     if tool == "PaddleOCR-VL":
-        include(cache_dir, [
+        include("model", cache_dir, [
             "bin/llama-server.exe",
             "PaddleOCR-VL-1.5/PaddleOCR-VL-1.5.gguf",
             "PaddleOCR-VL-1.5-mmproj/PaddleOCR-VL-1.5-mmproj.gguf",
@@ -65,9 +80,12 @@ def model_fingerprint(tool: str, cache_dir: Path, worker_env: Path | None = None
     elif tool != "PyMuPDF":
         roots = ([cache_dir / name for name in ("PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec")]
                  if tool == "PaddleOCR" else [cache_dir])
-        include(cache_dir, [p.relative_to(cache_dir).as_posix() for root in roots for p in root.rglob("*")
-                            if p.is_file() and p.suffix.lower() in
-                            {".yml", ".yaml", ".json", ".pdiparams", ".safetensors", ".exe", ".dll", ".traineddata"}])
+        include("model", cache_dir, [p.relative_to(cache_dir).as_posix() for root in roots for p in root.rglob("*")
+                                      if p.is_file() and p.suffix.lower() in
+                                      {".yml", ".yaml", ".json", ".pdiparams", ".safetensors", ".exe", ".dll", ".traineddata"}])
+    if component_hashes is not None:
+        component_hashes.clear()
+        component_hashes.update(details)
     return digest.hexdigest()
 
 
@@ -159,7 +177,7 @@ def extraction_config_fingerprint(
         "analysis_sha256": analysis_sha256,
         "revision": revision,
         "paddle_vl_enabled": bool(settings.paddle_vl_enabled),
-        "compute_device": settings.compute_device,
+        "compute_device": effective_compute_device(settings),
         "ocr_batch_size": int(settings.ocr_batch_size),
         "document_workers": int(settings.document_workers),
     }
@@ -190,6 +208,17 @@ def read_batch_checkpoint(
         raise StorageError("Unexpected extraction checkpoint tool")
     if tool not in expected_model_fps or payload.get("model_fingerprint") != expected_model_fps[tool]:
         raise StorageError("Extraction checkpoint engine or model mismatch")
+    components = payload.get("model_fingerprint_components")
+    if components is not None and (
+        not isinstance(components, dict)
+        or set(components) != {"source", "environment", "model"}
+        or any(not isinstance(group, dict) or any(
+            not isinstance(name, str) or not isinstance(value, str)
+            or (value != "missing" and (len(value) != 64 or any(c not in "0123456789abcdef" for c in value)))
+            for name, value in group.items()
+        ) for group in components.values())
+    ):
+        raise StorageError("Invalid extraction checkpoint fingerprint diagnostics")
     entries = payload.get("jobs")
     if not isinstance(entries, list) or not entries:
         raise StorageError("Incomplete extraction batch checkpoint")
@@ -245,16 +274,10 @@ class BatchCheckpointStore:
         self.expected_meta = expected_meta
 
     def prepare(self) -> None:
-        for path in (self.dir, self.meta_dir, self.batches_dir):
-            check_path(path)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        for orphan in self.dir.glob(".p-*"):
-            shutil.rmtree(orphan, ignore_errors=True)
-        if self.batches_dir.exists():
-            for orphan in self.batches_dir.glob(".p-*"):
-                shutil.rmtree(orphan, ignore_errors=True)
-
-        if self.meta_dir.exists():
+        check_path(self.root)
+        check_path(self.dir)
+        self.root.mkdir(parents=True, exist_ok=True)
+        if self.dir.exists() and self.meta_dir.exists():
             try:
                 meta = json.loads(read_checked_manifest(self.meta_dir))
                 if (not isinstance(meta, dict) or meta.get("format") != CHECKPOINT_FORMAT
@@ -262,9 +285,13 @@ class BatchCheckpointStore:
                     raise StorageError("Stale extraction checkpoint metadata")
             except (StorageError, OSError, ValueError):
                 record("extraction_checkpoint_rejections")
-                shutil.rmtree(self.dir, ignore_errors=True)
-                self.dir.mkdir(parents=True, exist_ok=True)
+                self._preserve_existing_directory()
+        elif self.dir.exists() and any(self.dir.iterdir()):
+            # An interrupted or incomplete directory is evidence too; never erase it
+            # merely because it lacks a valid metadata receipt.
+            self._preserve_existing_directory()
 
+        self.dir.mkdir(parents=True, exist_ok=True)
         self.batches_dir.mkdir(parents=True, exist_ok=True)
         if not self.meta_dir.exists():
             with TemporaryDirectory(prefix=".p-", dir=self.dir) as tmp:
@@ -275,6 +302,12 @@ class BatchCheckpointStore:
                 )
                 stage.rename(self.meta_dir)
 
+    def _preserve_existing_directory(self) -> Path:
+        preserved = self.root / f".preserved-ckpt-{self.dir.name}-{uuid4().hex}"
+        check_path(preserved)
+        self.dir.rename(preserved)
+        return preserved
+
     def save_batch(
         self,
         phase: str,
@@ -283,6 +316,7 @@ class BatchCheckpointStore:
         batch_reports: dict[str, tuple[Attempt, list]],
         *,
         model_fp: str,
+        model_fp_components: dict | None = None,
     ) -> int:
         completed_entries = []
         for job in batch_jobs:
@@ -316,6 +350,8 @@ class BatchCheckpointStore:
                 "tool": tool,
                 "config_fingerprint": self.config_fp,
                 "model_fingerprint": model_fp,
+                **({"model_fingerprint_components": model_fp_components}
+                   if model_fp_components is not None else {}),
                 "jobs": completed_entries,
             }
             stage_manifest(stage, _encode(payload))
@@ -365,10 +401,151 @@ class BatchCheckpointStore:
                     record("extraction_checkpoint_rejections")
                 else:
                     bucket[key] = (attempt, elements)
+        compatible = self.recover_compatible_checkpoints(
+            phase, pending, model_fps
+        )
+
+        for tool, entries in compatible.items():
+            bucket = resumed.setdefault(tool, {})
+
+            for key, result in entries.items():
+                if (tool, key) in duplicates:
+                    continue
+
+                if key not in bucket:
+                    bucket[key] = result
+
         resumed = {tool: bucket for tool, bucket in resumed.items() if bucket}
         if resumed:
             record("extraction_checkpoint_jobs_resumed", sum(len(b) for b in resumed.values()))
         return resumed
+
+    def historical_config_compatible(self, identity, config):
+        context = getattr(self, "execution_context", None)
+
+        if context is None:
+            return False
+
+        settings, revision_num = context
+
+        expected = extraction_config_fingerprint(
+            settings,
+            identity["run_id"],
+            identity["document_id"],
+            identity["pdf_sha256"],
+            identity["analysis_sha256"],
+            identity["revision"],
+            revision_num,
+        )
+
+        return expected == config
+
+    def recover_compatible_checkpoints(
+        self, phase, pending, model_fps
+    ):
+        recovered = {}
+        conflicts = set()
+
+        expected = {
+            tool: {job["key"]: job for job in jobs}
+            for tool, jobs in pending.items()
+            if jobs
+        }
+
+        candidates = sorted(
+            list(self.root.glob("ckpt-*")) +
+            list(self.root.glob(".preserved-ckpt-*"))
+        )
+
+        for candidate in candidates:
+            if candidate == self.dir:
+                continue
+
+            try:
+                check_path(candidate)
+
+                meta = json.loads(
+                    read_checked_manifest(candidate / "meta")
+                )
+
+                if meta.get("format") != CHECKPOINT_FORMAT:
+                    continue
+
+                identity = meta.get("identity", {})
+
+                if any(
+                    identity.get(key) != self.expected_meta.get(key)
+                    for key in (
+                        "run_id", "document_id", "pdf_sha256"
+                    )
+                ):
+                    continue
+
+                config = meta.get("config_fingerprint")
+
+                if not isinstance(config, str):
+                    continue
+
+                required = (
+                    "run_id", "document_id", "pdf_sha256",
+                    "analysis_sha256", "revision"
+                )
+
+                if any(not identity.get(key) for key in required):
+                    continue
+
+                if config != self.config_fp:
+                    if not self.historical_config_compatible(
+                        identity, config
+                    ):
+                        continue
+
+                for batch in sorted((candidate / "b").iterdir()):
+                    if not batch.is_dir():
+                        continue
+
+                    if not batch.name.startswith(f"{phase[0]}-"):
+                        continue
+
+                    try:
+                        tool, entries = read_batch_checkpoint(
+                            batch,
+                            expected_phase=phase,
+                            expected_config_fp=config,
+                            expected_model_fps=model_fps,
+                            expected_jobs_by_tool=expected,
+                        )
+                    except (StorageError, OSError, ValueError):
+                        continue
+
+                    bucket = recovered.setdefault(tool, {})
+
+                    for key, attempt, elements in entries:
+                        marker = (tool, key)
+
+                        if marker in conflicts:
+                            continue
+
+                        if key in bucket:
+                            previous_attempt, previous_elements = bucket[key]
+
+                            if (
+                                previous_attempt.status != attempt.status
+                                or previous_elements != elements
+                            ):
+                                bucket.pop(key)
+                                conflicts.add(marker)
+                        else:
+                            bucket[key] = (attempt, elements)
+
+            except (StorageError, OSError, ValueError):
+                continue
+
+        return {
+            tool: entries
+            for tool, entries in recovered.items()
+            if entries
+        }
 
     def cleanup(self) -> None:
         if self.dir.exists():

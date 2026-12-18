@@ -20,7 +20,8 @@ def test_streamlit_cli_runs_frontend_in_browser_session(tmp_path):
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
-    env = os.environ | {"DATA_DIR": str(tmp_path), "INTAKE_API_KEY": "synthetic-streamlit-entrypoint"}
+    env = os.environ | {"DATA_DIR": str(tmp_path), "INTAKE_API_KEY": "synthetic-streamlit-entrypoint",
+                       "DOCINTEL_FRONTEND_MODE": "local"}
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "streamlit", "run", "frontend/streamlit_app.py",
          "--server.address", "127.0.0.1", "--server.port", str(port), "--server.headless", "true",

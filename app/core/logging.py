@@ -2,6 +2,9 @@
 
 import json
 import logging
+import os
+import re
+import traceback
 from datetime import datetime, timezone
 from enum import StrEnum
 from uuid import UUID
@@ -36,6 +39,41 @@ class Event(StrEnum):
     STAGE_FAILED = "Processing stage failed"
 
 
+def safe_failure_diagnostic(error: BaseException) -> dict:
+    """Return actionable exception metadata without messages, arguments, or full paths."""
+    error_type = type(error).__name__
+    if isinstance(error, PipelineError):
+        code = getattr(type(error), "code", "pipeline_error")
+    elif type(error).__module__.startswith("sqlalchemy."):
+        code = "database_error"
+    elif isinstance(error, OSError):
+        number = error.errno
+        code = f"os_error_{number}" if type(number) is int and number >= 0 else "os_error"
+    elif isinstance(error, ValueError):
+        code = "invalid_value"
+    else:
+        code = "unexpected_error"
+    result = {"error_code": code, "error_type": error_type}
+    phase = getattr(error, "extraction_finalization_phase", None)
+    if isinstance(phase, str) and re.fullmatch(r"[a-z][a-z0-9_]{1,80}", phase):
+        result["phase"] = phase
+    try:
+        frames = traceback.extract_tb(error.__traceback__)
+    except (AttributeError, TypeError, ValueError):
+        frames = ()
+    if frames:
+        frame = frames[-1]
+        component = os.path.basename(frame.filename)
+        function = frame.name
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", component):
+            result["component"] = component
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,100}", function):
+            result["function"] = function
+        if type(frame.lineno) is int and frame.lineno > 0:
+            result["line"] = frame.lineno
+    return result
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         stage = getattr(record, "pipeline_stage", None)
@@ -56,10 +94,7 @@ class JsonFormatter(logging.Formatter):
         if type(duration_ms) in (int, float) and 0 <= duration_ms < float("inf"):
             entry["duration_ms"] = duration_ms
         if isinstance(error, BaseException):
-            entry["error_code"] = (
-                type(error).code if type(error) in PipelineError.__subclasses__()
-                else "unexpected_error"
-            )
+            entry.update(safe_failure_diagnostic(error))
         if isinstance(status, (IntakeStatus, ScanVerdict)):
             entry["status"] = status.value
         if isinstance(integrity, Integrity):

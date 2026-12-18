@@ -16,17 +16,28 @@ def task_retrieval_order(documents):
         revision = document["revision_id"]
         for index, result in enumerate(document["results"], 1):
             order = orders[f"T{index}"]
-            ranks = {chunk: rank for rank, chunk in enumerate(result.get("reranked") or result.get("rrf", ()))}
-            owners = {}
+            chunks = dict.fromkeys([*(result.get("reranked") or ()), *result.get("rrf", ())])
+            ranks = {chunk: rank for rank, chunk in enumerate(chunks)}
+            linked = {}
             for chunk, unit, relation, _ in result.get("links", ()):
-                if relation == "owns_text_fragment" and chunk in ranks:
-                    owners[unit] = min(owners.get(unit, ranks[chunk]), ranks[chunk])
+                if chunk in ranks and relation in {"owns_text_fragment", "includes_context_reference"}:
+                    # Context is explicit, but the chunk's own text has priority.
+                    rank = ranks[chunk] + (len(ranks) if relation == "includes_context_reference" else 0)
+                    linked[unit] = min(linked.get(unit, rank), rank)
             exact = set(result.get("exact_record_ids", ()))
             for row in result["evidence"]:
                 source = row["id"]
                 owner = "unit:" + row["payload"]["id"] if row["kind"] == "reported_fact" else source
-                if owner in owners or source in exact or owner in exact:
-                    order[revision, source] = (owners.get(owner, float("inf")), source in exact or owner in exact)
+                if owner in linked or source in exact or owner in exact:
+                    order[revision, source] = (linked.get(owner, float("inf")), source in exact or owner in exact)
+            # Stored, source-addressable context supplements are ranked after retrieved
+            # chunks while remaining inside the same task and revision boundary.
+            for offset, source in enumerate(result.get("supplemental_record_ids", ())):
+                order[revision, source] = (len(ranks) + offset, False)
+            for offset, source in enumerate(result.get("narrative_context_ids", ())):
+                order[revision, source] = (-1000 + offset, True)
+            for offset, source in enumerate(result.get("verified_financial_context_ids", ())):
+                order[revision, source] = (-500 + offset, True)
     return orders
 
 
@@ -62,6 +73,71 @@ def operand_dependencies(candidates, presentable, task, evidence, aliases):
     return companions
 
 
+def balanced_roots(task, roots, indexed, aliases, priority, spec):
+    """Prioritize explicit metric phrases and diversify within a retrieved rank."""
+    from collections import Counter
+
+    def normalize(value):
+        return " ".join(re.findall(r"\w+", (value or "").casefold()))
+
+    local = (priority or {}).get(task, {})
+    positions = {root: i for i, root in enumerate(roots)}
+    labels = {}
+    for root in roots:
+        row = indexed[root]
+        context = [
+            indexed[key].get("text", "")
+            for key in row.get("dependencies", [])
+            if key in indexed and indexed[key].get("kind") != "email"
+        ]
+        labels[root] = normalize(" ".join([
+            row.get("text", ""), *(h or "" for h in row.get("headers", [])),
+            *context,
+        ]))
+
+    groups = []
+    for term in spec.get("search_terms", []):
+        phrase = normalize(term)
+        if not any(c.isalpha() for c in phrase):
+            continue
+        matches = [
+            root for root in roots
+            if indexed[root].get("kind") not in {"footer", "email"}
+            and f" {phrase} " in f" {labels[root]} "
+        ]
+        matches.sort(key=lambda root: (
+            not (indexed[root].get("numeric") is not None and indexed[root].get("headers")),
+            positions[root],
+        ))
+        unique, seen = [], set()
+        for root in matches:
+            row = indexed[root]
+            signature = (row.get("page"), row.get("text"), tuple(row.get("headers", [])))
+            if signature not in seen:
+                seen.add(signature)
+                unique.append(root)
+            if len(unique) == 3:
+                break
+        if unique:
+            groups.append(unique)
+
+    focused = [root for group in zip_longest(*groups) for root in group if root is not None]
+    seen, diversified = Counter(), []
+    for root in roots:
+        rank = local.get(aliases[root], (float("inf"), False))[0]
+        diversified.append((
+            indexed[root].get("kind") == "footer",
+            rank + 2 * seen[rank], positions[root], root,
+        ))
+        seen[rank] += 1
+    return list(dict.fromkeys([
+        *(root for root in roots if indexed[root].get("kind") == "email"),
+        *(root for root in roots if local.get(aliases[root], (0, False))[0] < 0),
+        *focused,
+        *(item[-1] for item in sorted(diversified)),
+    ]))
+
+
 def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected, *, priority=None, diagnostics=None):
     """Admit whole bundles with a budget share for each task, then reuse spare capacity."""
     payload = {"tasks": tasks, "evidence": [], "evidence_order": {task: [] for task in tasks},
@@ -75,7 +151,9 @@ def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected, *, p
                    for task in tasks}
     ranked, incomplete = {}, {}
     for task, identifiers in presentable.items():
-        terms = metric_terms(tasks[task]["objective"] + " " + " ".join(tasks[task]["search_terms"]))
+        search_terms = tasks[task]["search_terms"]
+        terms = metric_terms(tasks[task]["objective"] + " " + " ".join(search_terms))
+        phrases = [" ".join(re.findall(r"\w+", term.casefold())) for term in search_terms]
         rankings = []
         for identifier in identifiers:
             item = indexed[identifier]
@@ -86,7 +164,17 @@ def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected, *, p
             rank, exact = local or (float("inf"), bool(item.get("exact")))
             label = " ".join([item["text"], *(header or "" for header in item["headers"])])
             relevance = len(metric_terms(label) & terms)
-            rankings.append((not email, rank, not exact, -relevance, item["numeric"] is None, identifier))
+            normalized_label = " ".join(re.findall(r"\w+", label.casefold()))
+            phrase_relevance = sum(bool(phrase) and phrase in normalized_label for phrase in phrases)
+            rankings.append((
+                not email,
+                rank,
+                not exact,
+                -phrase_relevance,
+                -relevance,
+                item["numeric"] is None,
+                identifier
+            ))
         ranked[task] = [item[-1] for item in sorted(rankings)]
         incomplete[task] = set()
     companions = {task: operand_dependencies(identifiers, presentable[task], tasks[task], indexed, aliases)
@@ -150,11 +238,17 @@ def bounded_evidence(request, tasks, evidence, aliases, eligible, rejected, *, p
         report(selected, input_limit=True)
         return None
     share = available // max(1, sum(bool(roots) for roots in ranked.values()))
+    admission_ranked = {
+        task: balanced_roots(
+            task, roots, indexed, aliases, priority, tasks[task]
+        )
+        for task, roots in ranked.items()
+    }
     admissions = []
     wire_rows = set()
     for fair in (True, False):
         reserved = set()
-        for roots in zip_longest(*ranked.values()):
+        for roots in zip_longest(*admission_ranked.values()):
             for task, root in zip(tasks, roots, strict=True):
                 if root is None or task in reserved or root in selected[task] or root in incomplete[task]:
                     continue

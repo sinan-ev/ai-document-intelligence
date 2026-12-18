@@ -1,6 +1,8 @@
 """Authorized streaming upload endpoint for original EML files."""
 
 import asyncio
+import logging
+import re
 import secrets
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -22,13 +24,14 @@ from app.api.workflow_progress import WorkflowProgress, read_progress
 from app.core.config import Settings
 from app.core.exceptions import ExtractionError, PipelineError, SecurityError, StorageError
 from app.core.performance import LIVE
+from app.core.logging import Event, Stage, log_event
 from app.extraction.service import PdfExtractionService
 from app.generation.follow_up import FollowUpNotFound, FollowUpRequest, answer_follow_up
 from app.ingestion.eml import InvalidEmail, valid_filename
 from app.ingestion.service import IntakeService
 from app.preprocessing.service import PdfAnalysisService
 from app.reconstruction.service import PreparedDocumentService
-from app.schemas.intake import IntakeReceipt, IntakeStatus
+from app.schemas.intake import IntakeReceipt, IntakeStatus, ScanVerdict
 from app.schemas.extracted_pdf import ExtractedPdf
 from app.schemas.pdf_analysis import AnalysisOptions, PdfAnalysis
 from app.schemas.prepared_document import ChunkReceipt, Reconstruction
@@ -187,10 +190,60 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
                     engine.dispose()
         except SecurityError:
             raise HTTPException(423, "The attachment cannot be indexed.") from None
-        except (PipelineError, SQLAlchemyError, OSError, ValueError):
+        except (PipelineError, SQLAlchemyError, OSError, ValueError) as exc:
+            import traceback
+            import re
+
+            print("INDEX_OPERATION_FAILED:", stage, flush=True)
+            print("ERROR_TYPE:", type(exc).__name__, flush=True)
+
+            if isinstance(exc, SQLAlchemyError):
+                original = getattr(exc, "orig", exc)
+                detail = str(original).lower()
+
+                patterns = {
+                    "password authentication failed": "AUTHENTICATION_FAILED",
+                    "connection refused": "CONNECTION_REFUSED",
+                    "timeout": "CONNECTION_TIMEOUT",
+                    "server closed": "SERVER_CLOSED_CONNECTION",
+                    "too many": "CONNECTION_LIMIT",
+                    "does not exist": "DATABASE_OR_ROLE_NOT_FOUND",
+                    "permission denied": "PERMISSION_DENIED",
+                    "ssl": "SSL_ERROR",
+                    "connection reset": "CONNECTION_RESET",
+                    "no pg_hba.conf entry": "ACCESS_RULE_REJECTED",
+                    "could not translate host": "HOST_RESOLUTION_FAILED",
+                    "connection failed": "CONNECTION_FAILED"
+                }
+
+                cause = next(
+                    (code for pattern, code in patterns.items()
+                     if pattern in detail),
+                    "UNCLASSIFIED"
+                )
+
+                print("DB_CAUSE:", cause, flush=True)
+                print("DB_SQLSTATE:", getattr(original, "sqlstate", None), flush=True)
+                print("DB_HOST:", settings.postgres_host, flush=True)
+                print("DB_PORT:", settings.postgres_port, flush=True)
+                print("DB_USER:", settings.postgres_user, flush=True)
+                print("DB_NAME:", settings.postgres_db, flush=True)
+
+            message = str(exc)
+
+            if isinstance(exc, PipelineError) and re.fullmatch(r"[a-z][a-z0-9_]{2,120}", message):
+                print("ERROR_CODE:", message, flush=True)
+
+            if isinstance(exc, OSError):
+                print("OS_ERROR_NUMBER:", exc.errno, flush=True)
+
+            for frame in traceback.extract_tb(exc.__traceback__):
+                print("ERROR_LOCATION:", frame.filename, frame.lineno, frame.name, flush=True)
+
             raise HTTPException(503, "Index operation is unavailable. The committed source is retained.") from None
 
-    def verdict_operation(run_id, receipt, *, run=False, cloud_authorized=False, verdict_id=None, progress=None):
+    def verdict_operation(run_id, receipt, *, run=False, cloud_authorized=False, verdict_id=None,
+                          progress=None, task_ids=None, retry_id=None):
         from sqlalchemy.exc import SQLAlchemyError
         from app.generation.workflow import execute_workflow, read_verdict
         from app.storage.postgres import open_engine
@@ -199,17 +252,34 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
             raise HTTPException(404, "Intake was not found.")
         if receipt.status != IntakeStatus.ACCEPTED:
             raise HTTPException(423, "Intake is held. Document processing was blocked.")
+
+        def record_failure(error):
+            tracker = LIVE.get()
+            stage_name = ((tracker.data.get("failed_stage") if tracker else None)
+                          or (tracker.active[-1] if tracker and tracker.active else None)
+                          or (tracker.data.get("stage") if tracker else None))
+            try:
+                failure_stage = Stage(stage_name)
+            except (TypeError, ValueError):
+                failure_stage = Stage.APPLICATION
+            log_event(logging.getLogger("document_intelligence"), logging.ERROR,
+                      event=Event.STAGE_FAILED, stage=failure_stage,
+                      run_id=run_id, error=error)
+            if tracker is not None:
+                tracker.record_failure(error)
+
         try:
             engine = open_engine(settings)
             try:
                 result = (execute_workflow(engine, settings, receipt, cloud_authorized=cloud_authorized,
-                                           progress=progress)
+                                           progress=progress, task_ids=task_ids, retry_id=retry_id)
                           if run else read_verdict(engine, run_id, verdict_id=verdict_id))
             finally:
                 engine.dispose()
         except SecurityError:
             raise HTTPException(423, "The secure workflow could not admit this input.") from None
         except ExtractionError as exc:
+            record_failure(exc)
             messages = {
                 "pdf_worker_timeout": (504, "PDF analysis stopped after exceeding its progress or runtime limit. "
                                        "Extraction did not start. The original and committed checkpoints are retained."),
@@ -221,7 +291,8 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
             code, message = messages.get(str(exc), (503, "Document extraction could not finish. "
                                                   "Committed checkpoints are retained."))
             raise HTTPException(code, message) from None
-        except (PipelineError, SQLAlchemyError, OSError, ValueError):
+        except (PipelineError, SQLAlchemyError, OSError, ValueError) as exc:
+            record_failure(exc)
             raise HTTPException(503, "A workflow stage is unavailable. Committed checkpoints are retained.") from None
         if result is None:
             raise HTTPException(404, "No committed verdict is available.")
@@ -244,7 +315,12 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         except (OSError, StorageError, ValueError):
             raise HTTPException(503, "Saved progress is unavailable.") from None
 
-    def reserve_job(run_id, *, recovery):
+    def resumable_jobs(receipt):
+        return sum(extraction.resumable_jobs(receipt.run_id, item.attachment_id, item.integrity.sha256)
+                   for item in receipt.attachments if item.detected_type == "application/pdf"
+                   and item.scan.verdict == ScanVerdict.CLEAN)
+
+    def reserve_job(run_id, *, recovery, receipt=None):
         with job_lock:
             if job.get("run_id"):
                 if job["run_id"] != run_id:
@@ -252,6 +328,9 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
                 return None
             try:
                 previous = saved_progress(run_id)
+                if receipt is not None and previous and previous.get("resumable_extraction_jobs"):
+                    if resumable_jobs(receipt) < previous["resumable_extraction_jobs"]:
+                        raise HTTPException(409, "Saved extraction checkpoints no longer match this runtime.")
                 tracker = WorkflowProgress(
                     settings.processed_dir, run_id,
                     recovery=recovery or bool(previous and previous["status"] != "complete"),
@@ -290,21 +369,21 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
                 tracker.data["stages"]["intake"]["status"] = "reused"
             if tracker.data["stages"]["security"]["status"] == "pending":
                 tracker.data["stages"]["security"]["status"] = "reused"
-            if source is not None:
-                try:
-                    verdict_operation(run_id, receipt)
-                except HTTPException as exc:
-                    if exc.status_code != 404:
-                        raise
-                else:
-                    status, stage, detail = "complete", "verdict_committed", None
-                    return
-            verdict_operation(run_id, receipt, run=True, cloud_authorized=True, progress=tracker.activity)
+            verdict = verdict_operation(run_id, receipt, run=True, cloud_authorized=True, progress=tracker.activity)
+            if verdict.get("verdict_id"):
+                tracker.data["verdict_id"] = verdict["verdict_id"]
             status, stage, detail = "complete", "verdict_committed", None
         except HTTPException as exc:
             detail = exc.detail
-        except (InvalidEmail, PipelineError, OSError, ValueError):
-            pass
+        except (InvalidEmail, PipelineError, OSError, ValueError) as exc:
+            tracker.record_failure(exc)
+            try:
+                failure_stage = Stage(tracker.data.get("failed_stage") or tracker.data.get("stage"))
+            except (TypeError, ValueError):
+                failure_stage = Stage.APPLICATION
+            log_event(logging.getLogger("document_intelligence"), logging.ERROR,
+                      event=Event.STAGE_FAILED, stage=failure_stage,
+                      run_id=run_id, error=exc)
         finally:
             LIVE.reset(token)
             try:
@@ -323,7 +402,7 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         if not cloud_authorized:
             raise HTTPException(403, "External reasoning requires authorization for this intake.")
         receipt = require_intake(run_id)
-        tracker = reserve_job(run_id, recovery=True)
+        tracker = reserve_job(run_id, recovery=True, receipt=receipt)
         if tracker is not None:
             tasks.add_task(run_job, tracker, run_id, receipt=receipt)
         return {"run_id": run_id, "status": "running", "stage": "queued"}
@@ -334,9 +413,10 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         response.headers["Cache-Control"] = "no-store"
         with job_lock:
             state = saved_progress(run_id)
+            active = job.get("run_id") == run_id
             if state:
                 if state["status"] == "running":
-                    if job.get("run_id") == run_id:
+                    if active:
                         start = datetime.fromisoformat(state["started_at"])
                         state["elapsed_ms"] = max(state["elapsed_ms"], round(
                             (datetime.now(timezone.utc) - start).total_seconds() * 1000))
@@ -346,14 +426,15 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
                         for item in state["stages"].values():
                             if item["status"] == "running":
                                 item["status"] = "interrupted"
-                return state
+                if active or state["status"] in {"interrupted", "held", "failed"} or state.get("verdict_id"):
+                    return state
         receipt = require_intake(run_id)
         try:
             verdict_operation(run_id, receipt)
         except HTTPException as exc:
             if exc.status_code != 404:
                 raise
-            return {"run_id": run_id, "status": "idle", "stage": "scan_cleared"}
+            return state or {"run_id": run_id, "status": "idle", "stage": "scan_cleared"}
         return {"run_id": run_id, "status": "complete", "stage": "verdict_committed"}
 
     @router.get("/workflow/{run_id:uuid}/documents/{document_id}/{revision_id}")
@@ -393,9 +474,15 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
                         from app.storage.document import digest
 
                         verdict = read_verdict(engine, run_id, verdict_id=verdict_id)
-                        if not verdict or not any(item["revision_id"] == revision_id for item in verdict["documents"]):
+                        document = next((item for item in (verdict or {}).get("documents", [])
+                                         if item["revision_id"] == revision_id), None)
+                        if document is None:
                             raise HTTPException(404, "No matching committed retrieval is available.")
-                        key = digest(["retrieval-v1", revision_id, verdict["plan_id"]])
+                        key = document.get("retrieval", {}).get("checkpoint_key")
+                        if key is None and not verdict.get("workflow_revision"):
+                            key = digest(["retrieval-v4", revision_id, verdict["plan_id"]])
+                        if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
+                            raise HTTPException(404, "No complete retrieval checkpoint was published for this verdict.")
                         folder = settings.processed_dir / "verdict-retrieval" / key
                         if not folder.is_dir():
                             raise HTTPException(404, "No complete retrieval checkpoint was published for this verdict.")
@@ -475,12 +562,22 @@ def intake_router(settings: Settings, service: IntakeService) -> APIRouter:
         return answer
 
     @router.post("/workflow/{run_id:uuid}")
-    def resume_workflow(run_id: UUID, request: Request, cloud_authorized: bool = False):
+    def resume_workflow(run_id: UUID, request: Request, cloud_authorized: bool = False,
+                        task_ids: str | None = None, retry_id: UUID | None = None):
         authorize(request)
         if not cloud_authorized:
             raise HTTPException(403, "External reasoning requires authorization for this intake.")
+        selected_tasks = None
+        if task_ids is not None:
+            selected_tasks = [item.strip() for item in task_ids.split(",") if item.strip()]
+            if not selected_tasks or len(selected_tasks) != len(set(selected_tasks)) or any(
+                not re.fullmatch(r"T[1-9]\d*", item) for item in selected_tasks
+            ):
+                raise HTTPException(422, "Task selection must contain unique task IDs such as T4.")
         with claim_synchronous_job(run_id):
-            return verdict_operation(run_id, service.status(run_id), run=True, cloud_authorized=True)
+            return verdict_operation(run_id, service.status(run_id), run=True, cloud_authorized=True,
+                                     task_ids=selected_tasks,
+                                     retry_id=str(retry_id) if retry_id is not None else None)
 
     @router.post("/workflow/eml", status_code=201)
     @router.post(

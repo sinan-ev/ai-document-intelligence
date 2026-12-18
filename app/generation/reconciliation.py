@@ -124,10 +124,23 @@ def liability_signs(keys, operands, roles, sources):
                 value = "positive_magnitudes" if match[2].casefold() == "positive amounts" else "signed_deductions"
                 linked[note_key] = value
         conventions = set(linked.values())
+        # A correctly parsed signed source literal is itself sign provenance.
+        # Require the stored literal and sign annotation to agree; any linked
+        # convention must also agree. This avoids inferring sign from arithmetic.
+        attrs = sources[key]["payload"].get("attributes", {})
+        literal = attrs.get("numeric_literal")
+        literal_sign = attrs.get("sign")
+        source_sign_verified = bool(literal and literal == sources[key]["raw_text"]
+                                    and ((operand.value < 0 and literal_sign == "negative"
+                                          and literal.strip().startswith(("(", "-", "−")))
+                                         or (operand.value > 0 and literal_sign in {"positive", "unsigned"}
+                                             and not literal.strip().startswith(("(", "-", "−")))))
         if (len(conventions) > 1 or (operand.value and conventions and sign not in conventions)
-                or (operand.value < 0 and not conventions)):
+                or (operand.value < 0 and not conventions and not source_sign_verified)):
             raise VerificationError("reconciliation_sign_unverified")
         signs.update(conventions)
+        if operand.value < 0 and not conventions and source_sign_verified:
+            signs.add("signed_deductions")
         notes.update(linked)
     if len(signs) > 1:
         raise VerificationError("reconciliation_sign_unverified")

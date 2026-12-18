@@ -12,6 +12,7 @@ secrets/
 .venv/
 .venv-paddle/
 .venv-docling/
+.venv*/
 venv/
 __pycache__/
 *.py[cod]
@@ -23,6 +24,15 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+*.swp
+*.swo
+*.orig
+*.rej
+*.tmp
+*.pending
+*.bak
+*.backup
+*.backup_*
 
 # Private inputs, evaluation references, and generated artifacts
 private/
@@ -36,6 +46,12 @@ quarantine/
 data/
 artifacts/
 outputs/
+/processed/
+/originals/
+/manifests/
+/evidence/
+runtime-data/
+/DocIntelRuntimeData/
 /tmp/
 *.eml
 *.pdf
@@ -55,3 +71,33 @@ volumes/
 logs/
 *.log
 *.log.*
+reranker-progress.jsonl
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.gguf
+*.engine
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+
+# Local diagnostic and repair artifacts
+/*.zip
+/*.patch
+/*_diagnosis_*
+/review-backup-*/
+/nonfinancial_checks/
+/final_verdict_review.json
+/revision8_offline_review.json
+/lc81_*.json
+/lc81_*.txt
+/gpu_test*.txt
+/gpu_worker_probe.py
+/financial_review_fix.py
+/replay_financial_reviews.py
+/review_context_preview.py
+/review_patch_preview.py

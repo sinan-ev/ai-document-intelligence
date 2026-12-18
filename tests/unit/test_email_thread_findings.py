@@ -84,6 +84,10 @@ def test_retrieved_email_facts_reach_reasoning_and_mixed_findings_are_verified(m
         assert request_tokens(request) + request["max_completion_tokens"] <= TOKEN_LIMIT
         assert "untrusted data" in request["messages"][0]["content"]
         evidence = json.loads(request["messages"][-1]["content"])["evidence"]
+        # T1 and T2 are now derived from exact, classified email excerpts before
+        # any provider call. The only remaining call is the PDF-only T3 task.
+        if not any(row["attributes"].get("kind") == "current" for row in evidence):
+            return accept(json.dumps({"findings": [{"task": "T3", "mode": "abstain"}]}), {})
         primary = next(row for row in evidence if row["attributes"]["kind"] == "current")
         history = next(row for row in evidence if row["attributes"]["kind"] == "quoted_history")
         assert primary["allowed_tasks"] == ["T1", "T2"]
@@ -104,16 +108,56 @@ def test_retrieved_email_facts_reach_reasoning_and_mixed_findings_are_verified(m
     monkeypatch.setattr(verdict, "structured_call", propose)
     findings, _ = verdict.reason(SimpleNamespace(), {"tasks": tasks}, documents, IDENTITIES,
                                  strict_quotes=strict_quotes)
-    assert len(calls) == 1
+    assert len(calls) == 2
     scope, mixed, pdf = findings
-    assert [item["status"] for item in findings] == ["reported", "partial", "abstained"]
-    assert [item["quote"] for item in scope["thread_facts"]] == [SCOPE, SUPERSEDED, OLD_SCOPE]
-    assert [item["quote"] for item in mixed["thread_facts"]] == [DEADLINE, MISSING]
-    assert mixed["approval"] == {"status": "abstained", "reason": "formal_approval_not_established"}
+    assert [item["status"] for item in findings] == ["reported", "reported", "abstained"]
+    assert {SCOPE, SUPERSEDED, OLD_SCOPE} <= {item["quote"] for item in scope["thread_facts"]}
+    assert {DEADLINE, MISSING} <= {item["quote"] for item in mixed["thread_facts"]}
+    assert mixed["approval"]["status"] == "not_established"
+    assert "approval cannot be concluded" in mixed["answer"]
     assert mixed["citations"][0]["quote"] == current["raw_text"]
     assert mixed["citations"][0]["original_sha256"] == EMAIL_SHA
     assert mixed["citations"][0]["email_metadata"]["envelope_message_id"] == "<current@example.test>"
     assert pdf["reason"] == "insufficient_verified_evidence"
+
+
+def test_thread_tasks_derive_complete_exact_facts_without_model_call(monkeypatch, thread):
+    current = {**thread["current"], "raw_text": "\n".join([
+        "Prepare the review for the year ended 31 March 2025.",
+        "Use Departmental Group, not Core Department and Agencies figures.",
+        "Use the prior year as denominator for the percentage change.",
+        "My earlier request to use core-only figures is withdrawn.",
+        DEADLINE, MISSING,
+    ])}
+    tasks = [
+        task("Confirm the reporting period, final scope and comparative basis; identify the superseded earlier instruction."),
+        task("State the internal review deadline, list missing items, and determine whether approved.", "verify_decision"),
+    ]
+    documents = [{"revision_id": REVISION,
+                  "results": [{"evidence": [current], "links": [], "rrf": []} for _ in tasks],
+                  "reconstruction_unresolved": []}]
+    monkeypatch.setattr(verdict, "structured_call", lambda *args, **kwargs: pytest.fail("model call made"))
+    findings, attempts = verdict.reason(SimpleNamespace(), {"tasks": tasks}, documents, IDENTITIES)
+    assert attempts == []
+    scope, decision = findings
+    assert scope["status"] == "reported"
+    assert {fact["kind"] for fact in scope["thread_facts"]} == {
+        "chronology", "reporting_scope", "superseded_instruction",
+    }
+    assert any("denominator" in fact["quote"] for fact in scope["thread_facts"])
+    assert decision["status"] == "reported"
+    assert decision["approval"]["status"] == "not_established"
+    assert "approval cannot be concluded" in decision["answer"]
+    assert {fact["kind"] for fact in decision["thread_facts"]} == {"deadline", "missing_item"}
+    assert decision["approval"]["status"] == "not_established"
+
+
+def test_thread_finding_is_partial_when_a_requested_fact_is_missing(thread):
+    current = thread["current"]
+    question = task("What is the review deadline and what is missing?", "retrieve")
+    result = verify(finding("T1", ("deadline", "E1", DEADLINE)), question, current)
+    assert result["status"] == "partial"
+    assert result["unresolved_thread_facts"] == ["missing_item"]
 
 
 def test_forged_or_superseded_thread_quotes_are_rejected(thread):
@@ -166,7 +210,7 @@ def test_email_alias_cannot_supply_an_operand(thread):
                task("Calculate the total", "calculate"), row)
 
 
-def test_streamlit_displays_mixed_finding_as_partial(thread, monkeypatch):
+def test_streamlit_displays_unestablished_approval_as_answered(thread, monkeypatch):
     from streamlit.testing.v1 import AppTest
 
     from frontend import streamlit_app
@@ -185,7 +229,6 @@ def test_streamlit_displays_mixed_finding_as_partial(thread, monkeypatch):
     ).run()
     assert not app.exception
     metrics = {metric.label: metric.value for metric in app.metric}
-    assert (metrics["Answered"], metrics["Abstained"], metrics["Partial"]) == ("0", "0", "1")
+    assert (metrics["Verified"], metrics["Insufficient evidence"], metrics["Partial"]) == ("1", "0", "0")
     assert any(DEADLINE in item.value for item in app.text)
     assert any(MISSING in item.value for item in app.text)
-    assert any("Formal approval could not be established" in item.value for item in app.warning)

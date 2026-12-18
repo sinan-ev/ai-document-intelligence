@@ -7,7 +7,43 @@ import pytest
 from app.core.config import PROJECT_ROOT
 from app.core.performance import trace_attempt
 from app.extraction import service
+from app.extraction.checkpoints import BatchCheckpointStore
 from app.extraction.service import PersistentWorkerSession, adaptive_batch_size, run_extraction_worker, run_jobs
+from app.reconstruction.service import FinancialReviewCheckpoint
+
+
+def test_dispatch_round_trips_financial_review_checkpoint(tmp_path, monkeypatch):
+    class Worker:
+        process = None
+
+        def __init__(self, *args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def run(tool, stage, batch, source_hash, timeout):
+        signed_cell = {"kind": "text", "raw_text": "(450)", "bbox": [0, 0, 1, 1]}
+        return {"results": {"cell": {"status": "extracted", "duration_ms": 1, "elements": [signed_cell]}},
+                "version": "synthetic", "peak_working_set_bytes": 1}
+
+    def unexpected_dispatch(*args):
+        pytest.fail("Authenticated financial review should be reused")
+
+    monkeypatch.setattr(service, "PersistentWorkerSession", Worker)
+    monkeypatch.setattr(service, "run_extraction_worker", run)
+    digest = "a" * 64
+    job = {"key": "cell", "bbox": (0, 0, 1, 1), "artifact": {"sha256": digest}}
+    options = dict(checkpoint=FinancialReviewCheckpoint(tmp_path, digest), phase="financial-review",
+                   model_fps={"Tesseract": "engine"}, model_fp_components={"Tesseract": {"source": digest}})
+    first = run_jobs(tmp_path, {"Tesseract": [job]}, digest, 30, **options)
+    assert first["cell"][0].status == "extracted"
+    assert first["cell"][1][0]["raw_text"] == "(450)"
+    monkeypatch.setattr(service, "run_extraction_worker", unexpected_dispatch)
+    assert run_jobs(tmp_path, {"Tesseract": [job]}, digest, 30, **options) == first
 
 
 def _prepare_synthetic_stage(tmp_path: Path, page_count: int = 15):
@@ -115,6 +151,66 @@ def test_adaptive_batch_sizing_bounds_docling_and_slow_batches():
     assert adaptive_batch_size("Docling", 5, 240, cold=False, last_per_job_ms=20000, last_failed=True, available_bytes=3 * 1024**3) == 1
     assert adaptive_batch_size("PP-StructureV3", 5, 180, cold=True, last_per_job_ms=None, last_failed=False, available_bytes=None) == 2
     assert adaptive_batch_size("PaddleOCR-VL", 5, 240, cold=False, last_per_job_ms=10000, last_failed=False, available_bytes=8 * 1024**3) == 1
+
+
+@pytest.mark.parametrize("cap", [1, 3])
+def test_dispatch_checkpoints_healthy_ocr_jobs_around_timeout(tmp_path, monkeypatch, cap):
+    monkeypatch.setenv("DOCINTEL_PERFORMANCE_TRACE", "1")
+    calls = []
+    jobs = [{"key": key, "bbox": (0, 0, 1, 1), "artifact": {"sha256": "a" * 64}}
+            for key in ("before", "slow", "after", "last")]
+    store = BatchCheckpointStore(tmp_path, "revision", "config", {})
+    store.prepare()
+    fingerprints = {"PaddleOCR": "verified-engine"}
+    timeout = True
+
+    class Worker:
+        process = None
+
+        def __init__(self, *args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def run(tool, stage, batch, source_hash, deadline):
+        active = service._ACTIVE_WORKER_SESSION.get()
+        keys = [job["key"] for job in batch]
+        warm = active.process is not None
+        calls.append((keys, warm))
+        if timeout and "slow" in keys:
+            active.process = None
+            raise service.ExtractionError("extraction_worker_timeout")
+        active.process = True
+        return {"results": {key: {"status": "blank", "duration_ms": 2.0, "elements": []} for key in keys},
+                "version": "synthetic", "peak_working_set_bytes": 1, "worker_reused": warm,
+                "initialization_ms": 0.0 if warm else 5.0, "performance": {"inference_ms": 0.0}}
+
+    monkeypatch.setattr(service, "PersistentWorkerSession", Worker)
+    monkeypatch.setattr(service, "run_extraction_worker", run)
+    options = dict(checkpoint=store, model_fps=fingerprints, ocr_batch_size=cap)
+    with trace_attempt(tmp_path, "workflow") as trace:
+        reports = run_jobs(tmp_path, {"PaddleOCR": jobs}, "source", 30, **options)
+    assert [keys for keys, _ in calls] == (
+        [["before"], ["slow"], ["after"], ["last"]] if cap == 1 else
+        [["before", "slow", "after"], ["before"], ["slow"], ["after"], ["last"]]
+    )
+    assert calls[-1] == (["last"], True)
+    assert reports["slow"][0].error == "extraction_worker_timeout"
+    timings = trace["extraction_job_timings"]
+    assert any("timeout_ms" in item for item in timings)
+    assert sum(item.get("checkpointed", False) for item in timings) == 3
+    assert any(item.get("inference_ms") == 0.0 and item.get("warm") for item in timings)
+    assert any(item["retry"] for item in timings) == (cap == 3)
+    timeout = False
+    calls.clear()
+    recovered = run_jobs(tmp_path, {"PaddleOCR": jobs}, "source", 30, **options)
+    assert calls == [(["slow"], False)]
+    assert {key: result[0].status for key, result in recovered.items()} == {job["key"]: "blank" for job in jobs}
+    assert all(recovered[key] == reports[key] for key in ("before", "after", "last"))
 
 
 def test_persistent_worker_rejects_artifact_tampering_between_batches(tmp_path):

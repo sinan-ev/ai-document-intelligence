@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 from threading import Event
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import FastAPI
@@ -21,7 +21,7 @@ from app.api.intake import intake_router
 from app.api.workflow_progress import WorkflowProgress
 from app.core.browser_access import approve
 from app.core.config import load_settings
-from app.core.exceptions import ExtractionError
+from app.core.exceptions import ExtractionError, StorageError
 from app.core.performance import measured, record
 from app.ingestion.service import IntakeService
 from app.main import create_app
@@ -34,38 +34,112 @@ FRONTEND = Path("frontend/streamlit_app.py").resolve()
 TOKEN = "synthetic-intake-token"
 
 
-def open_ui(monkeypatch, settings):
+def open_ui(monkeypatch, settings, *, approve_local=False):
     import streamlit as st
 
+    if "DOCINTEL_FRONTEND_MODE" not in os.environ:
+        monkeypatch.setenv("DOCINTEL_FRONTEND_MODE", "trusted")
     get_option = st.get_option
     monkeypatch.setattr(st, "get_option", lambda name: "127.0.0.1" if name == "server.address" else get_option(name))
+    monkeypatch.setattr(st, "context", SimpleNamespace(
+        headers={"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"},
+        ip_address="127.0.0.1", is_embedded=False,
+    ))
     monkeypatch.setattr("app.core.config.load_settings", lambda: settings)
+
     ui = AppTest.from_file(FRONTEND, default_timeout=30).run()
+
+    if os.getenv("DOCINTEL_FRONTEND_MODE") == "local" and approve_local:
+        import re
+
+        from app.core.browser_access import approve
+
+        assert any(item.value == "Approve this browser" for item in ui.subheader)
+        assert not ui.sidebar.radio and not ui.get("file_uploader")
+        match = re.search(r"browser_access approve ([0-9a-f]{32})", " ".join(item.value for item in ui.code))
+        assert match
+        approve(settings.data_dir, settings.intake_api_key.get_secret_value(), match[1], now=time.time())
+        next(item for item in ui.button if item.label == "Confirm local approval").click().run()
+
     assert not ui.exception
-    assert any(item.value == "Approve this browser" for item in ui.subheader)
-    assert not ui.text_input and not ui.get("file_uploader")
+    assert not ui.error
+    assert ui.sidebar.radio
+    assert not any(item.value == "Approve this browser" for item in ui.subheader)
+    assert not any(item.label == "Confirm local approval" for item in ui.button)
+
     key = settings.intake_api_key.get_secret_value()
     assert all(key not in item.value for item in ui.code)
-    approve(settings.data_dir, key, ui.session_state["request_id"], now=time.time())
-    next(item for item in ui.button if item.label == "Confirm local approval").click().run()
-    assert not ui.exception
     return ui
 
 
-def test_browser_sign_out_clears_workspace_access(monkeypatch, settings):
+def test_local_workspace_opens_without_browser_approval(monkeypatch, settings):
+    monkeypatch.setenv("DOCINTEL_FRONTEND_MODE", "trusted")
+
     client = httpx.Client
+
+    def respond(request):
+        assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+        return httpx.Response(200, json={"items": [], "more": False})
+
     monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(
-        *a, **kw, transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, json={"items": [], "more": False}),
-        ),
+        *a, **kw, transport=httpx.MockTransport(respond),
     ))
+
     ui = open_ui(monkeypatch, settings)
+
     assert list(ui.sidebar.radio[0].options) == [
         "Home", "Process Email", "AI Analysis", "Ask AI", "Document History", "Evaluation",
     ]
-    next(item for item in ui.sidebar.button if item.label == "Sign out").click().run()
-    assert not ui.sidebar.radio and not ui.get("file_uploader")
-    assert any(item.value == "Approve this browser" for item in ui.subheader)
+    assert not any(item.label == "Sign out" for item in ui.sidebar.button)
+
+    ui.run()
+    assert not ui.exception
+    assert ui.sidebar.radio
+    assert not any(item.value == "Approve this browser" for item in ui.subheader)
+
+
+def test_local_mode_requires_and_redeems_operator_approval(monkeypatch, settings):
+    monkeypatch.setenv("DOCINTEL_FRONTEND_MODE", "local")
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: client(
+        *args, **kwargs, transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"items": [], "more": False})),
+    ))
+    ui = open_ui(monkeypatch, settings, approve_local=True)
+    assert ui.sidebar.radio
+    assert any(item.label == "Sign out" for item in ui.sidebar.button)
+    assert not any(item.value == "Approve this browser" for item in ui.subheader)
+
+
+@pytest.mark.parametrize("mode", ["local", "trusted"])
+def test_local_workspace_rejects_remote_browser(monkeypatch, settings, mode):
+    import streamlit as st
+
+    monkeypatch.setenv("DOCINTEL_FRONTEND_MODE", mode)
+
+    get_option = st.get_option
+    monkeypatch.setattr(st, "get_option", lambda name: "127.0.0.1" if name == "server.address" else get_option(name))
+    monkeypatch.setattr(st, "context", SimpleNamespace(
+        headers={"Host": "127.0.0.1:8501", "Origin": "http://127.0.0.1:8501"},
+        ip_address="192.0.2.1", is_embedded=False,
+    ))
+    monkeypatch.setattr("app.core.config.load_settings", lambda: settings)
+
+    def forbidden_request(*args, **kwargs):
+        pytest.fail("Rejected browser must not access the API")
+
+    monkeypatch.setattr(httpx, "Client", forbidden_request)
+
+    ui = AppTest.from_file(FRONTEND, default_timeout=30).run()
+
+    assert not ui.exception
+    assert not ui.sidebar.radio
+    assert not ui.get("file_uploader")
+    if mode == "local":
+        assert any(item.value == "Approve this browser" for item in ui.subheader)
+        assert any(item.label == "Confirm local approval" for item in ui.button)
+    else:
+        assert ui.error
 
 
 @pytest.mark.parametrize("address,headers,ip,expected", [
@@ -217,7 +291,7 @@ def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings, mo
     monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
     monkeypatch.setattr("streamlit.file_uploader", lambda *a, **kw: upload)
     if mode == "local":
-        ui = open_ui(monkeypatch, settings)
+        ui = open_ui(monkeypatch, settings, approve_local=True)
     else:
         import streamlit as st
 
@@ -262,14 +336,117 @@ def test_streamlit_upload_preserves_original_eml_bytes(monkeypatch, settings, mo
         assert any(item.value == "Business verdict" for item in refreshed.subheader)
 
 
+def test_verdict_cards_show_verified_questions_calculations_and_citation(monkeypatch):
+    from frontend import streamlit_app
+
+    question = "What was the inventory change?"
+    citation = {"page": 2, "quote": "125", "source_id": "unit:balance", "revision_id": "source",
+                "original_sha256": "a" * 64, "bbox": [1, 2, 3, 4]}
+    email = {"status": "applicable", "request": question,
+             "citation": {"quote": question, "email_metadata": {}, "source_id": "unit:email"}}
+    finding = {"status": "calculated", "objective": question, "answer": "The change was 25 GBP million.",
+               "citations": [citation], "calculations": [{
+                   "id": "calc", "operation": "absolute_change", "value": "25", "currency": "GBP", "scale": "million",
+                   "inputs": [{"source_id": "unit:balance", "revision_id": "source", "metric": "Inventory",
+                               "value": "125", "currency": "GBP", "scale": "million", "periods": ["FY 2025"]}],
+               }]}
+    reports = {"verdict_id": "verdict", "objective": "Inventory review", "status": "completed_with_limitations",
+               "instructions": [email], "findings": [finding, {
+                   "status": "partial", "objective": "Report stock levels", "citations": [], "calculations": [],
+               }, {"status": "abstained", "objective": "Confirm approval", "citations": [], "calculations": []}],
+               "documents": [{"revision_id": "source", "attachment_id": "attachment"}],
+               "limitations": [], "planning_uncertainties": [], "ai_audit": []}
+    calls = []
+    matching = True
+    preview = BytesIO()
+    Image.new("RGB", (8, 8)).save(preview, format="PNG")
+
+    def respond(token, method, path, *, params):
+        calls.append(params)
+        if params["view"] == "preview":
+            return httpx.Response(200, content=preview.getvalue())
+        return httpx.Response(200, json={**citation, "bbox": citation["bbox"] if matching else None,
+                                        "highlight_scope": "source_box",
+                                        "table_position": {"row": 1, "column": 2},
+                                        "context": {"row_headers": [{"text": "Inventory"}],
+                                                    "column_headers": [{"text": "FY 2025"}],
+                                                    "footnotes": [{"page": 2, "text": "Restated"}]},
+                                        "attributes": {}, "raw_readings": []})
+
+    def render(report):
+        from frontend.streamlit_app import display_verdict
+        display_verdict(report, None, "run")
+
+    monkeypatch.setattr(streamlit_app, "request", respond)
+    ui = AppTest.from_function(render, args=(reports,)).run()
+    assert not ui.exception
+    assert [heading.value for heading in ui.subheader][-3:] == ["1. Question", "2. Question", "3. Question"]
+    assert sum("Verified original email excerpt" == item.value for item in ui.caption) == 1
+    assert sum("verbatim question link is unavailable" in item.value for item in ui.caption) == 2
+    assert any("Last operand − first operand" in item.value for item in ui.caption)
+    assert any(item.value == "25 GBP million" for item in ui.metric)
+    assert any("Inventory · FY 2025 · 125 GBP million" in item.value for item in ui.text)
+    assert any("<strong>25</strong>" in item.value for item in ui.markdown)
+    assert any("Consolidated verdict" in item.value for item in ui.markdown)
+    assert {item.value for item in ui.markdown if "-badge[" in item.value} == {
+        ":green-badge[Verified]", ":orange-badge[Partial]", ":red-badge[Insufficient evidence]",
+    }
+    assert not calls
+    next(button for button in ui.button if "Open PDF" in button.label).click().run()
+    assert not ui.exception
+    assert [call["view"] for call in calls] == ["citation", "preview"]
+    assert all(call["page"] == 2 and call["source_id"] == citation["source_id"] for call in calls)
+    assert any("Restated" in item.value for item in ui.text)
+    matching = False
+    calls.clear()
+    ui.run()
+    assert [call["view"] for call in calls] == ["citation"]
+    assert any("No region is highlighted" in item.value for item in ui.warning)
+
+
+def test_frontend_offers_explicit_resume_for_interrupted_reupload(monkeypatch, settings):
+    run_id = str(uuid4())
+    calls = []
+
+    def respond(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/progress"):
+            return httpx.Response(200, json={"run_id": run_id, "status": "interrupted",
+                                             "stage": "workflow_interrupted", "resumable_extraction_jobs": 136,
+                                             "failure_diagnostic": {"error_code": "storage_error",
+                                                                     "error_type": "StorageError",
+                                                                     "component": "service.py",
+                                                                     "function": "extract", "line": 300}})
+        if request.url.path.endswith("/start"):
+            assert request.url.params["cloud_authorized"] == "true"
+            return httpx.Response(202, json={"run_id": run_id, "status": "running"})
+        if request.url.path == f"/intake/{run_id}":
+            return httpx.Response(200, json={"run_id": run_id, "status": "accepted"})
+        return httpx.Response(200, json={"items": [], "total": 0})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: client(*a, **kw, transport=httpx.MockTransport(respond)))
+    ui = open_ui(monkeypatch, settings)
+    ui.query_params["run"] = run_id
+    ui.sidebar.radio[0].set_value("Process Email").run()
+    assert not ui.exception
+    assert any("ready to resume: 136" in item.value for item in ui.caption)
+    assert any("storage_error (StorageError) at service.py:300 (extract)" in item.value
+               for item in ui.caption)
+    assert ("POST", f"/workflow/{run_id}/start") not in calls
+    next(item for item in ui.button if item.label == "Resume Processing").click().run()
+    assert calls.count(("POST", f"/workflow/{run_id}/start")) == 1
+
+
 def test_upload_and_background_progress_are_authorized(settings, clear_scanner, monkeypatch):
     api = FastAPI()
     service = IntakeService(settings, clear_scanner)
     api.include_router(intake_router(settings, service))
     monkeypatch.setattr("app.storage.postgres.open_engine", lambda settings: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr("app.generation.workflow.read_verdict", lambda *args, **kwargs: None)
     visited = []
 
-    def run(engine, config, receipt, *, cloud_authorized, progress):
+    def run(engine, config, receipt, *, cloud_authorized, progress, task_ids=None, retry_id=None):
         assert cloud_authorized and receipt.attachments[0].scan.verdict == ScanVerdict.CLEAN
         progress("retrieving_evidence")
         with TestClient(api) as observer:
@@ -295,6 +472,34 @@ def test_upload_and_background_progress_are_authorized(settings, clear_scanner, 
         assert client.post(url + "/start", params={"cloud_authorized": "true"}).status_code == 202
         assert visited == ["retrieving_evidence"]
         assert client.get(url + "/progress").json()["stage"] == "verdict_committed"
+
+
+def test_background_workflow_failure_exposes_only_sanitized_diagnostics(settings, clear_scanner, monkeypatch):
+    api = FastAPI()
+    api.include_router(intake_router(settings, IntakeService(settings, clear_scanner)))
+    monkeypatch.setattr("app.storage.postgres.open_engine", lambda _: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr("app.generation.workflow.read_verdict", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DOCINTEL_HISTORICAL_RECOVERY", "1")
+
+    def fail(*args, **kwargs):
+        raise StorageError("private document text and database credential")
+
+    monkeypatch.setattr("app.generation.workflow.execute_workflow", fail)
+    with TestClient(api) as client:
+        client.headers["Authorization"] = f"Bearer {TOKEN}"
+        receipt = client.post("/intake/eml", content=FIXTURE.read_bytes(), headers={
+            "Content-Type": "message/rfc822", "X-EML-Filename": FIXTURE.name,
+        })
+        run_id = receipt.json()["run_id"]
+        response = client.post(f"/workflow/{run_id}/start", params={"cloud_authorized": "true"})
+        assert response.status_code == 202
+        progress = client.get(f"/workflow/{run_id}/progress").json()
+        assert progress["status"] == "failed"
+        assert progress["failure_diagnostic"]["error_code"] == "storage_error"
+        assert progress["failure_diagnostic"]["error_type"] == "StorageError"
+        assert progress["failure_diagnostic"]["function"] == "fail"
+        assert "private document text" not in str(progress)
+        assert "database credential" not in str(progress)
 
 
 def test_single_action_progress_persists_and_recovers_without_duplicate_jobs(settings, clear_scanner, monkeypatch):
@@ -325,7 +530,7 @@ def test_single_action_progress_persists_and_recovers_without_duplicate_jobs(set
         return SimpleNamespace(document_id=receipt.attachments[0].attachment_id,
                                page_count=2, pages=[SimpleNamespace(status="extracted")] * 2)
 
-    def workflow(engine, configuration, receipt, *, cloud_authorized, progress):
+    def workflow(engine, configuration, receipt, *, cloud_authorized, progress, task_ids=None, retry_id=None):
         assert cloud_authorized and receipt.attachments[0].scan.verdict == ScanVerdict.CLEAN
         calls.append(receipt.run_id)
         extract(receipt)
@@ -369,6 +574,88 @@ def test_single_action_progress_persists_and_recovers_without_duplicate_jobs(set
         assert recovered["status"] == "complete" and recovered["recovery"]
         assert recovered["stages"]["extraction"]["checkpoint_hits"] == 1
         assert recovered["pages"][str(service.status(run).attachments[0].attachment_id)]["extracted"] == 2
+
+
+def test_reupload_automatically_enters_workflow_despite_older_verdict(settings, clear_scanner, monkeypatch):
+    api = FastAPI()
+    api.include_router(intake_router(settings, IntakeService(settings, clear_scanner)))
+    calls = []
+    entered, released = Event(), Event()
+    monkeypatch.setattr("app.storage.postgres.open_engine", lambda _: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr("app.generation.workflow.read_verdict", lambda *args, **kwargs: {"status": "older"})
+
+    def execute(engine, config, receipt, **kwargs):
+        calls.append(receipt.run_id)
+        entered.set()
+        assert released.wait(10)
+        return {"status": "completed"}
+
+    monkeypatch.setattr("app.generation.workflow.execute_workflow", execute)
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "message/rfc822",
+               "X-EML-Filename": FIXTURE.name}
+    upload = "/workflow/eml?background=true&cloud_authorized=true"
+    with TestClient(api, headers=headers) as client, ThreadPoolExecutor() as pool:
+        pending = pool.submit(client.post, upload, content=FIXTURE.read_bytes())
+        try:
+            assert entered.wait(10)
+            duplicated = client.post(upload, content=FIXTURE.read_bytes())
+            assert duplicated.status_code == 202
+            path = f"/workflow/{duplicated.json()['run_id']}"
+            assert client.get(path + "/progress").json()["status"] == "running"
+            assert len(calls) == 1
+        finally:
+            released.set()
+        assert pending.result(10).status_code == 202
+        assert client.get(path + "/progress").json()["status"] == "complete"
+        assert client.post(upload, content=FIXTURE.read_bytes()).status_code == 202
+        assert client.get(path + "/progress").json()["status"] == "complete"
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_progress_shows_failed_attempt_even_with_older_committed_verdict(
+        settings, clear_scanner, monkeypatch, committed):
+    api = FastAPI()
+    service = IntakeService(settings, clear_scanner)
+    api.include_router(intake_router(settings, service))
+    monkeypatch.setattr("app.storage.postgres.open_engine", lambda _: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr("app.generation.workflow.read_verdict",
+                        lambda *args, **kwargs: {"status": "completed_with_limitations"} if committed else None)
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "message/rfc822",
+               "X-EML-Filename": FIXTURE.name}
+    with TestClient(api, headers=headers) as client:
+        response = client.post("/intake/eml", content=FIXTURE.read_bytes())
+        assert response.status_code == 201
+        run = UUID(response.json()["run_id"])
+        tracker = WorkflowProgress(settings.processed_dir, run, recovery=False)
+        tracker.data.update(status="failed", stage="workflow_interrupted", failed_stage="planning",
+                            detail="A workflow stage is unavailable. Committed checkpoints are retained.")
+        tracker.save()
+
+        result = client.get(f"/workflow/{run}/progress").json()
+        assert result["status"] == "failed" and result["failed_stage"] == "planning"
+
+
+def test_start_retries_only_unfinished_findings_from_committed_verdict(settings, clear_scanner, monkeypatch):
+    api = FastAPI()
+    api.include_router(intake_router(settings, IntakeService(settings, clear_scanner)))
+    monkeypatch.setattr("app.extraction.service.PdfExtractionService.resumable_jobs", lambda *args: 136)
+    monkeypatch.setattr("app.storage.postgres.open_engine", lambda _: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr("app.generation.workflow.read_verdict", lambda *args, **kwargs: {
+        "findings": [{"task": "T1", "status": "abstained", "reason": "insufficient_verified_evidence"},
+                     {"task": "T8", "status": "reported", "reason": None}],
+    })
+    calls = []
+    monkeypatch.setattr("app.generation.workflow.execute_workflow",
+                        lambda engine, configuration, receipt, **kwargs: calls.append(receipt.run_id)
+                        or {"status": "completed_with_limitations"})
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "message/rfc822",
+               "X-EML-Filename": FIXTURE.name}
+    with TestClient(api, headers=headers) as client:
+        response = client.post("/workflow/eml?background=true&cloud_authorized=true",
+                               content=FIXTURE.read_bytes())
+        assert response.status_code == 202
+        assert calls == [UUID(response.json()["run_id"])]
 
 
 def test_held_intake_cannot_start_or_expose_document(settings):
@@ -420,7 +707,7 @@ def test_saved_synthetic_api_and_streamlit_replay(monkeypatch, settings):
             from app.storage.document import digest
 
             revision = doc["revision_id"]
-            key = digest(["retrieval-v1", revision, verdict["plan_id"]])
+            key = digest(["retrieval-v4", revision, verdict["plan_id"]])
             with pytest.raises(PermissionError):
                 read_checkpoint(runtime_settings.processed_dir / "verdict-retrieval" / key, key, revision)
             saved_retrieval = json.loads(Path(export_path).read_bytes())
@@ -491,12 +778,12 @@ def test_saved_synthetic_api_and_streamlit_replay(monkeypatch, settings):
         assert not ui.exception and not ui.error
         assert not ui.checkbox and not ui.get("file_uploader")
         assert {"Intake and scan", "Business verdict", "Autonomous answers"} <= {item.value for item in ui.subheader}
-        messages = " ".join(item.value for item in ui.text)
+        messages = " ".join(item.value for item in ui.metric)
         assert "200 GBP" in messages
         assert "20 percent" in messages and "5 percentage points" in messages
         assert any("Could not establish" in warning.value for warning in ui.warning)
         assert any(item.label == "Calculation operand evidence" for item in ui.expander)
-        next(item for item in ui.button if item.label == "Preview original evidence").click().run()
+        next(item for item in ui.button if "Open PDF" in item.label).click().run()
         assert not ui.exception and previews[-2:] == [("citation", 200), ("preview", 200)], (
             previews, [item.value for item in ui.warning])
         ui.sidebar.radio[0].set_value("AI Analysis").run()
@@ -517,7 +804,7 @@ def test_saved_synthetic_api_and_streamlit_replay(monkeypatch, settings):
         ui.chat_input[0].set_value("Can you show the operands?").run()
         assert question_requests[-1]["context"] == "synthetic-context"
         before_preview = len(previews)
-        next(item for item in ui.button if item.label == "Preview original evidence").click().run()
+        next(item for item in ui.button if "Open PDF" in item.label).click().run()
         assert not ui.exception and previews[before_preview:] == [("citation", 200), ("preview", 200)], (
             previews, [item.value for item in ui.warning])
         ui.sidebar.radio[0].set_value("Evaluation").run()

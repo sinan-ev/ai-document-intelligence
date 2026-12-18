@@ -91,7 +91,15 @@ def sync_graph(engine, settings, revision_id):
                     pass
             session.run("CREATE CONSTRAINT di_entity_key IF NOT EXISTS FOR (n:DIEntity) REQUIRE n.key IS UNIQUE").consume()
             session.run("CREATE INDEX di_entity_revision IF NOT EXISTS FOR (n:DIEntity) ON (n.revision)").consume()
-            session.execute_write(project, revision_id, nodes, edges)
+            for start in range(0, len(nodes), 300):
+                session.execute_write(
+                    project, revision_id, nodes[start:start+300], []
+                )
+
+            for start in range(0, len(edges), 300):
+                session.execute_write(
+                    project, revision_id, [], edges[start:start+300]
+                )
             result = session.execute_read(reconcile, revision_id, nodes, edges)
     except Exception as exc:
         code = str(exc) if isinstance(exc, IndexingError) else "neo4j_projection_failed"

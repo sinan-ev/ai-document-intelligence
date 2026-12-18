@@ -12,6 +12,7 @@ Box = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
 REGION_PADDING = {"table": 9, "chart_or_figure": 24}
 RENDER_LAYOUT_REVISION = 5
+CLASSIFIER_REVISION = 1
 RENDER_BATCH_PAGES = 8
 DEFAULT_RETAINED_ARTIFACT_BYTES = 4 * 1024**3
 DISK_RESERVE_BYTES = 512 * 1024**2

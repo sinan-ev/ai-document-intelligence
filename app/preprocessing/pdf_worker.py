@@ -23,6 +23,7 @@ from app.core.exceptions import SecurityError, StorageError
 from app.preprocessing.render_batches import (
     RenderJournal, RenderStoragePause, batch_summary, render_stage_lock, require_disk_space,
 )
+from app.preprocessing.visual_geometry import rotated_grid_angle
 from app.schemas.pdf_analysis import (
     DEFAULT_RETAINED_ARTIFACT_BYTES, REGION_PADDING, RENDER_BATCH_PAGES, RENDER_LAYOUT_REVISION,
     AnalysisOptions, PdfAnalysis,
@@ -74,8 +75,8 @@ def visual_regions(drawings, bounds, text_boxes):
         rect = fitz.Rect(drawing["rect"])
         if rect.is_infinite or not rect.is_valid:
             continue
-        # Pad zero-height and zero-width paths so line intersections are detectable.
-        padded = fitz.Rect(rect.x0-3, rect.y0-3, rect.x1+3, rect.y1+3) & bounds
+        # Group closely ruled paths so grid classification can inspect a complete table.
+        padded = fitz.Rect(rect.x0-12, rect.y0-12, rect.x1+12, rect.y1+12) & bounds
         if padded.is_empty:
             continue
         candidates = set().union(*(bins.get(cell, ()) for cell in cells(padded)))
@@ -102,7 +103,15 @@ def visual_regions(drawings, bounds, text_boxes):
         candidates = set().union(*(text_bins.get(cell, ()) for cell in cells(nearby)))
         labels = [text_boxes[i] for i in candidates if text_boxes[i].intersects(nearby)]
         kind, reason, classification = classify_vectors(box, bounds, items, labels)
-        yield kind, box, reason, classification
+        angle = None
+        if kind == "unknown":
+            scope = fitz.Rect(box.x0-24, box.y0-24, box.x1+24, box.y1+24) & bounds
+            related = [drawing for drawing in drawings
+                       if fitz.Rect(drawing["rect"]).intersects(scope)]
+            angle = rotated_grid_angle(box, related)
+            if angle is not None:
+                kind, reason = "table", "rotated_vector_grid_candidate"
+        yield kind, box, reason, classification, angle
 
 
 def classify_vectors(box, bounds, drawings, labels):
@@ -120,9 +129,51 @@ def classify_vectors(box, bounds, drawings, labels):
                 horizontal.append(round(a.y))
             if abs(a.x-b.x) < 1 and abs(a.y-b.y) >= box.height*.5:
                 vertical.append(round(a.x))
-    # A grid needs ruling on both axes. Rectangular fills alone are not ruling.
-    if len(set(horizontal)) >= 3 and len(set(vertical)) >= 3:
-        return "table", "intersecting_vector_grid_candidate", None
+    # Include stroked rectangular borders as potential table ruling.
+    # Filled rectangles without a stroke are not grid boundaries.
+    grid_segments = list(lines)
+
+    for drawing in drawings:
+        if drawing.get("color") is None:
+            continue
+        if drawing.get("type") not in {"s", "fs"}:
+            continue
+
+        for item in drawing["items"]:
+            if item[0] != "re":
+                continue
+
+            rect = fitz.Rect(item[1])
+            if not rect.is_valid or rect.is_empty:
+                continue
+
+            grid_segments.extend([
+                (rect.tl, rect.tr),
+                (rect.tr, rect.br),
+                (rect.br, rect.bl),
+                (rect.bl, rect.tl),
+            ])
+
+    grid_h, grid_v = [], []
+
+    for a, b in grid_segments:
+        if abs(a.y-b.y) < 1 and abs(a.x-b.x) >= box.width*.5:
+            grid_h.append((round(a.y), min(a.x, b.x), max(a.x, b.x)))
+
+        if abs(a.x-b.x) < 1 and abs(a.y-b.y) >= box.height*.5:
+            grid_v.append((round(a.x), min(a.y, b.y), max(a.y, b.y)))
+
+    h_positions = {y for y, _, _ in grid_h}
+    v_positions = {x for x, _, _ in grid_v}
+
+    if len(h_positions) >= 3 and len(v_positions) >= 3:
+        crossings = set()
+        for y, x0, x1 in grid_h:
+            for x, y0, y1 in grid_v:
+                if x0-1 <= x <= x1+1 and y0-1 <= y <= y1+1:
+                    crossings.add((x, y))
+                    if len(crossings) >= 9:
+                        return "table", "intersecting_vector_grid_candidate", None
     if len(marks) >= 2:
         # Equal baselines and differing extents are evidence of plotted bars only
         # when accompanied by an axis or nearby native labels.
@@ -315,6 +366,62 @@ class Images:
                     operations=operations)
 
 
+
+def render_review_crop(page, bbox, root, name, scale=4):
+    """Render a bounded source region with reversible coordinates."""
+    if scale not in (3, 4, 6):
+        raise ValueError("Unsupported review scale")
+
+    if Path(name).name != name or not name.endswith(".png"):
+        raise ValueError("Invalid review artifact name")
+
+    if page.rotation != 0:
+        raise ValueError("Rotated review requires explicit mapping")
+
+    box = fitz.Rect(bbox)
+    bounds = page.rect * page.derotation_matrix
+
+    if box.is_empty or box.is_infinite or not bounds.contains(box):
+        raise ValueError("Invalid review region")
+
+    if ceil(box.width * scale + 2) * ceil(box.height * scale + 2) > 4000000:
+        raise RenderBudgetError
+
+    pix = page.get_pixmap(
+        matrix=fitz.Matrix(scale, scale),
+        clip=box,
+        colorspace=fitz.csRGB,
+        alpha=False,
+    )
+
+    mapping = fitz.Matrix(
+        scale, 0, 0, scale, -pix.x, -pix.y
+    )
+
+    data = pix.tobytes("png")
+    require_disk_space(root, len(data))
+
+    with (root / name).open("xb") as output:
+        if output.write(data) != len(data):
+            raise OSError("Incomplete review artifact")
+        output.flush()
+        os.fsync(output.fileno())
+
+    return dict(
+        name=name,
+        width=pix.width,
+        height=pix.height,
+        size_bytes=len(data),
+        sha256=sha256(data).hexdigest(),
+        source_to_image=matrix_tuple(mapping),
+        image_to_source=invert(mapping),
+        operations=[
+            "targeted_source_render",
+            f"render_scale_{scale}",
+        ],
+    )
+
+
 def prepare(page, bounds, row, images, options, add_region, observation_limit):
     factor = options.dpi / 72
     if ceil(page.rect.width*factor) * ceil(page.rect.height*factor) > options.max_pixels:
@@ -489,8 +596,8 @@ def analyze_page(page, row, images, options):
                                    uncertainty=[reason] if reason else [], plan=plan(route),
                                    rotation_degrees=rotation, visual_classification=classification))
 
-    for kind, box, reason, classification in visual_regions(drawings, bounds, text_boxes):
-        add(kind, box, True, kind, reason, classification=classification)
+    for kind, box, reason, classification, rotation in visual_regions(drawings, bounds, text_boxes):
+        add(kind, box, True, kind, reason, rotation=rotation, classification=classification)
     for box in raster_boxes:
         add("image", box, False, "raster", "image_content_not_yet_recognized")
     if text_boxes:

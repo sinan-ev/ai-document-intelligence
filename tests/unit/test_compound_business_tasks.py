@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.calculations.decimal_ops import VerificationError
-from app.generation import follow_up, verdict
+from app.generation import follow_up, verdict, workflow
 from app.planning import service as planning
 
 
@@ -111,7 +111,7 @@ def test_compound_reasoning_reports_calculates_compares_reconciles_and_concludes
 
     monkeypatch.setattr(verdict, "structured_call", propose)
     (result,), _ = verdict.reason(SimpleNamespace(), {"tasks": [task.model_dump()]}, [document], IDENTITY)
-    assert result["status"] == "calculated"
+    assert result["status"] == "calculated", result
     assert "Assets (FY 2024) · 800 GBP millions" in result["answer"]
     calculations = {item["operation"]: item for item in result["calculations"]}
     assert calculations["absolute_change"]["value"] == "200"
@@ -189,6 +189,27 @@ def test_registered_relationship_does_not_require_a_printed_equation(balance_row
     assert result["conclusions"][0]["outcome"] == "balanced"
 
 
+def test_deterministic_reconciliation_finds_control_in_dated_group_request(balance_rows):
+    balance_rows.pop("unit:scope")
+    balance_rows["unit:2025"]["payload"]["attributes"].update(
+        scope="Reporting Group", verification_state="independently_verified")
+    document = {"revision_id": REVISION, "results": [{"evidence": list(balance_rows.values())}]}
+    sources, scopes, eligible, aliases = verdict.evidence_catalog([document])
+    task = planning.BusinessTask(**task_fields(
+        objective="Reconcile Reporting Group total assets less liabilities as of FY 2025.",
+        search_terms=["assets less liabilities FY 2025"], periods=[AFTER],
+        required_operations=[{"operation": name, "periods": [AFTER]} for name in ("retrieve", "reconcile")],
+    )).model_dump()
+
+    result = verdict.deterministic_reconciliation(
+        "T1", task, eligible["T1"], sources, scopes, aliases, set(), IDENTITY,
+        verification_scope=eligible["T1"],
+    )
+
+    assert result["status"] == "calculated"
+    assert result["calculations"][0]["value"] == "0"
+
+
 def test_cross_page_roles_need_a_common_verified_statement(balance_rows):
     for name in ("fact:debt", "fact:adjusted", "unit:liabilities", "unit:adjustments"):
         row = balance_rows[name]
@@ -212,15 +233,16 @@ def test_cross_page_roles_need_a_common_verified_statement(balance_rows):
         verify_balance(balance_rows)
 
 
-def test_signed_liabilities_need_linked_presentation_evidence(balance_rows):
+def test_signed_liabilities_retain_literal_sign_provenance(balance_rows):
     for name, literal, value in (("fact:debt", "(275)", "-275"), ("fact:adjusted", "(25)", "-25")):
         row = balance_rows[name]
         row.update(raw_text=literal, numeric_value=value)
         row["payload"]["attributes"].update(numeric_literal=literal, sign="negative")
-    with pytest.raises(VerificationError, match="reconciliation_sign_unverified"):
-        verify_balance(balance_rows)
+    item = verify_balance(balance_rows)["calculations"][0]
+    assert item["reconciliation"]["basis"]["liability_presentation"] == "signed_deductions"
     balance_rows["unit:footnote"]["raw_text"] = "Current liabilities are shown as deductions."
     with pytest.raises(VerificationError, match="reconciliation_sign_unverified"):
+        balance_rows["unit:footnote"]["raw_text"] = "Liabilities are shown as positive amounts."
         verify_balance(balance_rows)
     balance_rows["unit:footnote"]["raw_text"] = "Liabilities are shown as deductions."
     item = verify_balance(balance_rows)["calculations"][0]
@@ -360,16 +382,51 @@ def test_new_planner_requires_typed_operations_but_legacy_shape_remains_readable
         prompt_plan = {"objective": OBJECTIVE, "requests": [{"source_id": "M1", "request": OBJECTIVE,
                                                             "status": "applicable"}],
                        "tasks": [fields], "unresolved": []}
-        def call(settings, revision, stage, request, accept):
+        def call(settings, revision, stage, request, accept, *, attempts=None):
             return accept(json.dumps(prompt_plan), {})
         monkeypatch.setattr(planning, "structured_call", call)
         return planning.plan_revision(None, None, REVISION, cloud_authorized=True)
 
-    with pytest.raises(planning.PlanningError, match="required_reconciliation_not_planned"):
+    with pytest.raises(ValidationError):
         accept_plan(legacy)
-    result = accept_plan(task_fields())["plan"]["tasks"][0]
+
+    def draft(fields):
+        fields = copy.deepcopy(fields)
+        fields.pop("kind")
+        fields["formal_decision"] = False
+        fields["operations"] = fields.pop("required_operations", [])
+        return fields
+
+    invalid_draft = draft(task_fields(
+        kind="retrieve",
+        calculation_intent=None,
+        required_operations=[]
+    ))
+
+    with pytest.raises(planning.PlanningError):
+        accept_plan(invalid_draft)
+
+    result = accept_plan(draft(task_fields()))["plan"]["tasks"][0]
     assert result["source_ids"] == ["unit:synthetic-email"]
     assert result["required_operations"] == task_fields()["required_operations"]
+
+
+@pytest.mark.parametrize(("fields", "reusable"), [
+    ({"kind": "calculate", "required_operations": [],
+      "objective": "Report inventory balances and calculate absolute change."}, False),
+    ({"kind": "retrieve", "calculation_intent": None, "required_operations": [],
+      "objective": "Reconcile the reported net assets."}, False),
+    ({}, True),
+])
+def test_workflow_only_reuses_current_plans_for_new_reasoning(monkeypatch, fields, reusable):
+    task = task_fields(**fields)
+    saved = {"plan": {"objective": task["objective"], "tasks": [task], "requests": [], "unresolved": []}}
+    from contextlib import nullcontext
+
+    engine = SimpleNamespace(connect=lambda: nullcontext(SimpleNamespace(scalar=lambda _: "saved-plan")))
+    monkeypatch.setattr(workflow, "read_plan", lambda *args: saved)
+    assert workflow.existing_plan(engine, REVISION) is saved
+    assert workflow.existing_plan(engine, REVISION, require_current_operations=True) is (saved if reusable else None)
 
 
 def test_follow_up_planner_uses_the_same_operation_contract(monkeypatch):

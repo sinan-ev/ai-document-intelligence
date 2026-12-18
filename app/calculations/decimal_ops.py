@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal, Inexact, localcontext
 from typing import Literal
 from app.core.performance import measured
@@ -18,6 +19,12 @@ NUMBER = re.compile(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?")
 
 
 def read_number(literal):
+    from app.calculations.monetary import parse_monetary
+
+    monetary = parse_monetary(literal)
+    if monetary is not None:
+        return monetary["value"]
+
     raw = literal.strip().replace("−", "-").removesuffix("%")
     if raw.startswith("(") and raw.endswith(")"):
         raw = "-" + raw[1:-1]
@@ -55,6 +62,41 @@ def comparison_metric_terms(metric):
 def period_key(period):
     years = re.findall(r"(?<!\d)[12]\d{3}(?!\d)", period)
     return int(years[0]) if len(years) == 1 else None
+
+
+def period_bounds(period):
+    value = re.sub(r"[\u2010-\u2015\u2212]", "-", str(period).strip())
+    fiscal = re.fullmatch(r"(\d{4})\s*[-/]\s*(\d{2}|\d{4})", value)
+    if fiscal:
+        start = int(fiscal[1])
+        end = int(fiscal[2])
+        if end < 100:
+            end += (start // 100) * 100
+            if end < start:
+                end += 100
+        return date(start, 4, 1), date(end, 3, 31)
+    for pattern in ("%d %B %Y", "%d %b %Y", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            exact = datetime.strptime(value, pattern).date()
+            return exact, exact
+        except ValueError:
+            pass
+    if re.fullmatch(r"\d{4}", value):
+        year = int(value)
+        return date(year, 1, 1), date(year, 12, 31)
+    return None
+
+
+def periods_compatible(requested, actual):
+    left, right = str(requested).casefold().strip(), str(actual).casefold().strip()
+    if left == right:
+        return True
+    a, b = period_bounds(left), period_bounds(right)
+    return bool(a and b and max(a[0], b[0]) <= min(a[1], b[1]))
+
+
+def periods_covered(requested, actual):
+    return all(any(periods_compatible(wanted, observed) for observed in actual) for wanted in requested)
 
 
 def require_compatible_operands(operands):

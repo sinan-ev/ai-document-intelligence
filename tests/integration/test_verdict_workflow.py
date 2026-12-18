@@ -17,7 +17,7 @@ from app.calculations.decimal_ops import Operand, VerificationError, calculate, 
 from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.core.exceptions import SecurityError
-from app.generation.workflow import execute_workflow
+from app.generation.workflow import _execute, execute_workflow, findings_need_retry
 from app.main import create_app
 from app.schemas.intake import IntakeStatus
 
@@ -38,6 +38,68 @@ def test_decimal_operations_reject_invalid_context():
         calculate("percent_change", [replace(prior, value=Decimal(0)), current])
     with pytest.raises(VerificationError, match="zero_denominator"):
         calculate("ratio", [current, replace(current, value=Decimal(0), ids=("zero",))])
+
+
+def test_only_abstained_or_partial_findings_are_selected_for_retry():
+    assert findings_need_retry([{"status": "abstained", "reason": "insufficient_verified_evidence"}])
+    assert findings_need_retry([{"status": "partial", "reason": None}])
+    assert findings_need_retry([{"status": "abstained", "reason": "unknown_operand"}])
+    assert not findings_need_retry([{"status": "reported", "reason": None}])
+    assert not findings_need_retry([{"status": "calculated", "reason": None}])
+
+
+def test_committed_retry_reuses_revision_before_snapshot_admission(monkeypatch, tmp_path):
+    from app.generation import workflow
+
+    run_id, attachment_id = "run", "attachment"
+    receipt = SimpleNamespace(
+        run_id=run_id, email=SimpleNamespace(sha256="email-hash"),
+        attachments=[SimpleNamespace(attachment_id=attachment_id, detected_type="application/pdf",
+                                     integrity=SimpleNamespace(sha256="pdf-hash"))])
+    prior = {"email_sha256": "email-hash", "findings": [], "documents": [], "workflow_revision": "current"}
+    identity = {"id": "revision", "email_sha256": "email-hash", "pdf_sha256": "pdf-hash"}
+    monkeypatch.setattr(workflow, "read_verdict", lambda *args, **kwargs: prior)
+    monkeypatch.setattr(workflow, "workflow_revision", lambda settings: "current")
+    monkeypatch.setattr(workflow, "committed_revision_identities",
+                        lambda *args, **kwargs: {"revision": identity})
+    monkeypatch.setattr(workflow, "add_calculation_context", lambda *args: "reused")
+    monkeypatch.setattr(workflow, "admit_snapshot", lambda *args, **kwargs: pytest.fail("snapshot admission reran"))
+    result = _execute(object(), SimpleNamespace(processed_dir=tmp_path), receipt, run_id, 0, False, lambda _: None)
+    assert result == "reused"
+
+
+def test_committed_revision_reuse_requires_exact_intake_sources(monkeypatch):
+    from contextlib import nullcontext
+    from app.generation import workflow
+
+    class DB:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, _):
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: [row]))
+
+    class Engine:
+        def connect(self):
+            return DB()
+
+    run_id, attachment_id = "run", "attachment"
+    row = {"id": "revision", "run_id": run_id, "document_id": attachment_id,
+           "email_sha256": "email-hash", "pdf_sha256": "pdf-hash"}
+    receipt = SimpleNamespace(
+        run_id=run_id, email=SimpleNamespace(sha256="email-hash"),
+        attachments=[SimpleNamespace(attachment_id=attachment_id, detected_type="application/pdf",
+                                     integrity=SimpleNamespace(sha256="pdf-hash"))])
+    verdict = {"email_sha256": "email-hash", "documents": [
+        {"revision_id": "revision", "attachment_id": attachment_id, "pdf_sha256": "pdf-hash"}]}
+    monkeypatch.setattr(workflow, "open_clean_attachment_receipt", lambda *args: nullcontext())
+    identities = workflow.committed_revision_identities(Engine(), SimpleNamespace(originals_dir="clean"),
+                                                        receipt, verdict)
+    assert list(identities) == ["revision"]
+    verdict["documents"][0]["pdf_sha256"] = "other-hash"
+    assert workflow.committed_revision_identities(Engine(), SimpleNamespace(originals_dir="clean"),
+                                                  receipt, verdict) is None
 
 
 def test_held_intake_cannot_enter_verdict_workflow():
@@ -154,3 +216,179 @@ def test_live_streamlit_upload(monkeypatch, tmp_path):
     assert verdict["documents"][0]["retrieval"]["reranker"] == "complete"
     print("Cold Streamlit verdict", verdict["verdict_id"], "workflow ms", verdict["duration_ms"],
           "AI", verdict["ai_audit"])
+
+
+@pytest.mark.parametrize("cloud_authorized", [False, True])
+def test_normal_workflow_preserves_latest_verified_findings(
+        monkeypatch, tmp_path, cloud_authorized):
+    from app.generation import workflow
+
+    base = {
+        "verdict_id": "base-verdict",
+        "plan_id": "plan",
+        "findings": [
+            {"task": "task-a", "status": "abstained",
+             "reason": "insufficient_verified_evidence"},
+            {"task": "task-b", "status": "reported",
+             "reason": None},
+        ],
+    }
+
+    latest = {
+        "verdict_id": "improved-verdict",
+        "workflow_revision": "current",
+        "plan_id": "plan",
+        "findings": [
+            {"task": "task-a", "status": "calculated",
+             "reason": None},
+            {"task": "task-b", "status": "reported",
+             "reason": None},
+        ],
+    }
+
+    def read_saved(*args, **kwargs):
+        if kwargs.get("request_key"):
+            return base
+        return latest
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Verified findings must not be processed again")
+
+    monkeypatch.setattr(workflow, "read_verdict", read_saved)
+    monkeypatch.setattr(workflow, "workflow_revision", lambda settings: "current")
+
+    monkeypatch.setattr(
+        workflow, "committed_revision_identities",
+        lambda *args: {"revision": {"id": "revision"}}
+    )
+
+    monkeypatch.setattr(
+        workflow, "add_calculation_context",
+        lambda engine, run_id, result, identities: result
+    )
+
+    monkeypatch.setattr(workflow, "reason", forbidden)
+    monkeypatch.setattr(workflow, "retrieve_checkpoint", forbidden)
+    monkeypatch.setattr(workflow, "admit_snapshot", forbidden)
+    monkeypatch.setattr(workflow, "commit_verdict", forbidden)
+
+    result = workflow._execute(
+        object(),
+        SimpleNamespace(processed_dir=tmp_path),
+        SimpleNamespace(),
+        "synthetic-run",
+        0,
+        cloud_authorized,
+        lambda _: None,
+    )
+
+    assert result == latest
+    assert result["findings"][0]["status"] == "calculated"
+
+
+def test_retry_preserves_verified_sibling_findings(
+        monkeypatch, tmp_path):
+    from app.generation import workflow
+
+    verified = {
+        "task": "task-a",
+        "id": "verified-finding",
+        "status": "calculated",
+        "reason": None,
+    }
+
+    pending = {
+        "task": "task-b",
+        "status": "abstained",
+        "reason": "insufficient_verified_evidence",
+    }
+
+    base = {
+        "verdict_id": "base",
+        "findings": [
+            {"task": "task-a", "status": "abstained",
+             "reason": "insufficient_verified_evidence"},
+            pending,
+        ],
+    }
+
+    latest = {
+        "verdict_id": "latest",
+        "workflow_revision": "current",
+        "plan_id": "plan",
+        "findings": [verified, pending],
+        "ai_audit": [],
+    }
+
+    def read_saved(*args, **kwargs):
+        if kwargs.get("request_key"):
+            return base if not checkpoint_reads else None
+        return latest
+
+    checkpoint_reads = []
+
+    def read_checkpointed_verdict(*args, **kwargs):
+        result = read_saved(*args, **kwargs)
+        if kwargs.get("request_key"):
+            checkpoint_reads.append(kwargs["request_key"])
+        return result
+
+    monkeypatch.setattr(
+        workflow, "read_verdict", read_checkpointed_verdict
+    )
+    monkeypatch.setattr(workflow, "workflow_revision", lambda settings: "current")
+
+    monkeypatch.setattr(
+        workflow, "committed_revision_identities",
+        lambda *args: {"revision": {"id": "revision"}}
+    )
+
+    monkeypatch.setattr(
+        workflow, "read_plan",
+        lambda *args: {"plan_id": "plan", "plan": {}}
+    )
+
+    monkeypatch.setattr(
+        workflow, "has_current_operations",
+        lambda *args: True
+    )
+
+    monkeypatch.setattr(
+        workflow, "retrieve_checkpoint",
+        lambda *args: {}
+    )
+
+    def reason(*args, retained, **kwargs):
+        assert retained == [verified]
+        return [
+            *retained,
+            {"task": "task-b", "status": "reported",
+             "reason": None},
+        ], []
+
+    monkeypatch.setattr(workflow, "reason", reason)
+
+    monkeypatch.setattr(
+        workflow, "commit_verdict",
+        lambda engine, run_id, key, plan, payload: payload
+    )
+
+    monkeypatch.setattr(
+        workflow, "add_calculation_context",
+        lambda engine, run_id, result, identities: result
+    )
+
+    result = workflow._execute(
+        object(),
+        SimpleNamespace(processed_dir=tmp_path),
+        SimpleNamespace(),
+        "synthetic-run",
+        0,
+        True,
+        lambda _: None,
+    )
+
+    assert result["findings"][0] == verified
+    assert result["previous_verdict_id"] == "latest"
+    assert len(result["findings"]) == 2
+    assert len(checkpoint_reads) == 2

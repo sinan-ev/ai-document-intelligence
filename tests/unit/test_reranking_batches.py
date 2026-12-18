@@ -83,6 +83,39 @@ def test_timed_out_worker_discards_partial_output_and_can_restart(tmp_path, monk
     assert run_model(settings, "reranker_worker.py", {}, "reranking.json")["batches"] == []
     assert stages[0] != stages[1] and not stages[1].exists()
 
+
+@pytest.mark.parametrize("published", [False, True])
+def test_cuda_startup_refusal_relaunches_cpu_only_before_output(tmp_path, monkeypatch, published):
+    from app.core.compute import TORCH_CPU_RELAUNCH_FIRST_STATUS
+
+    device_requests = []
+
+    def worker(command, env, stage, request, timeout):
+        device = json.loads(request)["compute_device"]
+        device_requests.append(device)
+        if device == "cuda":
+            assert command[0] == str(gpu_python)
+            if published:
+                (stage / "reranking.json").write_text("{}", encoding="utf-8")
+            return TORCH_CPU_RELAUNCH_FIRST_STATUS
+        assert command[0] != str(gpu_python)
+        (stage / "reranking.json").write_text('{"compute_device":"cpu"}', encoding="utf-8")
+        return 0
+
+    gpu_python = tmp_path / "gpu-python"
+    settings = SimpleNamespace(processed_dir=tmp_path, compute_device="cuda", torch_gpu_python=gpu_python)
+    monkeypatch.setattr("app.indexing.vector_index.model_route", lambda _: ("cuda", None, 4 * 1024**3))
+    monkeypatch.setattr("app.indexing.vector_index.run_worker_process", worker)
+    if published:
+        with pytest.raises(IndexingError, match="model_cpu_relaunch_after_worker_output"):
+            run_model(settings, "reranker_worker.py", {}, "reranking.json")
+        assert device_requests == ["cuda"]
+    else:
+        result = run_model(settings, "reranker_worker.py", {}, "reranking.json")
+        assert device_requests == ["cuda", "cpu"]
+        assert result["compute_device"] == "cpu"
+        assert result["fallback_reason"] == "worker_host_ram_below_floor"
+
 def test_retrieval_timeout_keeps_exact_evidence_and_fusion_order(tmp_path, monkeypatch):
     from contextlib import nullcontext
 

@@ -6,7 +6,7 @@ from decimal import Decimal
 from math import isfinite
 
 from neo4j.exceptions import DriverError, Neo4jError
-from sqlalchemy import exists, func, literal, literal_column, or_, select, union_all
+from sqlalchemy import case, exists, func, literal, literal_column, or_, select, union_all
 
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import IndexingError
@@ -19,6 +19,12 @@ from scripts.fetch_bge_m3_tokenizer import REVISION as EMBEDDING_REVISION
 from scripts.fetch_bge_reranker import REVISION as RERANKER_REVISION
 
 LIMIT = 16
+EXACT_LIMIT = LIMIT * 2
+MODEL_RESOURCE_FIELDS = (
+    "requested_device", "compute_device", "fallback_reason", "launch_available_ram_bytes",
+    "launch_free_vram_bytes", "peak_reserved_vram_bytes", "peak_process_commit_bytes",
+    "launch_system_commit_bytes", "launch_system_commit_limit_bytes", "system_commit_bytes",
+)
 CONTEXT_LINKS = {
     "owns_text_fragment", "includes_context_reference", "supported_by", "reported_at", "row_headers",
     "column_headers", "footnotes", "referenced_by", "cells", "unit_context",
@@ -59,27 +65,35 @@ def search_inputs(task):
         if re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", candidate):
             numeric.add(Decimal(candidate.replace(",", "")))
     words = tuple(dict.fromkeys(re.findall(r"\w+", " ".join(terms))))[:96]
-    return words, tuple(sorted(literals)), tuple(sorted(numeric))
+    return words, tuple(sorted(literals)), tuple(sorted(numeric)), tuple(terms)
 
 
 def candidate_statement(index, revision_id, inputs, vector):
-    words, literals, numeric = inputs
+    words, literals, numeric, search_terms = inputs
     if words:
         query = func.to_tsquery(literal_column("'simple'::regconfig"), " | ".join(words))
         rank = -func.ts_rank_cd(chunks.c.lexical, query)
+        coverage = sum((case((chunks.c.lexical.op("@@")(
+            func.plainto_tsquery(literal_column("'simple'::regconfig"), term)), 1), else_=0)
+            for term in search_terms), literal(0))
         yield select(literal(index).label("task"), literal(0).label("channel"), chunks.c.id.label("id"),
                      rank.label("priority")).where(chunks.c.revision_id == revision_id,
-                     chunks.c.lexical.op("@@")(query)).order_by(rank, chunks.c.id).limit(LIMIT)
+                     chunks.c.lexical.op("@@")(query)).order_by(coverage.desc(), rank, chunks.c.id).limit(LIMIT)
     if vector is not None:
         rank = embeddings.c.value.cosine_distance(list(vector))
         yield select(literal(index).label("task"), literal(1).label("channel"), embeddings.c.chunk_id.label("id"),
                      rank.label("priority")).where(embeddings.c.revision_id == revision_id,
                      embeddings.c.model_revision == EMBEDDING_REVISION).order_by(rank, embeddings.c.chunk_id).limit(LIMIT)
-    if literals or numeric:
+    if numeric:
         yield select(literal(index).label("task"), literal(2).label("channel"), records.c.id.label("id"),
                      literal(0).label("priority")).where(records.c.revision_id == revision_id,
-                     or_(records.c.numeric_value.in_(numeric),
-                         *(records.c.raw_text.icontains(item, autoescape=True) for item in literals)))
+                     records.c.numeric_value.in_(numeric))
+    if literals:
+        matches = [(records.c.raw_text.icontains(item, autoescape=True), len(item)) for item in literals]
+        specificity = sum((case((match, size), else_=0) for match, size in matches), literal(0))
+        yield select(literal(index).label("task"), literal(2).label("channel"), records.c.id.label("id"),
+                     literal(0).label("priority")).where(records.c.revision_id == revision_id,
+                     or_(*(match for match, _ in matches))).order_by(specificity.desc(), records.c.id).limit(EXACT_LIMIT)
 
 
 def batch_candidates(engine, revision_id, tasks, vectors):
@@ -145,8 +159,19 @@ def summary_locator(task, evidence, edges, chunks, exact):
     """Resolve an explicit summary request against committed source headings."""
     if getattr(task, "kind", None) not in {"calculate", "compare", "retrieve", "compound"}:
         return None
-    request_text = " ".join([task.objective, task.scope, *task.evidence_requirements,
-                             *(evidence.get(key, {}).get("raw_text") or "" for key in task.source_ids)])
+    request_text = " ".join([
+        task.objective,
+        task.scope,
+        *task.evidence_requirements,
+        *getattr(task, "search_terms", []),
+        *(
+            evidence[source_id].get("raw_text") or ""
+            for source_id in getattr(task, "source_ids", [])
+            if source_id in evidence
+            and evidence[source_id].get("kind") == "unit"
+            and evidence[source_id].get("page") is None
+        ),
+    ])
     if not SUMMARY_REFERENCE.search(request_text):
         return None
     headings = [(key, row["page"], (row["raw_text"] or "").strip()) for key, row in evidence.items()
@@ -184,7 +209,10 @@ def candidate_context(candidates, edges, chunk_ids, task):
     lexical, vector_rank, exact = candidates
     exact_chunks = rank_linked_chunks(edges, exact, chunk_ids)
     initial = rrf([vector_rank, lexical, exact_chunks])
-    return exact_chunks, initial, set(initial[:LIMIT]) | set(task.source_ids)
+    # Keep the strongest channel-local hits as relational seeds even when fusion
+    # pushes a precise lexical match below the combined top-K cutoff.
+    seeds = set(exact_chunks[:LIMIT]) | set(lexical[:LIMIT]) | set(vector_rank[:LIMIT])
+    return exact_chunks, initial, seeds | set(task.source_ids)
 
 
 def request_candidates(engine, settings, revision_id, tasks, vectors, snapshot, use_graph):
@@ -229,15 +257,10 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
     candidates = prepared[0] if prepared is not None else relational_candidates(engine, revision_id, task, vector)
     lexical, vector_rank, exact = candidates
     is_chunk = {key for key, row in evidence.items() if row["kind"] == "chunk"}
-    protected = exact | {
-        key for key, row in evidence.items()
-        if row["kind"] == "reported_fact"
-        or row["payload"].get("kind") in {"footnote", "table"}
-        or row["payload"].get("role") in {"row_header", "column_header", "value"}
-        or row["kind"] == "raw_reading"
-        or (row["kind"] == "region" and (
-            row["payload"]["status"] in {"blocked", "failed", "preserved"} or row["payload"]["uncertainty"]))
-    }
+    # Preserve exact hits, then retain financial values, headers, footnotes and
+    # alternatives through the selected chunks' local evidence relationships.
+    # Protecting every such record globally made each task retrieve the whole PDF.
+    protected = set(exact)
     if prepared is not None:
         exact_chunks, initial, seeds, locator = prepared[1]
     else:
@@ -269,6 +292,12 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
     focus = protected | relational_context | graph_context | set(fused) | set(task.source_ids)
     # Expand scoped tables and all directly related evidence, including raw alternatives and original sources.
     context_links = [edge for edge in edges if edge[0] in focus or edge[1] in focus]
+    headers = {edge[1] for edge in context_links
+               if edge[2] in {"row_headers", "column_headers", "unit_context", "footnotes",
+                              "chart_category", "chart_axis", "chart_series", "chart_period_context"}}
+    if headers:
+        context_links.extend(edge for edge in edges if edge[1] in headers and edge[2] in CONTEXT_LINKS)
+        context_links = list(dict.fromkeys(context_links))
     visible = focus | {key for edge in context_links for key in (edge[0], edge[1], edge[3])}
     selected = {key: dict(evidence[key]) for key in sorted(visible & evidence.keys())}
     if prepared is None:
@@ -284,11 +313,21 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
 
 
 def retrieve_plan(engine, settings, revision_id, plan, *, use_graph=True, use_reranker=True):
+    from sqlalchemy import cast
+    from sqlalchemy.dialects.postgresql import JSONPATH
+
     plan = ProposedPlan.model_validate(plan)
+    reconstruction = revisions.c.manifests["reconstruction"]
+    email_ids = func.jsonb_path_query_array(
+        reconstruction["units"], cast('$[*] ? (@.kind == "email").id', JSONPATH))
     with engine.connect() as db:
-        manifests = db.execute(select(revisions.c.manifests).where(revisions.c.id == revision_id)).scalar_one()
-    validate_plan(plan, {"unit:" + unit["id"] for unit in manifests["reconstruction"]["units"]
-                         if unit["kind"] == "email"})
+        source_ids, unresolved, exceptions, failures = db.execute(select(
+            email_ids, reconstruction["unresolved"], revisions.c.manifests["chunking"]["source_exceptions"],
+            revisions.c.manifests["chunking"]["failures"],
+        ).where(revisions.c.id == revision_id)).one()
+    validate_plan(plan, {"unit:" + identifier for identifier in source_ids})
+    manifests = {"reconstruction": {"unresolved": unresolved},
+                 "chunking": {"source_exceptions": exceptions, "failures": failures}}
     return retrieve_tasks(engine, settings, revision_id, plan.tasks, manifests,
                           use_graph=use_graph, use_reranker=use_reranker)
 
@@ -311,6 +350,9 @@ def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph
             result, {row["id"]: "" for row in rows}, revision_id)}
         timing["embedding_ms"] = result["duration_ms"]
         timing["embedding_peak_bytes"] = result["peak_working_set_bytes"]
+        for field in MODEL_RESOURCE_FIELDS:
+            if result.get(field) is not None:
+                timing[f"embedding_{field}"] = result[field]
     snapshot = read_evidence(engine, revision_id) if tasks else None
     if snapshot is not None:
         serialize_numeric(snapshot[0])
@@ -319,6 +361,11 @@ def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph
     results = [retrieve_task(engine, settings, revision_id, task, vector,
                              use_graph=use_graph, snapshot=snapshot, prepared=item)
                for task, vector, item in zip(tasks, inputs, prepared, strict=True)]
+    # Each result owns its selected evidence and links. The full-database catalog
+    # and candidate preparation are no longer needed by the model worker.
+    del snapshot, prepared, inputs, vectors
+    if rows:
+        del result
     reranker_status = "disabled" if not use_reranker else "no_candidates"
     if use_reranker and any(result["rrf"] for result in results):
         batches = []
@@ -338,6 +385,9 @@ def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph
                 apply_reranking(results, batches, output)
                 timing["reranker_ms"] = output["duration_ms"]
                 timing["reranker_peak_bytes"] = output["peak_working_set_bytes"]
+                for field in MODEL_RESOURCE_FIELDS:
+                    if output.get(field) is not None:
+                        timing[f"reranker_{field}"] = output[field]
                 reranker_status = "partial" if any(item["reranker_unscored"] for item in results) else "complete"
             except (IndexingError, TypeError, KeyError, ValueError):
                 reranker_status = "failed"

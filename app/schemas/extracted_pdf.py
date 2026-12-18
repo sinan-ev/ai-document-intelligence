@@ -59,6 +59,7 @@ class InferenceDiagnostic(BaseModel):
 class Attempt(BaseModel):
     tool: Tool
     status: Literal["extracted", "blank", "empty", "failed"]
+    compute_device: Literal["cpu", "cuda"] | None = None
     scope_id: str | None = None
     scope_bbox: Box | None = None
     input_artifact_sha256: Sha256 | None = None

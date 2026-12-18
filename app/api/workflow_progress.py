@@ -7,6 +7,7 @@ from time import monotonic
 from uuid import uuid4
 
 from app.core.performance import STAGES
+from app.core.logging import safe_failure_diagnostic
 from app.storage.intake import check_path, write_artifact
 
 PROGRESS_IO = Lock()
@@ -61,6 +62,10 @@ class WorkflowProgress:
         self.data["stage"] = label
         self.save()
 
+    def record_failure(self, error):
+        self.data["failure_diagnostic"] = safe_failure_diagnostic(error)
+        self.save()
+
     def enter(self, number):
         name = STAGES[number - 1]
         self.active.append(name)
@@ -90,6 +95,9 @@ class WorkflowProgress:
         elif number == 4 and name == "extraction_checkpoint_jobs_saved":
             self.data["extraction_jobs"] += value
             self.save()
+        elif number == 4 and name == "extraction_checkpoint_jobs_resumed":
+            self.data["extraction_jobs_reused"] = self.data.get("extraction_jobs_reused", 0) + value
+            self.save()
 
     def pages(self, result):
         if getattr(result, "page_count", None) is None or not hasattr(result, "document_id"):
@@ -104,6 +112,10 @@ class WorkflowProgress:
             page["failed"] = sum(item.status == "failed" for item in result.pages)
 
     def finish(self, status, stage, detail=None):
+        if status == "interrupted":
+            for item in self.data["stages"].values():
+                if item["status"] == "running":
+                    item["status"] = "interrupted"
         if status in {"failed", "held"}:
             for item in self.data["stages"].values():
                 if item["status"] == "pending":

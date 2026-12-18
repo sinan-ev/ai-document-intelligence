@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select, tuple_
+from sqlalchemy import literal, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.exceptions import SecurityError, StorageError
@@ -18,7 +18,7 @@ from app.preprocessing.service import PdfAnalysisService, analysis_request, anal
 from app.reconstruction.service import PreparedDocumentService
 from app.schemas.intake import IntakeManifest, Integrity
 from app.storage.intake import open_clean_attachment_receipt, verified_artifact
-from app.storage.schema_v1 import blobs, chunks, jobs, links, records, revisions
+from app.storage.schema_v1 import blobs, chunks, embeddings, jobs, links, records, revisions
 
 
 def digest(data):
@@ -42,12 +42,88 @@ class Snapshot:
     chunks: list[dict]
 
 
-def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, findings=()):
+def derive_evidence_revision(parent_revision, parent_records, parent_links, parent_chunks, amendment,
+                             added_records=(), added_links=(), added_chunks=()):
+    """Fork an immutable evidence revision, retaining prior records and source lineage."""
+    if not isinstance(amendment, dict) or not amendment:
+        raise StorageError("Evidence amendment metadata is required")
+    manifests = dict(parent_revision["manifests"])
+    parent_id = parent_revision["id"]
+    manifests["recovery"] = {"parent_revision_id": parent_id}
+    manifests["evidence_amendment"] = amendment
+    manifest_sha = digest([parent_revision["manifest_sha256"], amendment])
+    identifier = digest([parent_revision["run_id"], parent_revision["document_id"], manifest_sha])
+    revision = {**{key: parent_revision[key] for key in (
+        "run_id", "document_id", "email_sha256", "pdf_sha256")},
+        "id": identifier, "manifest_sha256": manifest_sha, "manifests": manifests}
+
+    copied_records = [{**dict(row), "revision_id": identifier} for row in parent_records]
+    copied_links = [{**dict(row), "revision_id": identifier} for row in parent_links]
+    copied_chunks = [{**dict(row), "revision_id": identifier} for row in parent_chunks]
+    record_ids = {row["id"] for row in copied_records}
+    chunk_ids = {row["id"] for row in copied_chunks}
+    for row in added_records:
+        item = {**row, "revision_id": identifier}
+        if item["id"] in record_ids:
+            raise StorageError("Evidence amendment duplicates a stable record identifier")
+        record_ids.add(item["id"])
+        copied_records.append(item)
+    for row in added_links:
+        item = {**row, "revision_id": identifier}
+        if not {item["source_id"], item["target_id"], item["evidence_id"]} <= record_ids:
+            raise StorageError("Evidence amendment relationship lacks a provenance endpoint")
+        copied_links.append(item)
+    for row in added_chunks:
+        item = {**row, "revision_id": identifier}
+        if item["id"] not in record_ids or item["id"] in chunk_ids:
+            raise StorageError("Evidence amendment chunk lacks a unique source record")
+        if sha256(item["body"].encode("utf-8")).hexdigest() != item["body_sha256"]:
+            raise StorageError("Evidence amendment chunk digest mismatch")
+        chunk_ids.add(item["id"])
+        copied_chunks.append(item)
+    return Snapshot(revision, {}, copied_records, copied_links, copied_chunks)
+
+
+def fork_evidence_revision(engine, parent_revision_id, amendment, added_records=(), added_links=(), added_chunks=()):
+    """Build a child Snapshot from committed rows without re-extraction or rechunking."""
+    with engine.connect() as db:
+        parent = db.execute(select(revisions).where(revisions.c.id == parent_revision_id)).mappings().one_or_none()
+        if parent is None:
+            raise StorageError("Evidence amendment parent revision is unavailable")
+        parent = dict(parent)
+        rows = []
+        for table in (records, links, chunks):
+            rows.append([dict(row) for row in db.execute(
+                select(table).where(table.c.revision_id == parent_revision_id).order_by(*table.primary_key.columns)
+            ).mappings()])
+    # PostgreSQL computes this tsvector column; it must not be included in child inserts.
+    rows[2] = [{key: value for key, value in row.items() if key != "lexical"} for row in rows[2]]
+    return derive_evidence_revision(parent, *rows, amendment, added_records, added_links, added_chunks)
+
+
+def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, findings=(), parent_revision_id=None):
     prepared = PreparedDocumentService(settings)
     chunked = prepared.chunks(run_id, document_id, options, budget=budget)
     reconstructed = prepared.reconstruct(run_id, document_id, options)
-    extracted = PdfExtractionService(settings).extract(run_id, document_id, options)
-    analyzed = PdfAnalysisService(settings).analyze(run_id, document_id, options)
+    import os
+    recovered = None
+    if os.environ.get("DOCINTEL_HISTORICAL_RECOVERY") == "1" and options is None:
+        from app.reconstruction.service import recover_historical_extraction
+        recovered = recover_historical_extraction(settings, run_id, document_id)
+        if recovered is None:
+            raise StorageError("Compatible historical evidence unavailable")
+
+    if recovered is not None:
+        extracted, analyzed, recovered_analysis_dir, recovered_extraction_dir = recovered
+    else:
+        extracted = PdfExtractionService(settings).extract(run_id, document_id, options)
+        analyzed = PdfAnalysisService(settings).analyze(run_id, document_id, options)
+
+    from hashlib import sha256
+    extraction_hash = sha256(extracted.model_dump_json().encode()).hexdigest()
+
+    if reconstructed.extraction_sha256 != extraction_hash:
+        raise StorageError("Storage and reconstruction extraction mismatch")
     original = settings.originals_dir / run_id.hex
     intake = IntakeManifest.model_validate_json(read_result(original / "manifest.json"))
     with open_clean_attachment_receipt(settings.originals_dir, run_id, document_id) as (_, attachment):
@@ -58,16 +134,31 @@ def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, f
             attachment.integrity.sha256: (original / f"{document_id.hex}.bin", attachment.integrity),
         }
     path_identity = analysis_request(settings, run_id, document_id, analyzed.sha256, analyzed.options)
-    analysis_dir = settings.processed_dir / "pdf-analysis" / run_id.hex / analysis_revision(path_identity)
+    analysis_dir = (
+        recovered_analysis_dir if recovered is not None
+        else settings.processed_dir / "pdf-analysis" / run_id.hex / analysis_revision(path_identity)
+    )
     stages = {
         "intake": intake.model_dump(mode="json"), "analysis": analyzed.model_dump(mode="json"),
         "extraction": extracted.model_dump(mode="json"), "reconstruction": reconstructed.model_dump(mode="json"),
         "chunking": chunked.model_dump(mode="json"), "findings": [f.model_dump(mode="json") for f in findings],
     }
+    if parent_revision_id is not None:
+        stages["recovery"] = {"parent_revision_id": parent_revision_id}
     fingerprint = digest(stages)
     revision_id = digest([str(run_id), str(document_id), fingerprint])
     revision = dict(id=revision_id, run_id=str(run_id), document_id=str(document_id), email_sha256=intake.email.sha256,
                     pdf_sha256=attachment.integrity.sha256, manifest_sha256=fingerprint, manifests=stages)
+    items, relations, indexable = build_evidence_records(
+        revision_id, intake, attachment, sources, analysis_dir, analyzed, extracted, reconstructed, chunked,
+        stages["findings"],
+    )
+    return Snapshot(revision, sources, items, relations, indexable)
+
+
+def build_evidence_records(revision_id, intake, attachment, sources, analysis_dir, analyzed, extracted,
+                           reconstructed, chunked, findings=()):
+    """Project authenticated stage receipts into records and checked provenance links."""
     items, relations, indexable = {}, {}, []
 
     def record(key, kind, payload, *, page=None, raw=None, blob=None, numeric=None):
@@ -108,6 +199,22 @@ def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, f
                     key = record(f"raw:{cell.element_id}", "raw_reading", cell.model_dump(mode="json"),
                                  page=page.page_number, raw=cell.raw_text)
                     link(raw, key, "has_raw_cell", key)
+    analyzed_pages = {page.page_number: page for page in analyzed.pages}
+    for reviewed in reconstructed.reviewed_readings:
+        if reviewed.page not in analyzed_pages:
+            raise StorageError("Independent review page is outside the document")
+        page = analyzed_pages[reviewed.page]
+        attempt = reviewed.attempt
+        if (page.page_number != reviewed.page or attempt.status != "extracted" or attempt.error
+                or attempt.tool not in {"Tesseract", "PaddleOCR"} or not attempt.scope_bbox
+                or not any(asset.sha256 == attempt.input_artifact_sha256 for asset in page.artifacts)):
+            raise StorageError("Independent review does not identify a verified source crop")
+        reading = reviewed.reading.model_dump(mode="json")
+        reading["attributes"].update(ocr_attempt=attempt.model_dump(mode="json"),
+                                     source_pdf_sha256=extracted.sha256)
+        key = record(f"raw:{reviewed.reading.element_id}", "raw_reading", reading,
+                     page=reviewed.page, raw=reviewed.reading.raw_text)
+        link(f"page:{page.page_id}", key, "has_raw_reading", key)
     for unit in reconstructed.units:
         key = record(f"unit:{unit.id}", "unit", unit.model_dump(mode="json"), page=unit.page, raw=unit.text)
         if unit.kind == "email":
@@ -119,10 +226,12 @@ def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, f
         for kind, targets in unit.links.items():
             for target in targets:
                 link(key, f"unit:{target}", kind, key)
-        if unit.attributes.get("numeric_literal"):
+        if (unit.attributes.get("numeric_literal") and (not unit.attributes.get("rotated_table_source")
+                or unit.attributes.get("verification_state") == "independently_verified")):
             literal = unit.attributes["numeric_literal"]
-            decimal_text = literal.replace(",", "").replace("%", "").replace("−", "-")
-            number = -Decimal(decimal_text[1:-1]) if decimal_text.startswith("(") else Decimal(decimal_text)
+            from app.calculations.decimal_ops import read_number
+
+            number = read_number(literal)
             fact = record(f"fact:{unit.id}", "reported_fact", unit.model_dump(mode="json"),
                           page=unit.page, raw=literal, numeric=number)
             link(fact, key, "reported_at", key)
@@ -136,20 +245,29 @@ def admit_snapshot(settings, run_id, document_id, *, options=None, budget=512, f
         for context in chunk.context_ids:
             target = f"unit:{context}"
             link(key, target, "includes_context_reference", target)
-    for finding in stages["findings"]:
+    for finding in findings:
         key = record(f"finding:{digest(finding)}", "finding", finding, raw=finding["text"])
         for source_id in finding["evidence"]:
             target = f"unit:{source_id}"
             link(key, target, "cites_evidence", target)
     if any(value[column] not in items for value in relations.values() for column in ("source_id", "target_id", "evidence_id")):
         raise StorageError("Missing relational provenance endpoint")
-    return Snapshot(revision, sources, list(items.values()), list(relations.values()), indexable)
+    return list(items.values()), list(relations.values()), indexable
 
 
 @measured(7, "stage")
 def put_snapshot(engine, snapshot):
     revision_id = snapshot.revision["id"]
     with engine.begin() as db:
+        revision = snapshot.revision
+        if recovery := revision["manifests"].get("recovery"):
+            parent = db.scalar(select(revisions.c.id).where(
+                revisions.c.id == recovery["parent_revision_id"],
+                revisions.c.run_id == revision["run_id"], revisions.c.document_id == revision["document_id"],
+                revisions.c.email_sha256 == revision["email_sha256"], revisions.c.pdf_sha256 == revision["pdf_sha256"],
+            ))
+            if parent is None or parent == revision_id:
+                raise StorageError("Recovery parent does not identify the same verified source")
         existing = set(db.scalars(select(blobs.c.sha256).where(blobs.c.sha256.in_(snapshot.sources))))
         pending = []
         pending_bytes = 0
@@ -177,8 +295,31 @@ def put_snapshot(engine, snapshot):
                 if rows:
                     record("db_evidence_rows_submitted", len(rows))
                     db.execute(insert(table), rows)
-            db.execute(insert(jobs), [dict(revision_id=revision_id, stage=stage, status="pending", detail={})
-                                      for stage in ("graph", "vector")])
+            parent_id = revision["manifests"].get("recovery", {}).get("parent_revision_id")
+            if parent_id:
+                parent_jobs = {row.stage: row.detail for row in db.execute(select(
+                    jobs.c.stage, jobs.c.detail).where(jobs.c.revision_id == parent_id))}
+                vector_detail = parent_jobs.get("vector", {})
+                db.execute(insert(jobs), [
+                    dict(revision_id=revision_id, stage="graph", status="pending", detail={}),
+                    dict(revision_id=revision_id, stage="vector", status="pending",
+                         detail={key: vector_detail[key] for key in ("model_fingerprint",)
+                                 if vector_detail.get(key)}),
+                ])
+                # Reuse parent vectors whose chunk identity and content digest are unchanged.
+                child_chunk_ids = select(chunks.c.id).where(chunks.c.revision_id == revision_id)
+                copied = insert(embeddings).from_select(
+                    ["revision_id", "chunk_id", "model_revision", "input_sha256", "value"],
+                    select(literal(revision_id), embeddings.c.chunk_id, embeddings.c.model_revision,
+                           embeddings.c.input_sha256, embeddings.c.value).where(
+                               embeddings.c.revision_id == parent_id,
+                               embeddings.c.chunk_id.in_(child_chunk_ids)),
+                )
+                db.execute(copied.on_conflict_do_nothing(
+                    index_elements=[embeddings.c.revision_id, embeddings.c.chunk_id]))
+            else:
+                db.execute(insert(jobs), [dict(revision_id=revision_id, stage=stage, status="pending", detail={})
+                                          for stage in ("graph", "vector")])
     return readback(engine, snapshot, created=bool(new))
 
 

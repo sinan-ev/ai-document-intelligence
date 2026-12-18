@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.intake import Sha256
 from app.schemas.pdf_analysis import Box
+from app.schemas.extracted_pdf import Attempt, SourceElement
 
 
 class Unit(BaseModel):
@@ -32,6 +33,13 @@ class Outcome(BaseModel):
     reason: str
 
 
+class ReviewedReading(BaseModel):
+    page: int = Field(ge=1)
+    unit_id: str
+    attempt: Attempt
+    reading: SourceElement
+
+
 class Reconstruction(BaseModel):
     version: Literal[1] = 1
     run_id: UUID
@@ -43,6 +51,7 @@ class Reconstruction(BaseModel):
     source_outcomes: list[Outcome]
     unresolved: list[Outcome]
     checks: list[dict]
+    reviewed_readings: list[ReviewedReading] = Field(default_factory=list, exclude_if=lambda value: not value)
     duration_ms: float
 
     @model_validator(mode="after")
@@ -57,6 +66,13 @@ class Reconstruction(BaseModel):
             raise ValueError("Missing parent table")
         if any(target not in ids for u in self.units for targets in u.links.values() for target in targets):
             raise ValueError("Missing reconstruction relationship target")
+        reviewed = {item.reading.element_id for item in self.reviewed_readings}
+        if len(reviewed) != len(self.reviewed_readings) or reviewed & sources:
+            raise ValueError("Duplicate independent review reading")
+        by_unit = {unit.id: unit for unit in self.units}
+        if any(item.unit_id not in by_unit or by_unit[item.unit_id].page != item.page
+               or item.reading.element_id not in by_unit[item.unit_id].evidence for item in self.reviewed_readings):
+            raise ValueError("Unbound independent review reading")
         return self
 
 

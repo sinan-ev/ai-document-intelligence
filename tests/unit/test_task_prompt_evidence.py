@@ -37,6 +37,30 @@ def document(*results):
     return [{"revision_id": REVISION, "results": results, "reconstruction_unresolved": []}]
 
 
+def test_reasoning_preserves_fused_pdf_hits_and_ranked_chunk_context(monkeypatch):
+    rows = [source("scored", "Service volume increased."),
+            source("fused", "Weekend attendance increased."),
+            source("context", "Figures cover the county network.", kind="heading"),
+            source("outside", "Unrelated service figures.")]
+    retrieved = result(rows, {"scored": ["unit:scored"], "fused": ["unit:fused"]},
+                       reranked=["scored"])
+    retrieved["links"].append(("fused", "unit:context", "includes_context_reference", "unit:context"))
+
+    def propose(settings, revision, stage, request, accept, **kwargs):
+        prompt = json.loads(request["messages"][-1]["content"])
+        by_alias = {row["id"]: row["text"] for row in prompt["evidence"]}
+        assert [by_alias[alias] for alias in prompt["evidence_order"]["T1"]] == [
+            rows[0]["raw_text"], rows[1]["raw_text"], rows[2]["raw_text"],
+        ]
+        return accept(json.dumps({"findings": [{"task": "T1", "mode": "quote",
+                                               "citations": [prompt["evidence_order"]["T1"][1]]}]}), {})
+
+    monkeypatch.setattr(verdict, "structured_call", propose)
+    findings, _ = verdict.reason(SimpleNamespace(), {"tasks": [task("Report weekend attendance")]},
+                                 document(retrieved), IDENTITY)
+    assert findings[0]["status"] == "reported"
+
+
 def test_initial_verdict_uses_each_tasks_reranker_or_rrf_without_shared_protected_noise(monkeypatch):
     rows = [source("wind", "Wind turbine availability was stable."),
             source("solar", "Solar panel availability increased."),
@@ -54,12 +78,20 @@ def test_initial_verdict_uses_each_tasks_reranker_or_rrf_without_shared_protecte
         assert request_tokens(request) + request["max_completion_tokens"] <= TOKEN_LIMIT
         prompt = json.loads(request["messages"][-1]["content"])
         rows = {item["id"]: item for item in prompt["evidence"]}
-        assert {item["allowed_tasks"][0] for item in rows.values()} == {"T1", "T2"}
-        assert len(rows) == 3
-        winds = next(item for item in rows.values() if "Wind" in item["text"])
-        assert set(winds["allowed_tasks"]) == {"T1", "T2"}
-        assert [rows[alias]["text"].split()[0] for alias in prompt["evidence_order"]["T1"]] == ["Solar", "Wind"]
-        assert [rows[alias]["text"].split()[0] for alias in prompt["evidence_order"]["T2"]] == ["Battery", "Wind"]
+        assert len(prompt["evidence_order"]) == 1
+        active = next(iter(prompt["evidence_order"]))
+        assert active in {"T1", "T2"}
+        assert len(rows) == 2
+        assert all(set(item["allowed_tasks"]) == {active}
+                   for item in rows.values())
+        expected = {
+            "T1": ["Solar", "Wind"],
+            "T2": ["Battery", "Wind"],
+        }
+        assert [
+            rows[alias]["text"].split()[0]
+            for alias in prompt["evidence_order"][active]
+        ] == expected[active]
         return accept(json.dumps({"findings": [
             {"task": key, "mode": "quote", "citations": [order[0]]}
             for key, order in prompt["evidence_order"].items()

@@ -133,11 +133,12 @@ def test_failed_embedding_no_partial_vectors(database, business, monkeypatch):
     snapshot = admit_snapshot(settings, *identities["business"], budget=64, findings=[failed])
     revision = put_snapshot(engine, snapshot)["revision_id"]
 
-    def incomplete(*args):
+    def incomplete(_, rows, commit):
+        from app.indexing.embedding_identity import MODEL_FINGERPRINT
         from scripts.fetch_bge_m3_tokenizer import REVISION
-        return {"model_revision": REVISION, "vectors": []}
+        commit(rows, {"model_revision": REVISION, "model_fingerprint": MODEL_FINGERPRINT, "vectors": []})
 
-    monkeypatch.setattr("app.indexing.vector_index.embed_local", incomplete)
+    monkeypatch.setattr("app.indexing.vector_index.stream_index_windows", incomplete)
     with pytest.raises(IndexingError, match="embedding_population_mismatch"):
         index_revision(engine, settings, revision)
     assert index_census(engine, revision) == {"eligible": 9, "fts": 9, "vectors": 0, "complete": False}
@@ -147,13 +148,14 @@ def test_failed_embedding_no_partial_vectors(database, business, monkeypatch):
 
     calls = []
 
-    def recover(_, rows):
+    def recover(_, rows, commit):
+        from app.indexing.embedding_identity import MODEL_FINGERPRINT
         from scripts.fetch_bge_m3_tokenizer import REVISION
         calls.append([row["id"] for row in rows])
-        return {"model_revision": REVISION, "duration_ms": 1,
-                "vectors": [dict(id=row["id"], value=[1.0, *([0.0] * 1023)]) for row in reversed(rows)]}
+        commit(rows, {"model_revision": REVISION, "model_fingerprint": MODEL_FINGERPRINT, "duration_ms": 1,
+                "vectors": [dict(id=row["id"], input_sha256=row["body_sha256"], value=[1.0, *([0.0] * 1023)]) for row in reversed(rows)]})
 
-    monkeypatch.setattr("app.indexing.vector_index.embed_local", recover)
+    monkeypatch.setattr("app.indexing.vector_index.stream_index_windows", recover)
     assert index_revision(engine, settings, revision)["complete"]
     missing = calls[0][0]
     with engine.begin() as db:
@@ -194,3 +196,115 @@ def test_live_graph_and_relational_evidence_parity(database, business):
     compared = compare_evidence_neighbors(engine, settings, revision, evidence)
     assert compared["match"] and compared["relational"]
     print("STEP08 graph", result, compared)
+
+
+
+def test_multi_window_timeout_resume(database, business, monkeypatch):
+    from app.indexing import vector_index
+    from app.indexing.embedding_identity import MODEL_FINGERPRINT
+    from scripts.fetch_bge_m3_tokenizer import REVISION
+
+    engine, settings, identities = database
+
+    finding = Finding(
+        text=f"Synthetic timeout recovery {uuid4()}.",
+        status="uncertain",
+        evidence=[
+            next(row["payload"]["id"] for row in business.records
+                 if row["kind"] == "unit")
+        ],
+    )
+
+    snapshot = admit_snapshot(
+        settings, *identities["business"],
+        budget=64, findings=[finding],
+    )
+
+    revision = put_snapshot(engine, snapshot)["revision_id"]
+
+    monkeypatch.setattr(vector_index, "INDEX_WINDOW_SIZE", 4)
+
+    calls = []
+
+    def response(rows):
+        return {
+            "model_revision": REVISION,
+            "model_fingerprint": MODEL_FINGERPRINT,
+            "vectors": [
+                {
+                    "id": row["id"],
+                    "input_sha256": row["body_sha256"],
+                    "value": [1.0] + [0.0] * 1023,
+                }
+                for row in rows
+            ],
+        }
+
+    def interrupted(_, rows, commit):
+        calls.append([row["id"] for row in rows])
+        assert len(rows) == 9
+        commit(rows[:4], response(rows[:4]))
+        raise IndexingError("bge_m3_worker_timeout")
+
+    monkeypatch.setattr(
+        vector_index, "stream_index_windows", interrupted
+    )
+
+    with pytest.raises(IndexingError, match="bge_m3_worker_timeout"):
+        index_revision(engine, settings, revision)
+
+    assert index_census(engine, revision) == {
+        "eligible": 9,
+        "fts": 9,
+        "vectors": 4,
+        "complete": False,
+    }
+
+    with engine.connect() as db:
+        state = db.execute(
+            select(jobs.c.status, jobs.c.detail).where(
+                jobs.c.revision_id == revision,
+                jobs.c.stage == "vector",
+            )
+        ).one()
+
+        assert state.status == "failed"
+        assert state.detail["model_fingerprint"] == MODEL_FINGERPRINT
+
+        preserved = set(db.execute(
+            select(embeddings.c.chunk_id).where(
+                embeddings.c.revision_id == revision
+            )
+        ).scalars())
+
+    assert preserved == set(calls[0][:4])
+
+    def resume(_, rows, commit):
+        calls.append([row["id"] for row in rows])
+
+        assert len(rows) == 5
+        assert not preserved.intersection(calls[-1])
+
+        for start in range(0, len(rows), 4):
+            window = rows[start:start + 4]
+            commit(window, response(window))
+
+    monkeypatch.setattr(
+        vector_index, "stream_index_windows", resume
+    )
+
+    result = index_revision(engine, settings, revision)
+
+    assert result["complete"]
+    assert index_census(engine, revision) == {
+        "eligible": 9,
+        "fts": 9,
+        "vectors": 9,
+        "complete": True,
+    }
+
+    assert set(calls[1]) == set(calls[0][4:])
+    assert index_revision(engine, settings, revision) == result
+    assert len(calls) == 2
+
+    print("MULTI_WINDOW_TIMEOUT_RESUME_PASS")

@@ -13,9 +13,11 @@ from pydantic import ValidationError
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
 from app.core.performance import measured, record
-from app.extraction.service import PdfExtractionService, choose_artifact, extraction_revision, run_jobs
+from app.extraction.service import (
+    PdfExtractionService, choose_artifact, extraction_revision, read_extraction_receipt, run_jobs,
+)
 from app.preprocessing.service import (
-    MAX_MANIFEST_BYTES, PdfAnalysisService, analysis_request, analysis_revision,
+    MAX_DERIVED_RECEIPT_BYTES, PdfAnalysisService, analysis_request, analysis_revision,
     read_checked_manifest, read_result, stage_manifest,
 )
 from app.reconstruction.document import reconstruct
@@ -25,13 +27,14 @@ from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, verified_art
 from scripts.fetch_bge_m3_tokenizer import REVISION
 
 VERIFICATION_LIMIT = 6
-RECONSTRUCTION_REVISION = 5
+RECONSTRUCTION_REVISION = 32
+FINANCIAL_REVIEW_LIMIT = 96
 CHUNKING_REVISION = 2
 
 
-def checked_model(folder, model):
+def checked_model(folder, model, *, max_bytes=MAX_DERIVED_RECEIPT_BYTES):
     try:
-        return model.model_validate_json(read_checked_manifest(folder))
+        return model.model_validate_json(read_checked_manifest(folder, max_bytes=max_bytes))
     except ValidationError:
         raise StorageError("Stored derived receipt is invalid") from None
 
@@ -39,7 +42,7 @@ def checked_model(folder, model):
 def publish(folder, result):
     with TemporaryDirectory(prefix=".pending-", dir=folder.parent) as temporary:
         draft = Path(temporary)
-        stage_manifest(draft, result.model_dump_json().encode())
+        stage_manifest(draft, result.model_dump_json().encode(), max_bytes=MAX_DERIVED_RECEIPT_BYTES)
         draft.rename(folder)
 
 
@@ -94,6 +97,123 @@ def validate_coverage(result, reconstruction, budget):
             raise ValueError("Chunk coverage is incomplete")
 
 
+def recover_historical_extraction(settings, run_id, document_id):
+    from hashlib import sha256
+    from app.preprocessing.service import read_checked_manifest
+    from app.schemas.extracted_pdf import ExtractedPdf
+    from app.schemas.pdf_analysis import PdfAnalysis
+    from app.storage.intake import open_clean_attachment_receipt
+    from app.extraction.service import verify_extraction_completeness
+
+    base = settings.processed_dir
+    extraction_root = base / "pdf-extraction" / run_id.hex
+    analysis_root = base / "pdf-analysis" / run_id.hex
+
+    if not extraction_root.is_dir() or not analysis_root.is_dir():
+        return None
+
+    analyses = {}
+
+    for directory in analysis_root.iterdir():
+        if not directory.is_dir() or len(directory.name) != 64:
+            continue
+
+        try:
+            raw = read_checked_manifest(directory)
+            analysis = PdfAnalysis.model_validate_json(raw)
+
+            if (
+                analysis.run_id == run_id
+                and analysis.document_id == document_id
+                and analysis.coverage_complete
+                and analysis.status != "held"
+            ):
+                analyses[sha256(raw).hexdigest()] = (
+                    analysis, directory
+                )
+
+        except Exception:
+            continue
+
+    candidates = []
+
+    for directory in extraction_root.iterdir():
+        if not directory.is_dir() or len(directory.name) != 64:
+            continue
+
+        try:
+            raw = read_extraction_receipt(directory)
+            result = ExtractedPdf.model_validate_json(raw)
+
+            if result.run_id != run_id or result.document_id != document_id:
+                continue
+
+            parent = analyses.get(result.analysis_sha256)
+
+            if parent is None:
+                continue
+
+            analysis, analysis_dir = parent
+
+            if result.sha256 != analysis.sha256:
+                continue
+
+            with open_clean_attachment_receipt(
+                settings.originals_dir, run_id, document_id
+            ) as (handle, receipt):
+
+                if receipt.detected_type != "application/pdf":
+                    continue
+
+                if receipt.integrity.sha256 != result.sha256:
+                    continue
+
+                digest = sha256()
+                size = 0
+
+                while block := handle.read(1024 * 1024):
+                    digest.update(block)
+                    size += len(block)
+
+                if digest.hexdigest() != result.sha256:
+                    continue
+
+                if size != receipt.integrity.size_bytes:
+                    continue
+
+            verify_extraction_completeness(
+                analysis, result.pages
+            )
+
+            unresolved = sum(
+                region.status in {"failed", "blocked"}
+                for page in result.pages
+                for region in page.regions
+            )
+
+            candidates.append((
+                unresolved,
+                directory.name,
+                result,
+                analysis,
+                analysis_dir,
+                directory
+            ))
+
+        except Exception:
+            continue
+
+    if not candidates:
+        return None
+
+    selected = min(
+        candidates,
+        key=lambda item: (item[0], item[1])
+    )
+
+    return selected[2:]
+
+
 class PreparedDocumentService:
     def __init__(self, settings):
         self.settings = settings
@@ -101,13 +221,49 @@ class PreparedDocumentService:
     @measured(5, "stage")
     def reconstruct(self, run_id, document_id, options=None):
         settings = self.settings
-        extraction = PdfExtractionService(settings).extract(run_id, document_id, options)
-        analysis = PdfAnalysisService(settings).analyze(run_id, document_id, options)
-        identity = analysis_request(settings, run_id, document_id, analysis.sha256, analysis.options)
-        analysis_dir = settings.processed_dir / "pdf-analysis" / run_id.hex / analysis_revision(identity)
-        extract_revision = extraction_revision(settings, extraction.analysis_sha256)
-        extract_dir = settings.processed_dir / "pdf-extraction" / run_id.hex / extract_revision
-        raw = read_checked_manifest(extract_dir)
+        recovered = None
+
+        # Explicit recovery mode; normal requests retain current processing.
+        import os
+        if (
+            os.environ.get("DOCINTEL_HISTORICAL_RECOVERY") == "1"
+            and options is None
+        ):
+            recovered = recover_historical_extraction(
+                settings, run_id, document_id
+            )
+
+            if recovered is None:
+                raise StorageError(
+                    "Historical recovery requested but no verified result exists"
+                )
+
+        if recovered is not None:
+            extraction, analysis, analysis_dir, extract_dir = recovered
+            record("historical_extraction_recovery")
+        else:
+            extraction = PdfExtractionService(settings).extract(
+                run_id, document_id, options
+            )
+            analysis = PdfAnalysisService(settings).analyze(
+                run_id, document_id, options
+            )
+            identity = analysis_request(
+                settings, run_id, document_id,
+                analysis.sha256, analysis.options
+            )
+            analysis_dir = (
+                settings.processed_dir / "pdf-analysis" /
+                run_id.hex / analysis_revision(identity)
+            )
+            extract_revision = extraction_revision(
+                settings, extraction.analysis_sha256
+            )
+            extract_dir = (
+                settings.processed_dir / "pdf-extraction" /
+                run_id.hex / extract_revision
+            )
+        raw = read_extraction_receipt(extract_dir)
         if raw != extraction.model_dump_json().encode():
             raise StorageError("Extraction receipt changed")
         extraction_hash = sha256(raw).hexdigest()
@@ -122,7 +278,15 @@ class PreparedDocumentService:
         root = settings.processed_dir / "pdf-reconstruction" / run_id.hex
         check_path(root)
         root.mkdir(parents=True, exist_ok=True)
-        revision = sha256(f"{RECONSTRUCTION_REVISION}:{extraction_hash}:{sha256(intake_bytes).hexdigest()}".encode()).hexdigest()
+        import os
+        review_mode = (
+            "extended"
+            if os.environ.get("DOCINTEL_EXTENDED_FINANCIAL_REVIEW") == "1"
+            else "standard"
+        )
+        revision = sha256(
+            f"{RECONSTRUCTION_REVISION}:review-v2:{review_mode}:{extraction_hash}:{sha256(intake_bytes).hexdigest()}".encode()
+        ).hexdigest()
         published = root / revision
         with intake_lock(root / f"{revision}.lock"):
             check_path(published)
@@ -130,12 +294,14 @@ class PreparedDocumentService:
             if exists:
                 record("checkpoint_hits")
             if exists:
-                result = checked_model(published, Reconstruction)
+                result = checked_model(published, Reconstruction, max_bytes=MAX_DERIVED_RECEIPT_BYTES)
             else:
                 result = reconstruct(extraction, analysis, intake, extraction_hash)
                 retries = self.recheck(result, analysis, analysis_dir, root)
                 if retries:
                     result = reconstruct(extraction, analysis, intake, extraction_hash, retries)
+
+
             if (result.run_id, result.document_id, result.sha256, result.extraction_sha256, result.email_sha256) != (
                 run_id, document_id, extraction.sha256, extraction_hash, intake.email.sha256,
             ):
@@ -148,20 +314,285 @@ class PreparedDocumentService:
                 publish(published, result)
             return result
 
+
+    def high_resolution_reviews(self, result, analysis, stage, jobs):
+        from app.storage.intake import open_clean_attachment_receipt
+
+        if not jobs:
+            return []
+
+        source_path = stage / "source.pdf"
+
+        with open_clean_attachment_receipt(
+            self.settings.originals_dir,
+            result.run_id,
+            result.document_id,
+        ) as (handle, receipt):
+
+            if receipt.detected_type != "application/pdf":
+                raise SecurityError("Invalid review source type")
+
+            if receipt.integrity.sha256 != result.sha256:
+                raise SecurityError("Review source identity mismatch")
+
+            copied = write_artifact(
+                source_path,
+                iter(lambda: handle.read(CHUNK_SIZE), b""),
+            )
+
+            if copied != receipt.integrity:
+                raise SecurityError("Review source integrity mismatch")
+
+        checks = {
+            check["unit_id"]: check
+            for check in result.checks
+            if check.get("unit_id")
+            and check.get("result") == "financial_monetary_review"
+        }
+
+        requests = []
+
+        for index, job in enumerate(jobs, 1):
+            check = checks[job["key"]]
+            page = analysis.pages[check["page"] - 1]
+
+            if page.rotation != 0:
+                continue
+
+            requests.append({
+                "key": job["key"],
+                "page": check["page"],
+                "bbox": job["bbox"],
+                "name": f"p{check['page']}-r{index}-crop.png",
+                "scale": 4,
+            })
+
+        if not requests:
+            source_path.unlink()
+            return []
+
+        worker = """
+import json
+import sys
+from pathlib import Path
+from hashlib import sha256
+
+sys.path.insert(0, sys.argv[1])
+
+import pymupdf as fitz
+from app.preprocessing.pdf_worker import render_review_crop
+
+request = json.load(sys.stdin)
+root = Path.cwd()
+source = (root / "source.pdf").read_bytes()
+
+if sha256(source).hexdigest() != request["sha256"]:
+    raise RuntimeError("Review source hash mismatch")
+
+output = []
+
+with fitz.open(stream=source, filetype="pdf") as document:
+    for job in request["jobs"]:
+        page = document.load_page(job["page"] - 1)
+
+        artifact = render_review_crop(
+            page,
+            job["bbox"],
+            root,
+            job["name"],
+            scale=job["scale"],
+        )
+
+        output.append({
+            "key": job["key"],
+            "bbox": job["bbox"],
+            "artifact": artifact,
+        })
+
+(root / "highres-review.json").write_text(
+    json.dumps(output),
+    encoding="utf-8",
+)
+"""
+
+        interpreter = (
+            PROJECT_ROOT / ".venv-paddle" /
+            ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        )
+
+        env = {
+            key: os.environ[key]
+            for key in ("SystemRoot", "TEMP", "TMP")
+            if key in os.environ
+        }
+
+        env.update(
+            HF_HUB_OFFLINE="1",
+            USERPROFILE=str(stage),
+        )
+
+        try:
+            completed = subprocess.run(
+                [
+                    str(interpreter),
+                    "-I",
+                    "-c",
+                    worker,
+                    str(PROJECT_ROOT),
+                ],
+                input=json.dumps({
+                    "sha256": result.sha256,
+                    "jobs": requests,
+                }).encode(),
+                cwd=stage,
+                env=env,
+                timeout=90,
+                check=False,
+            )
+
+            if completed.returncode != 0:
+                raise ExtractionError("highres_review_worker_failed")
+
+            output = json.loads(
+                read_result(stage / "highres-review.json")
+            )
+
+            if len(output) != len(requests):
+                raise StorageError("Incomplete high resolution reviews")
+
+            for expected, actual in zip(requests, output):
+                if actual["key"] != expected["key"]:
+                    raise StorageError(
+                        "High resolution review key mismatch"
+                    )
+
+                if tuple(actual["bbox"]) != tuple(expected["bbox"]):
+                    raise StorageError(
+                        "High resolution review coordinate mismatch"
+                    )
+
+                if actual["artifact"]["name"] != expected["name"]:
+                    raise StorageError(
+                        "High resolution review artifact name mismatch"
+                    )
+
+                artifact = actual["artifact"]
+
+                with verified_artifact(
+                    stage / artifact["name"],
+                    Integrity(
+                        sha256=artifact["sha256"],
+                        size_bytes=artifact["size_bytes"],
+                    ),
+                ):
+                    pass
+
+            print("HIGH RESOLUTION CROPS:", len(output), flush=True)
+            return output
+
+        finally:
+            source_path.unlink(missing_ok=True)
+
+
     def recheck(self, result, analysis, analysis_dir, root):
+        import os
+        from collections import defaultdict
+        from itertools import zip_longest
+        import re
+
+        extended = os.environ.get(
+            "DOCINTEL_EXTENDED_FINANCIAL_REVIEW"
+        ) == "1"
+        rotated_table_pages = {unit.page for unit in result.units
+                               if unit.kind == "table"
+                               and unit.attributes.get("recovery_method") == "rotated_table_region_extraction"}
+        geometry_pages = {c["page"] for c in result.checks if c.get("result") == "financial_geometry_candidate"}
+        tables_by_id = {unit.id: unit for unit in result.units if unit.kind == "table"}
+        units_by_id = {unit.id: unit for unit in result.units}
+
         work = []
+        review_types = {
+            "reading_conflict",
+            "empty_cell_review",
+            "financial_header_review",
+            "financial_period_review",
+            "financial_monetary_review",
+            "rotated_cell_review",
+            "rotated_context_review",
+        }
+
+        row_reviews = {"financial_numeric_review", "financial_row_label_review"}
+        if extended or geometry_pages or rotated_table_pages:
+            review_types.update(row_reviews)
+
+        total_rows = {(u.parent_table, u.row) for u in result.units if u.kind == "cell"
+                      and u.role == "row_header" and "total" in u.text.casefold().split()}
+        summary_rows = {(c["page"], c.get("row_index")) for c in result.checks
+                        if c.get("result") == "financial_row_label_review" and re.search(
+                            r"\b(?:total|subtotal|aggregate|net|balance)\b",
+                            c.get("candidate_label") or c.get("raw_text") or "", re.I)}
+
+        def review_priority(check):
+            kind = check["result"]
+            if kind == "rotated_cell_review":
+                unit = units_by_id[check["unit_id"]]
+                if unit.role == "column_header":
+                    return 1
+                return 2 if (unit.parent_table, unit.row) in total_rows else 4
+            if kind in row_reviews:
+                return 3 if (check["page"], check.get("row_index")) in summary_rows else 4
+            return 0
+
+        priorities = defaultdict(lambda: defaultdict(list))
         for check in result.checks:
-            if check["result"] not in {"reading_conflict", "empty_cell_review"} or not check.get("bbox"):
+            if check["result"] in review_types and check.get("bbox"):
+                priorities[review_priority(check)][check["page"]].append(check)
+        ordered_checks = [check for priority in sorted(priorities)
+                          for group in zip_longest(*priorities[priority].values())
+                          for check in group if check is not None]
+
+        scheduled = set()
+        for check in ordered_checks:
+            if check["unit_id"] in scheduled:
+                continue
+            if (not extended and check["result"] in row_reviews
+                    and check.get("page") not in (rotated_table_pages | geometry_pages)):
                 continue
             page = analysis.pages[check["page"]-1]
             image = choose_artifact(page, table=True)
             if image is not None:
-                work.append(dict(key=check["unit_id"], bbox=check["bbox"], artifact=image.model_dump(mode="json")))
-            if len(work) == VERIFICATION_LIMIT:
-                break
+                job = dict(key=check["unit_id"], bbox=check["bbox"], artifact=image.model_dump(mode="json"))
+                unit = units_by_id.get(check["unit_id"])
+                parent = tables_by_id.get(unit.parent_table) if unit is not None else None
+                angle = (parent.attributes.get("orientation_correction_degrees") if parent is not None
+                         else check.get("orientation_correction_degrees"))
+                polygon = unit.attributes.get("cell_polygon") if unit is not None else None
+                if polygon:
+                    job["cell_polygon"] = polygon
+                elif angle is not None:
+                    job["orientation_correction_degrees"] = angle
+                if check["result"] == "rotated_context_review":
+                    job["review_upscale"] = 2
+                work.append(job)
+                scheduled.add(job["key"])
         if not work:
             return {}
+        # Preserve the standard prefix and existing limit for unrelated reviews.
+        # Continue only for detected financial evidence. Do not relax verification.
+        if not extended:
+            limit = FINANCIAL_REVIEW_LIMIT if geometry_pages or rotated_table_pages else VERIFICATION_LIMIT + 24
+            financial_ids = {c["unit_id"] for c in ordered_checks
+                             if c["result"].startswith(("financial_", "rotated_"))}
+            work = work[:limit] + [j for j in work[limit:] if j["key"] in financial_ids]
         record("selective_recheck_jobs", len(work))
+        print("REVIEW_JOBS:", len(work), flush=True)
+        reviews = {}
+        for batch in financial_review_batches(work, FINANCIAL_REVIEW_LIMIT):
+            reviews.update(self._review_window(result, analysis, analysis_dir, root, batch,
+                                               ordered_checks, rotated_table_pages))
+        return reviews
+
+    def _review_window(self, result, analysis, analysis_dir, root, work, ordered_checks, rotated_table_pages):
         with intake_lock(self.settings.processed_dir / "pdf-analysis/.worker.lock"):
             with TemporaryDirectory(prefix=".review-", dir=root) as temporary:
                 stage = Path(temporary)
@@ -170,10 +601,105 @@ class PreparedDocumentService:
                     with verified_artifact(analysis_dir / image["name"], receipt) as handle:
                         if write_artifact(stage / image["name"], iter(lambda: handle.read(CHUNK_SIZE), b"")) != receipt:
                             raise SecurityError("Review image changed during staging")
-                done = run_jobs(stage, {"Tesseract": work}, result.sha256, min(90, self.settings.pdf_extraction_timeout_seconds))
-        return {key: {"text": " ".join(e["raw_text"] for e in readings), "readings": readings,
-                      "attempt": attempt.model_dump(mode="json")}
-                for key, (attempt, readings) in done.items()}
+                checkpoint = FinancialReviewCheckpoint(
+                    root / "financial-review-checkpoints",
+                    result.sha256,
+                )
+
+                monetary_ids = {
+                    check["unit_id"]
+                    for check in ordered_checks
+                    if check["result"] == "financial_monetary_review"
+                }
+
+                highres = self.high_resolution_reviews(
+                    result,
+                    analysis,
+                    stage,
+                    [job for job in work if job["key"] in monetary_ids],
+                )
+
+                replacements = {
+                    job["key"]: job["artifact"] for job in highres
+                }
+
+                work = [
+                    {**job, "artifact": replacements[job["key"]]} if job["key"] in replacements else job
+                    for job in work
+                ]
+
+                done = run_jobs(
+                    stage,
+                    {"Tesseract": work},
+                    result.sha256,
+                    min(90, self.settings.pdf_extraction_timeout_seconds),
+                    checkpoint=checkpoint,
+                    phase="financial-review",
+                    settings=self.settings,
+                )
+                recovery_types = {
+                    "financial_header_review",
+                    "financial_row_label_review",
+                    "financial_monetary_review",
+                    "rotated_cell_review",
+                    "rotated_context_review",
+                }
+                recovery_ids = {
+                    c["unit_id"] for c in ordered_checks
+                    if c["result"] in recovery_types or (
+                        c["result"] == "financial_numeric_review" and c["page"] in rotated_table_pages)
+                }
+
+                recovery_work = [
+                    {**job, "key": job["key"] + ":paddle"}
+                    for job in work
+                    if job["key"] in recovery_ids
+                ]
+
+                paddle_done = {}
+
+                if recovery_work:
+                    print(
+                        "TARGETED_PADDLE_REVIEWS:",
+                        len(recovery_work),
+                        flush=True,
+                    )
+
+                    paddle_done = run_jobs(
+                        stage,
+                        {"PaddleOCR": recovery_work},
+                        result.sha256,
+                        min(
+                            90,
+                            self.settings.pdf_extraction_timeout_seconds,
+                        ),
+                        checkpoint=checkpoint,
+                        phase="financial-paddle-review",
+                        settings=self.settings,
+                    )
+
+        reviews = {
+            key: {
+                "text": " ".join(e["raw_text"] for e in readings),
+                "readings": readings,
+                "attempt": attempt.model_dump(mode="json"),
+            }
+            for key, (attempt, readings) in done.items()
+        }
+
+        for key, (attempt, readings) in paddle_done.items():
+            original_key = key.removesuffix(":paddle")
+
+            if original_key not in reviews:
+                continue
+
+            reviews[original_key]["paddle_review"] = {
+                "text": " ".join(e["raw_text"] for e in readings),
+                "readings": readings,
+                "attempt": attempt.model_dump(mode="json"),
+            }
+
+        return reviews
 
     @measured(6, "stage")
     def chunks(self, run_id, document_id, options=None, budget=512):
@@ -190,7 +716,7 @@ class PreparedDocumentService:
             check_path(published)
             if published.exists():
                 record("checkpoint_hits")
-                result = checked_model(published, ChunkReceipt)
+                result = checked_model(published, ChunkReceipt, max_bytes=MAX_DERIVED_RECEIPT_BYTES)
                 self.verify_chunks(result, reconstruction, reconstruction_hash, budget)
                 return result
             with intake_lock(self.settings.processed_dir / "pdf-analysis/.worker.lock"):
@@ -202,7 +728,7 @@ class PreparedDocumentService:
                     ))
                     self.verify_chunks(result, reconstruction, reconstruction_hash, budget)
                     (stage / "chunks.json").unlink()
-                    stage_manifest(stage, result.model_dump_json().encode())
+                    stage_manifest(stage, result.model_dump_json().encode(), max_bytes=MAX_DERIVED_RECEIPT_BYTES)
                     stage.rename(published)
                     return result
 
@@ -235,7 +761,7 @@ def chunk_in_worker(stage, reconstruction, reconstruction_hash, budget):
         units=[u.model_dump(mode="json", include={"id", "kind", "text", "page", "parent_table", "links"})
                for u in reconstruction.units if u.id not in withheld],
     ), ensure_ascii=False).encode()
-    if len(request) > MAX_MANIFEST_BYTES:
+    if len(request) > MAX_DERIVED_RECEIPT_BYTES:
         raise ExtractionError("chunk_input_limit")
     script = PROJECT_ROOT / "app/chunking/document_worker.py"
     record("worker_launch_attempts")
@@ -245,7 +771,7 @@ def chunk_in_worker(stage, reconstruction, reconstruction_hash, budget):
                                    timeout=180, check=False)
         if completed.returncode:
             raise ExtractionError("chunk_worker_failed")
-        output = json.loads(read_result(stage / "chunks.json"))
+        output = json.loads(read_result(stage / "chunks.json", max_bytes=MAX_DERIVED_RECEIPT_BYTES))
         metrics = output.pop("performance", {})
         record("chunk_tokenizer_init_ms", metrics.get("tokenizer_init_ms"))
         record("chunk_partition_ms", metrics.get("partition_ms"))
@@ -255,3 +781,225 @@ def chunk_in_worker(stage, reconstruction, reconstruction_hash, budget):
         raise ExtractionError("chunk_worker_timeout") from None
     except (OSError, ValueError):
         raise ExtractionError("chunk_worker_invalid_result") from None
+
+
+def financial_review_batches(jobs, batch_size=20):
+    if not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("Invalid verification batch size")
+
+    keys = [job["key"] for job in jobs]
+
+    if len(keys) != len(set(keys)):
+        raise StorageError("Duplicate financial verification jobs")
+
+    for start in range(0, len(jobs), batch_size):
+        yield jobs[start:start + batch_size]
+
+
+def financial_review_fingerprint(job, pdf_sha256, engine_fingerprint):
+    import json
+
+    identity = {
+        "version": 1,
+        "pdf_sha256": pdf_sha256,
+        "engine_fingerprint": engine_fingerprint,
+        "job": job,
+    }
+
+    return sha256(
+        json.dumps(
+            identity,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+
+def save_financial_review_checkpoint(root, fingerprint, result):
+    import json
+    import os
+    import re
+    from uuid import uuid4
+
+    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise StorageError("Invalid review fingerprint")
+
+    root = Path(root)
+    check_path(root)
+    root.mkdir(parents=True, exist_ok=True)
+
+    target = root / f"{fingerprint}.json"
+    check_path(target)
+
+    payload = {
+        "version": 1,
+        "fingerprint": fingerprint,
+        "result": result,
+    }
+
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+    envelope = {
+        "sha256": sha256(raw).hexdigest(),
+        "payload": payload,
+    }
+
+    temporary = root / f".review-{uuid4().hex}.tmp"
+
+    with temporary.open("xb") as handle:
+        handle.write(json.dumps(
+            envelope,
+            sort_keys=True,
+            allow_nan=False,
+        ).encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+    os.replace(temporary, target)
+
+
+def load_financial_review_checkpoint(root, fingerprint):
+    import json
+    import re
+
+    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise StorageError("Invalid review fingerprint")
+
+    target = Path(root) / f"{fingerprint}.json"
+
+    check_path(target)
+
+    if not target.exists():
+        return None
+
+    envelope = json.loads(target.read_bytes())
+    payload = envelope["payload"]
+
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+    if sha256(raw).hexdigest() != envelope["sha256"]:
+        raise StorageError("Financial checkpoint checksum mismatch")
+
+    if payload["version"] != 1:
+        raise StorageError("Unsupported checkpoint version")
+
+    if payload["fingerprint"] != fingerprint:
+        raise StorageError("Financial checkpoint identity mismatch")
+
+    return payload["result"]
+
+
+
+class FinancialReviewCheckpoint:
+    def __init__(self, root, pdf_sha256):
+        self.root = Path(root)
+        self.pdf_sha256 = pdf_sha256
+
+    def fingerprint(self, phase, tool, job, model_fp):
+        return financial_review_fingerprint(
+            {"phase": phase, "tool": tool, "job": job},
+            self.pdf_sha256,
+            model_fp,
+        )
+
+    def load_completed(self, phase, pending, model_fps):
+        from app.extraction.service import run_jobs
+
+        attempt_type = run_jobs.__globals__["Attempt"]
+        validate = run_jobs.__globals__["validate_job_elements"]
+
+        recovered = {}
+
+        for tool, jobs in pending.items():
+            completed = {}
+
+            for job in jobs:
+                fingerprint = self.fingerprint(
+                    phase, tool, job, model_fps[tool]
+                )
+
+                saved = load_financial_review_checkpoint(
+                    self.root, fingerprint
+                )
+
+                if saved is None:
+                    continue
+
+                attempt = attempt_type.model_validate(
+                    saved["attempt"]
+                )
+
+                readings = saved["readings"]
+
+                if (
+                    attempt.tool != tool
+                    or attempt.scope_id != job["key"]
+                    or tuple(attempt.scope_bbox or ())
+                       != tuple(job["bbox"])
+                    or attempt.input_artifact_sha256
+                       != job["artifact"]["sha256"]
+                    or attempt.status not in {"extracted", "blank"}
+                    or attempt.error
+                    or not attempt.version
+                ):
+                    raise StorageError(
+                        "Financial checkpoint provenance mismatch"
+                    )
+
+                validate(tool, attempt.status, readings)
+
+                completed[job["key"]] = attempt, readings
+
+            recovered[tool] = completed
+
+        print(
+            "FINANCIAL_REVIEWS_RESUMED:",
+            sum(len(group) for group in recovered.values()),
+            flush=True,
+        )
+
+        return recovered
+
+    def save_batch(self, phase, tool, batch, validated, model_fp, *, model_fp_components=None):
+        # The aggregate model fingerprint already binds these components.
+        # Keep the existing review checkpoint key and payload compatible.
+        saved_count = 0
+
+        for job in batch:
+            attempt, readings = validated[job["key"]]
+
+            if attempt.status not in {"extracted", "blank"}:
+                continue
+
+            fingerprint = self.fingerprint(
+                phase, tool, job, model_fp
+            )
+
+            save_financial_review_checkpoint(
+                self.root,
+                fingerprint,
+                {
+                    "attempt": attempt.model_dump(mode="json"),
+                    "readings": readings,
+                },
+            )
+
+            saved_count += 1
+
+        print(
+            "FINANCIAL_BATCH_SAVED:",
+            saved_count,
+            flush=True,
+        )

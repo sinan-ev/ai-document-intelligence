@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import os
 import re
 from hashlib import sha256
 from pathlib import Path
@@ -15,7 +16,16 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
+def checkpoint_path(folder):
+    path = Path(folder)
+    # Published content-addressed part paths can exceed MAX_PATH on Windows.
+    if os.name == "nt" and path.is_absolute() and re.fullmatch(r"[A-Za-z]:", path.drive):
+        return Path("\\\\?\\" + str(path))
+    return path
+
+
 def write_checkpoint(folder, key, result, part_limit=4 * 1024**2):
+    folder = checkpoint_path(folder)
     with TemporaryDirectory(prefix=".pending-", dir=folder.parent) as name:
         root = Path(name)
         results = []
@@ -55,6 +65,7 @@ def write_checkpoint(folder, key, result, part_limit=4 * 1024**2):
 
 
 def read_checkpoint(folder, key, revision):
+    folder = checkpoint_path(folder)
     checked = json.loads(read_checked_manifest(folder))
     result = checked["result"]
     if checked["key"] != key or result["revision_id"] != revision:

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet("local", "trusted", "demo")]
-    [string]$FrontendMode = $(if ($env:DOCINTEL_FRONTEND_MODE) { $env:DOCINTEL_FRONTEND_MODE } else { "local" }),
+    [string]$FrontendMode = $(if ($env:DOCINTEL_FRONTEND_MODE) { $env:DOCINTEL_FRONTEND_MODE } else { "trusted" }),
     [string]$DataDir = $env:DATA_DIR,
     [string]$PostgresPort = $env:POSTGRES_PORT,
     [string]$ClamavTimeoutSeconds = $env:CLAMAV_TIMEOUT_SECONDS,
@@ -300,6 +300,3 @@ if (-not $uiReady) {
 }
 
 Write-Host "Streamlit ready at http://127.0.0.1:$UiPort (PID $($uiProcess.Id), mode=$FrontendMode)."
-if ($FrontendMode -eq "local") {
-    Write-Host "Approve the browser session from a trusted local terminal using the browser_access command shown in the UI."
-}

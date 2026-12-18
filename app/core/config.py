@@ -72,9 +72,13 @@ class Settings(BaseSettings):
     paddle_vl_enabled: bool = False
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     compute_device: Literal["cpu", "cuda"] = "cpu"
+    paddle_gpu_python: Path | None = None
+    torch_gpu_python: Path | None = None
+    gpu_memory_fraction: float = Field(default=0.75, gt=0.1, le=0.9)
     document_workers: PositiveInt = 1
     ocr_batch_size: PositiveInt = 1
     embedding_batch_size: PositiveInt = 4
+    embedding_window_timeout_seconds: PositiveFloat = Field(default=300, le=1800)
     reranking_batch_size: PositiveInt = 8
 
     @classmethod

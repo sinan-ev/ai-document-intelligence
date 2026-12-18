@@ -62,9 +62,11 @@ def run(request, stack):
         source = stack.enter_context(fitz.open(stream=data, filetype="pdf"))
         return adapters.native_reader(source), version("PyMuPDF")
     if tool in {"PaddleOCR", "PP-StructureV3"}:
-        return adapters.paddle_reader(cache, tables=tool == "PP-StructureV3"), version("paddleocr")
+        return adapters.paddle_reader(cache, tables=tool == "PP-StructureV3",
+                                      device=request.get("compute_device", "cpu")), version("paddleocr")
     if tool == "Docling":
-        return adapters.docling_reader(cache), version("docling")
+        return adapters.docling_reader(cache, device=request.get("compute_device", "cpu"),
+                                       gpu_memory_fraction=request.get("gpu_memory_fraction", 0.75)), version("docling")
     if tool == "Tesseract":
         return adapters.tesseract_reader(cache), version("pytesseract")
     if tool == "PaddleOCR-VL":
@@ -157,12 +159,16 @@ def execute_batch(
                             result["elements"] = reader(image, job, metrics)
                         else:
                             metrics["ocr_calls"] += 1
-                            result["elements"] = reader(image, mapping)
+                            options = (dict(rotated=bool(job.get("orientation_correction_degrees")))
+                                       if request["tool"] == "Docling" else {})
+                            result["elements"] = reader(image, mapping, **options)
                     finally:
                         metrics["inference_ms"] += (perf_counter() - then) * 1000
                         metrics["inference_cpu_ms"] += (process_time() - cpu) * 1000
             if reader is not None and result["status"] != "blank":
                 result["status"] = "extracted" if result["elements"] else "empty"
+            if reader is not None:
+                result["compute_device"] = getattr(reader, "compute_device", request.get("compute_device", "cpu"))
         except Exception as exc:
             result.update(status="failed", elements=[], error="region_inference_failed")
             if request["tool"] in TABLE_TOOLS:

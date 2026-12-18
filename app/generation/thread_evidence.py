@@ -23,8 +23,14 @@ INTENT = {
     "deadline": re.compile(r"\b(?:deadline|due date|due by|when is .* due)\b", re.I),
     "missing_item": re.compile(r"\b(?:missing|outstanding|not (?:yet )?(?:been )?(?:provided|received|submitted))\b", re.I),
 }
+CHRONOLOGY = re.compile(
+    r"\b(?:first|latest|earlier|prior|later) (?:message|email|request|instruction|response)\b"
+    r"|\b(?:message|email|request|instruction|response)\b.{0,45}"
+    r"\b(?:came first|came later|was earlier|was prior|followed|preceded)\b", re.I,
+)
 SCOPE = re.compile(
     r"\b(?:reporting (?:scope|period|basis)|review scope|comparat(?:ive|or)s?|"
+    r"comparative (?:basis|period)|(?:the )?prior[- ]year as (?:the )?(?:denominator|baseline)|"
     r"year ended|period ended|(?:use|review|cover|include|exclude)\b.{0,90}"
     r"\b(?:figures|group|departments?|divisions?|consolidated|scope|period|operations|sites?|branches?))\b", re.I,
 )
@@ -45,6 +51,7 @@ MISSING = re.compile(
     r"\b(?:provided|received|supplied|submitted|attached|included|available|completed)\b", re.I,
 )
 CONDITIONAL = re.compile(r"^(?:if|unless|whether|please (?:confirm|check|ask)|can you|could you)\b", re.I)
+REQUESTED = re.compile(r"^(?:please )?(?:confirm|identify|state|list|determine|tell me|report what)\b", re.I)
 UNCONFIRMED = re.compile(r"\b(?:unknown|tentative|proposed|tbd|to be confirmed|not (?:yet )?(?:confirmed|set))\b", re.I)
 SENTENCE = re.compile(r"(?<=[.!?])\s+|[\r\n]+")
 MAX_THREAD_QUOTE = 360
@@ -83,9 +90,9 @@ def thread_quotes(row, kinds):
     current = metadata.get("kind") == "current"
     valid = list(dict.fromkeys(quote for part in SENTENCE.split(row["raw_text"]) if (quote := part.strip())
                                and len(quote) <= MAX_THREAD_QUOTE and not quote.endswith("?")
-                               and not CONDITIONAL.search(quote)))
+                               and not CONDITIONAL.search(quote) and not REQUESTED.search(quote)))
     rules = {
-        "chronology": lambda quote: INTENT["chronology"].search(quote),
+        "chronology": lambda quote: CHRONOLOGY.search(quote),
         "reporting_scope": lambda quote: current and SCOPE.search(quote)
         and not (SUPERSESSION.search(quote) or PAST_INSTRUCTION.search(quote)),
         "superseded_instruction": lambda quote: current and SUPERSESSION.search(quote) and INSTRUCTION.search(quote)
@@ -94,7 +101,7 @@ def thread_quotes(row, kinds):
         and not (UNCONFIRMED.search(quote) or OLD_DEADLINE.search(quote)),
         "missing_item": lambda quote: current and MISSING.search(quote),
     }
-    selected = {kind: [quote for quote in valid if rules[kind](quote)][:2]
+    selected = {kind: [quote for quote in valid if rules[kind](quote)][:6 if kind == "reporting_scope" else 2]
                 for kind in INTENT if kind in kinds}
     if ("chronology" in kinds and not selected["chronology"] and valid
             and (current and metadata.get("envelope_date")

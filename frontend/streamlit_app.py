@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import time
+from html import escape
 from urllib.parse import quote
 from uuid import UUID
 
@@ -103,13 +104,16 @@ def display_evidence(token, run_id, documents, citations, key, *, label="Claim e
         st.caption("No verified source citation is available for this claim.")
         return
     with st.expander(label):
-        def title(index):
-            citation = citations[index]
-            location = f"Page {citation['page']}" if citation.get("page") else "Email or unlocated source"
-            return f"{location} · {citation.get('quote') or citation['source_id']}"
-
-        cite = citations[st.selectbox("Cited source", range(len(citations)), format_func=title,
-                                      key=f"citation-{key}")]
+        selection = f"selected-citation-{key}"
+        for index, citation in enumerate(citations):
+            page = citation.get("page")
+            action = f"Open PDF · page {page}" if page else "Open source"
+            if st.button(f"{index + 1}. {action}", key=f"citation-{key}-{index}"):
+                st.session_state[selection] = index
+        index = st.session_state.get(selection)
+        if index is None or index >= len(citations):
+            return
+        cite = citations[index]
         if cite.get("quote"):
             st.text(cite["quote"])
         if cite.get("email_metadata") is not None:
@@ -119,8 +123,6 @@ def display_evidence(token, run_id, documents, citations, key, *, label="Claim e
         document = documents.get(cite["revision_id"])
         if not document or not cite.get("page"):
             st.warning("The original PDF page or attachment could not be verified for this citation.")
-            return
-        if not st.button("Preview original evidence", key=f"evidence-preview-{key}"):
             return
         path = f"/workflow/{run_id}/documents/{document['attachment_id']}/{cite['revision_id']}"
         params = {"page": cite["page"], "source_id": cite["source_id"]}
@@ -149,12 +151,25 @@ def display_evidence(token, run_id, documents, citations, key, *, label="Claim e
             st.image(preview.content, caption=original + (" · cited region outlined" if "source_id" in params else ""))
         else:
             st.warning("The original PDF preview could not be verified or rendered.")
-        if detail.get("table_position") or any(detail["context"].values()):
-            st.caption("Reconstructed table and source relationships")
-            st.json({"position": detail["table_position"], "context": detail["context"]}, expanded=False)
+        display_citation_context(detail)
         if detail.get("attributes") or detail.get("raw_readings"):
-            st.caption("Recorded extraction readings and attributes")
-            st.json({"attributes": detail["attributes"], "readings": detail["raw_readings"]}, expanded=False)
+            with st.expander("Extraction diagnostics"):
+                st.json({"attributes": detail["attributes"], "readings": detail["raw_readings"]}, expanded=False)
+
+
+def display_citation_context(detail):
+    if position := detail.get("table_position"):
+        coordinates = [f"{label} {position[key]}" for key, label in (
+            ("row", "Row"), ("column", "Column"), ("row_span", "Row span"), ("column_span", "Column span"),
+        ) if position.get(key) is not None]
+        st.text(" · ".join(coordinates))
+    for key, label in (("row_headers", "Row headers"), ("column_headers", "Column headers"),
+                       ("unit_context", "Units and scale"), ("footnotes", "Footnotes")):
+        if rows := detail.get("context", {}).get(key):
+            st.markdown(f"**{label}**")
+            for row in rows:
+                page = f"Page {row['page']} · " if row.get("page") else ""
+                st.text(page + (row.get("text") or "Source text unavailable"))
 
 
 def calculation_sources(calculations, calculation):
@@ -172,37 +187,126 @@ def calculation_sources(calculations, calculation):
     return sources
 
 
-def display_finding(finding, token, run_id, documents, key):
+def original_question(finding, instructions):
+    objective = " ".join((finding.get("objective") or "").split())
+    if not objective:
+        return None
+    for instruction in instructions:
+        citation = instruction.get("citation") or {}
+        quote = citation.get("quote")
+        if (instruction.get("status") == "applicable" and citation.get("email_metadata") is not None
+                and isinstance(quote, str)
+                and " ".join(quote.split()) == objective
+                and " ".join(instruction["request"].split()) == objective):
+            return quote
+    return None
+
+
+def original_instruction_excerpts(finding, instructions):
+    source_ids = set(finding.get("instruction_source_ids", ()))
+    excerpts = []
+    for instruction in instructions:
+        citation = instruction.get("citation") or {}
+        quote = citation.get("quote")
+        if (instruction.get("status") == "applicable" and citation.get("source_id") in source_ids
+                and citation.get("email_metadata") is not None and isinstance(quote, str) and quote.strip()):
+            excerpts.append(quote)
+    return list(dict.fromkeys(excerpts))
+
+
+def financial_value(item):
+    return " ".join(dict.fromkeys(str(item[key]) for key in ("value", "currency", "unit", "scale")
+                                  if item.get(key) is not None and item[key] != ""))
+
+
+def calculation_formula(calculation):
+    operation = calculation["operation"]
+    if operation == "reconcile":
+        directions = calculation.get("reconciliation", {}).get("component_directions")
+        if directions:
+            components = " ".join(f"{'+' if direction == 'add' else '−'} Operand {i}"
+                                  for i, direction in enumerate(directions, 1)).removeprefix("+ ")
+            return f"({components}) − reported total"
+        return "Calculated total − reported total"
+    return {
+        "sum": "Sum of the listed operands",
+        "mean": "Sum of the listed operands ÷ number of operands",
+        "absolute_change": "Last operand − first operand",
+        "difference": "First operand − last operand",
+        "percentage_point_difference": "First percentage − last percentage",
+        "percent_change": "(Last operand − first operand) ÷ first operand × 100",
+        "ratio": "First operand ÷ last operand",
+        "share_percent": "First operand ÷ last operand × 100",
+        "compare": "Compare the first operand with the last operand",
+    }.get(operation)
+
+
+def highlight_values(text):
+    parts = re.split(r"(?<![\w])([+−-]?(?:\d[\d,]*)(?:\.\d+)?(?:\s*(?:%|percentage points\b|percent\b))?)", text)
+    markup = "".join(f"<strong>{escape(part)}</strong>" if index % 2 else escape(part)
+                     for index, part in enumerate(parts))
+    st.markdown(f'<div style="white-space: pre-wrap">{markup}</div>', unsafe_allow_html=True)
+
+
+def display_finding(finding, token, run_id, documents, key, *, number=None, instructions=()):
+    if number is not None:
+        st.subheader(f"{number}. Question")
+    original = original_question(finding, instructions)
+    excerpts = [] if original else original_instruction_excerpts(finding, instructions)
+    if original:
+        st.caption("Verified original email excerpt")
+        st.text(original)
     if finding.get("objective"):
-        st.text(finding["objective"])
-    st.caption(f"Verification status · {finding['status'].replace('_', ' ')}")
+        if not original:
+            st.caption("Planned question")
+            st.text(finding["objective"])
+            if number is not None and not excerpts:
+                st.caption("A verbatim question link is unavailable in this saved verdict.")
+    for excerpt in excerpts:
+        st.caption("Verified original email excerpt")
+        st.text(excerpt)
+    st.markdown("**Answer**")
+    status = finding["status"]
+    badges = {"reported": "Verified", "calculated": "Verified", "documented_decision": "Verified",
+              "partial": "Partial", "abstained": "Insufficient evidence"}
+    color = {"Verified": "green", "Partial": "orange", "Insufficient evidence": "red"}
+    badge = badges.get(status, "Verification status unavailable")
+    st.badge(badge, color=color.get(badge, "gray"))
     if finding["status"] == "abstained":
         st.warning("Could not establish this from verified evidence.")
-    if finding.get("reason"):
-        st.text(finding["reason"].replace("_", " "))
+    elif finding["status"] == "partial":
+        st.warning("Verified evidence supports only part of this answer.")
     if finding.get("decision"):
         st.text(f"Documented decision: {finding['decision']}")
     if finding.get("thread_facts"):
         for fact in finding["thread_facts"]:
             st.text(f"{fact['kind'].replace('_', ' ').capitalize()} (email thread) · {fact['quote']}")
     elif finding.get("answer"):
-        st.text(finding["answer"])
+        highlight_values(finding["answer"])
     elif finding["status"] == "reported":
         for citation in finding["citations"]:
             if citation.get("quote"):
-                st.text(citation["quote"])
+                highlight_values(citation["quote"])
     if finding.get("approval", {}).get("status") == "abstained":
         st.warning("Formal approval could not be established from verified evidence.")
     calculations = finding["calculations"]
     citations = finding["citations"]
     for index, calculation in enumerate(calculations):
-        value = " ".join(filter(None, (calculation["value"], calculation["currency"] or calculation["unit"])))
+        operation = calculation["operation"].replace("_", " ").title()
+        value = financial_value(calculation)
+        st.metric(f"{operation} · final result", value)
+        if formula := calculation_formula(calculation):
+            st.caption(f"Formula: {formula}")
         if reconciliation := calculation.get("reconciliation"):
-            scale = calculation.get("scale") or ""
             st.text(f"Calculated total {reconciliation['calculated_total']} · "
-                    f"Reported total {reconciliation['reported_total']} · Residual {value} {scale}".rstrip())
-        else:
-            st.text(f"{calculation['operation'].replace('_', ' ').title()}: {value}")
+                    f"Reported total {reconciliation['reported_total']}")
+        for operand_index, operand in enumerate(calculation["inputs"], 1):
+            label = operand.get("metric") or ("Prior calculation" if operand.get("calculation_id") else "Source value")
+            if reconciliation and operand_index == len(calculation["inputs"]):
+                label = f"Reported total · {label}"
+            periods = ", ".join(operand.get("periods", ()))
+            st.text(" · ".join(filter(None, (f"Operand {operand_index}: {label}", periods,
+                                              financial_value(operand)))))
         if calculation.get("comparison"):
             st.text(f"Comparison: {calculation['comparison']}")
         sources = calculation_sources(calculations, calculation)
@@ -216,23 +320,24 @@ def display_finding(finding, token, run_id, documents, key):
     display_evidence(token, run_id, documents, citations, key,
                      label="Evidence explaining the abstention" if finding["status"] == "abstained" else "Claim evidence")
     with st.expander("Source citations and calculation operands"):
-        st.json({"citations": finding["citations"], "calculations": finding["calculations"]}, expanded=False)
+        st.json({"reason": finding.get("reason"), "citations": finding["citations"],
+                 "calculations": finding["calculations"]}, expanded=False)
 
 
 def display_verdict(verdict, token, run_id, *, searchable=False):
     st.subheader("Business verdict")
-    st.text(verdict["objective"])
-    st.caption(f"Executive summary · {verdict['status'].replace('_', ' ').capitalize()}")
     findings = verdict["findings"]
-    answers = sum(item["status"] not in {"abstained", "partial"} for item in findings)
+    answers = sum(item["status"] in {"reported", "calculated", "documented_decision"} for item in findings)
     partial = sum(item["status"] == "partial" for item in findings)
-    columns = st.columns(4 if partial else 3)
-    answer, abstention, limits = columns[:3]
-    answer.metric("Answered", answers)
-    abstention.metric("Abstained", len(findings) - answers - partial)
-    limits.metric("Recorded limitations", len(verdict["limitations"]))
-    if partial:
-        columns[3].metric("Partial", partial)
+    abstained = sum(item["status"] == "abstained" for item in findings)
+    with st.container(border=True):
+        st.markdown("**Consolidated verdict**")
+        st.text(verdict["objective"])
+        st.caption(verdict["status"].replace("_", " ").capitalize())
+        columns = st.columns(4)
+        for column, label, count in zip(columns, ("Verified", "Partial", "Insufficient evidence", "Limitations"),
+                                        (answers, partial, abstained, len(verdict["limitations"])), strict=True):
+            column.metric(label, count)
     with st.expander("Applicable and superseded instructions", expanded=True):
         for instruction in verdict["instructions"]:
             st.text(f"{instruction['status'].title()}: {instruction['request']}")
@@ -246,7 +351,9 @@ def display_verdict(verdict, token, run_id, *, searchable=False):
         if query and query not in json.dumps(finding, ensure_ascii=False).casefold():
             continue
         matches += 1
-        display_finding(finding, token, run_id, documents, f"verdict-{verdict['verdict_id']}-{index}")
+        with st.container(border=True):
+            display_finding(finding, token, run_id, documents, f"verdict-{verdict['verdict_id']}-{index}",
+                            number=index + 1, instructions=verdict["instructions"])
     if query and not matches:
         st.info("No findings match that search. The saved verdict and download are unchanged.")
     if verdict["limitations"] or verdict["planning_uncertainties"]:
@@ -404,6 +511,16 @@ def show_progress(status):
     st.info(STAGE_NAMES.get(current) or STAGES.get(current, "Processing status unavailable"))
     if status.get("detail"):
         st.warning(status["detail"])
+    diagnostic = status.get("failure_diagnostic")
+    if isinstance(diagnostic, dict):
+        code, error_type = diagnostic.get("error_code"), diagnostic.get("error_type")
+        component, function, line = (diagnostic.get(key) for key in ("component", "function", "line"))
+        if (isinstance(code, str) and isinstance(error_type, str)
+                and (component is None or isinstance(component, str))
+                and (function is None or isinstance(function, str))
+                and (line is None or type(line) is int)):
+            location = f" at {component}:{line} ({function})" if component and function and line else ""
+            st.caption(f"Sanitized failure diagnostic: {code} ({error_type}){location}.")
     if status.get("recovery"):
         st.caption("Recovery attempt. Existing checkpoints are reused when they pass validation.")
     if "elapsed_ms" in status:
@@ -421,6 +538,10 @@ def show_progress(status):
             st.caption(f"Blank: {blank}. Partial: {partial}. Failed: {failed}.")
     if status.get("extraction_jobs"):
         st.caption(f"Extraction jobs saved to checkpoints: {status['extraction_jobs']}.")
+    if status.get("extraction_jobs_reused"):
+        st.caption(f"Verified extraction jobs reused: {status['extraction_jobs_reused']}.")
+    if status.get("resumable_extraction_jobs"):
+        st.caption(f"Verified extraction jobs ready to resume: {status['resumable_extraction_jobs']}.")
     if status.get("stages"):
         labels = {"independent": "Evaluated separately", "pending": "Pending", "reused": "Receipt reused"}
         st.dataframe([
@@ -581,7 +702,7 @@ def process_email(token):
                 display_receipt(receipt)
                 if receipt["status"] == "accepted" and status["status"] != "held":
                     st.caption(CLOUD_DISCLOSURE)
-                    if st.button("Resume processing"):
+                    if st.button("Resume Processing"):
                         started = request(token, "POST", f"/workflow/{run_id}/start",
                                           params={"cloud_authorized": "true"})
                         if payload(started, "Could not resume processing"):
@@ -610,8 +731,11 @@ def process_email(token):
                                headers={"Content-Type": "message/rfc822", "Content-Length": str(upload.size),
                                         "X-EML-Filename": quote(upload.name, safe="")},
                                content=iter(lambda: upload.read(64 * 1024), b""))
-        except httpx.HTTPError:
-            st.error("The upload result is unknown. Check Document History before submitting again.")
+        except httpx.HTTPError as exc:
+            st.error(
+                f"Upload communication error ({type(exc).__name__}). "
+                "Check Document History before submitting again."
+            )
             return
     if response.status_code == 409:
         st.warning("Another email is being processed. Check Document History before trying again.")
@@ -684,8 +808,9 @@ def select_review(token, page):
     return run_id
 
 
-def read_saved_verdict(token, run_id):
-    response = request(token, "GET", f"/workflow/{run_id}")
+def read_saved_verdict(token, run_id, *, verdict_id=None):
+    options = {"params": {"verdict_id": verdict_id}} if verdict_id else {}
+    response = request(token, "GET", f"/workflow/{run_id}", **options)
     if response.status_code in {404, 423}:
         st.info("A verdict is unavailable for this review.")
         return None
@@ -723,9 +848,10 @@ def processing_history(token):
 def document_intelligence(token):
     st.header("AI Analysis")
     ready = st.session_state.get("workflow_status")
-    run_id = (ready["run_id"] if ready and ready["status"] == "complete"
-              and ready["run_id"] == st.query_params.get("run") else select_review(token, "document"))
-    if run_id and (verdict := read_saved_verdict(token, run_id)):
+    just_processed = ready and ready["status"] == "complete" and ready["run_id"] == st.query_params.get("run")
+    run_id = ready["run_id"] if just_processed else select_review(token, "document")
+    verdict_id = ready.get("verdict_id") if just_processed else None
+    if run_id and (verdict := read_saved_verdict(token, run_id, verdict_id=verdict_id)):
         if ready and ready["run_id"] == run_id and ready["status"] == "complete":
             with st.expander("Processing progress and timings"):
                 show_progress(ready)
@@ -983,7 +1109,7 @@ def main():
     st.markdown(STYLE, unsafe_allow_html=True)
     st.title(TITLE)
     try:
-        mode = os.getenv("DOCINTEL_FRONTEND_MODE", "local")
+        mode = os.getenv("DOCINTEL_FRONTEND_MODE", "trusted")
         sessions = {"local": local_session, "hosted": hosted_session, "demo": demo_session,
                     "trusted": lambda: local_session(trusted=True)}
         if mode not in sessions:

@@ -8,6 +8,18 @@ import pytest
 from app.core.exceptions import StorageError
 from app.preprocessing.service import stage_manifest
 from app.retrieval.checkpoint import read_checkpoint, write_checkpoint
+from app.generation.workflow import retrieval_checkpointable
+
+
+def test_checkpoint_reads_content_addressed_parts_under_a_long_path(tmp_path):
+    parent = tmp_path / ("s" * 100)
+    parent.mkdir()
+    folder = parent / ("a" * 64)
+    result = {"revision_id": "synthetic", "results": [{"evidence": [{"id": "record"}], "links": []}]}
+
+    write_checkpoint(folder, "synthetic-key", result)
+
+    assert read_checkpoint(folder, "synthetic-key", "synthetic") == result
 
 
 def test_deduplicated_disk_parts_are_restartable_and_copies_are_independent(tmp_path):
@@ -30,6 +42,74 @@ def test_deduplicated_disk_parts_are_restartable_and_copies_are_independent(tmp_
     (part.parent / "manifest.sha256").write_text(sha256(b"[]").hexdigest(), encoding="ascii")
     with pytest.raises(StorageError, match="part identity mismatch"):
         read_checkpoint(folder, "key", "r")
+
+
+def test_retrieval_checkpoint_does_not_depend_on_optional_graph_availability():
+    assert retrieval_checkpointable({"reranker_status": "complete", "results": [
+        {"graph_status": "disabled"}, {"graph_status": "unavailable"}
+    ]})
+    assert not retrieval_checkpointable({"reranker_status": "failed", "results": []})
+
+
+def test_exact_retrieval_preserves_numeric_hits_and_bounds_broad_text_hits(monkeypatch):
+    from decimal import Decimal
+
+    from sqlalchemy import Column, MetaData, Numeric, String, Table, Text, create_engine, insert
+    from app.retrieval import service
+
+    metadata = MetaData()
+    records = Table("di_record", metadata, Column("revision_id", String), Column("id", String),
+                    Column("numeric_value", Numeric), Column("raw_text", Text))
+    engine = create_engine("sqlite://")
+    metadata.create_all(engine)
+    rows = [{"revision_id": "rev", "id": f"broad-{i}", "numeric_value": None,
+             "raw_text": f"2024-25 schedule row {i}"} for i in range(48)]
+    rows += [{"revision_id": "rev", "id": f"number-{i}", "numeric_value": Decimal("42"),
+              "raw_text": f"exact amount record {i}"} for i in range(40)]
+    rows.append({"revision_id": "rev", "id": "specific", "numeric_value": None,
+                 "raw_text": "Net expenditure after tax, 2024-25"})
+    with engine.begin() as db:
+        db.execute(insert(records), rows)
+    monkeypatch.setattr(service, "records", records)
+    inputs = ((), ("2024-25", "net expenditure after tax"), (Decimal("42"),),
+              ("2024-25", "net expenditure after tax"))
+    statements = list(service.candidate_statement(0, "rev", inputs, None))
+    assert len(statements) == 2
+    with engine.connect() as db:
+        hits = [db.execute(statement).all() for statement in statements]
+    numeric = {row.id for row in hits[0]}
+    text_ids = [row.id for row in hits[1]]
+    assert len(numeric) == 40
+    assert len(text_ids) == service.EXACT_LIMIT
+    assert text_ids[0] == "specific"
+    engine.dispose()
+
+
+def test_retrieval_keeps_related_sibling_values_without_global_financial_context():
+    from types import SimpleNamespace
+
+    from app.retrieval.service import retrieve_task
+
+    def row(identifier, kind, text=""):
+        return {"id": identifier, "kind": kind, "page": 1, "raw_text": text, "numeric_value": None,
+                "payload": {"id": identifier, "kind": kind, "text": text, "attributes": {},
+                            "links": {}, "bbox": [10, 10, 20, 20]}}
+
+    evidence = {key: row(key, kind, text) for key, kind, text in [
+        ("chunk", "chunk", "Target statement"), ("fact", "reported_fact", "42"),
+        ("label", "unit", "Target metric"), ("sibling", "reported_fact", "41"),
+        ("other-fact", "reported_fact", "999"), ("other-raw", "raw_reading", "999"),
+    ]}
+    edges = [("chunk", "fact", "owns_text_fragment", "fact"),
+             ("fact", "label", "row_headers", "fact"),
+             ("sibling", "label", "row_headers", "sibling"),
+             ("other-fact", "other-label", "row_headers", "other-fact")]
+    prepared = ((["chunk"], [], set()), ([], ["chunk"], {"chunk"}, None), None)
+    result = retrieve_task(None, None, "r", SimpleNamespace(source_ids=[]), None,
+                           use_graph=False, snapshot=(evidence, edges), prepared=prepared)
+    selected = {item["id"] for item in result["evidence"]}
+    assert {"chunk", "fact", "label", "sibling"} <= selected
+    assert not {"other-fact", "other-raw"} & selected
 
 
 def test_legacy_checkpoint_parts_still_verify(tmp_path):

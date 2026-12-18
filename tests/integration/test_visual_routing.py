@@ -85,8 +85,36 @@ def test_visual_census_and_scoped_coordinates(visual_document):
     assert len(jobs["PaddleOCR-VL"]) == 4
     assert jobs["PaddleOCR"] and jobs["Docling"]
     for page in analysis.pages:
-        assert set(records[page.page_id]) == {region.region_id for region in page.regions} | (
-            {page.page_id} if page.native_characters else set())
+        expected = {region.region_id for region in page.regions}
+        if page.native_characters:
+            expected.add(page.page_id)
+
+        # The authored rotated chart page has visible vector content
+        # without a native text layer. OCR recovery must remain explicit.
+        if page.page_number == rotated.page_number:
+            assert page.status == "analyzed"
+            assert page.content == "unknown"
+            assert page.ink_fraction
+            assert not page.native_characters
+
+            key = f"{page.page_id}:vector-text"
+            expected.add(key)
+
+            recovery = records[page.page_id][key]
+            assert recovery.planned_tool == "PaddleOCR"
+            assert recovery.reason == "vector_text_ocr_pending"
+            assert recovery.bbox == page.source_box
+
+            recovery_jobs = [
+                job for job in jobs["PaddleOCR"]
+                if job["region"] == key
+            ]
+
+            assert len(recovery_jobs) == 1
+            assert recovery_jobs[0]["bbox"] == page.source_box
+            assert recovery_jobs[0]["page_number"] == page.page_number
+
+        assert set(records[page.page_id]) == expected
     for job in jobs["PaddleOCR-VL"]:
         artifact = job["artifact"]
         assert artifact["name"].endswith("-crop.png")

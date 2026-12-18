@@ -54,7 +54,7 @@ def test_plan_does_not_authorize_cloud_or_fabricated_provenance():
             {"source_id": "invented", "request": "Review results", "status": "superseded"}],
         "tasks": [], "unresolved": [],
     })
-    with pytest.raises(PlanningError, match="invalid_plan_provenance_or_bounds"):
+    with pytest.raises(PlanningError, match="compiler_plan_validation:missing_request_sources=actual"):
         validate_plan(plan, {"actual"})
 
 

@@ -18,6 +18,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.logging import Event, JsonFormatter, Stage, log_event
+from app.api.workflow_progress import WorkflowProgress, read_progress
 
 
 def test_structured_logging_omits_untrusted_messages_and_exception_details():
@@ -45,10 +46,31 @@ def test_structured_logging_omits_untrusted_messages_and_exception_details():
     assert structured["event"] == "Processing stage failed"
     assert structured["duration_ms"] == 12.5
     assert structured["error_code"] == "storage_error"
+    assert structured["error_type"] == "StorageError"
+    assert structured["component"] == "test_logging_and_exceptions.py"
+    assert structured["function"] == "test_structured_logging_omits_untrusted_messages_and_exception_details"
     assert unstructured["event"] == "Unstructured message omitted"
     assert "postgresql://" not in stream.getvalue()
     assert "raw private email" not in stream.getvalue()
     assert "Traceback" not in stream.getvalue()
+
+
+def test_workflow_progress_persists_sanitized_failure_location(tmp_path):
+    run_id = UUID("600bc036-d378-45e6-9317-abc7ddaf243d")
+    tracker = WorkflowProgress(tmp_path, run_id, recovery=True)
+    try:
+        raise ValueError("private document content and credential")
+    except ValueError as exc:
+        tracker.record_failure(exc)
+    tracker.finish("failed", "workflow_interrupted", "A workflow stage is unavailable.")
+    saved = read_progress(tmp_path, run_id)
+    diagnostic = saved["failure_diagnostic"]
+    assert diagnostic["error_code"] == "invalid_value"
+    assert diagnostic["error_type"] == "ValueError"
+    assert diagnostic["component"] == "test_logging_and_exceptions.py"
+    assert diagnostic["function"] == "test_workflow_progress_persists_sanitized_failure_location"
+    assert "private document content" not in str(saved)
+    assert "credential" not in str(saved)
 
 
 @pytest.mark.parametrize(("error_type", "code"), [

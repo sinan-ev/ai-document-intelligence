@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.policy import SMTP
 import hashlib
+import json
 from io import BytesIO
 import os
 from pathlib import Path
@@ -11,8 +12,10 @@ from time import perf_counter
 from uuid import uuid4
 
 import pytest
+import psutil
 
 from app.core.config import Settings
+from app.core.compute import effective_compute_device
 from app.core.exceptions import ExtractionError, StorageError
 from app.core.performance import trace_attempt
 from app.extraction import service
@@ -23,7 +26,9 @@ from app.extraction.service import (
     EXTRACTION_REVISION, PdfExtractionService, extraction_revision, verify_extraction_completeness,
 )
 from app.ingestion.service import IntakeService
-from app.preprocessing.service import PdfAnalysisService, analysis_request, analysis_revision, stage_manifest
+from app.preprocessing.service import (
+    PdfAnalysisService, analysis_request, analysis_revision, read_checked_manifest, stage_manifest,
+)
 from app.schemas.extracted_pdf import Attempt, ExtractedPage, ExtractionRegion, SourceElement
 from app.schemas.intake import ScannerIdentity, ScanResult, ScanVerdict
 from app.schemas.pdf_analysis import AnalysisOptions, PageAnalysis, PdfAnalysis
@@ -177,6 +182,10 @@ def test_interrupted_extraction_resumes_only_verified_completed_jobs_and_matches
     assert any(b.name.startswith("n-") for b in batch_dirs)
     # Failed PaddleOCR jobs must NOT be saved in completed checkpoints.
     assert not any(b.name.startswith("p-") for b in batch_dirs)
+    assert PdfExtractionService(settings_res).resumable_jobs(run_res, doc_res, analysis.sha256) > 0
+    incompatible = settings_res.model_copy(update={"ocr_batch_size": settings_res.ocr_batch_size + 1})
+    assert PdfExtractionService(incompatible).resumable_jobs(run_res, doc_res, analysis.sha256) == 0
+    assert list((checkpoint_dir / "b").iterdir()) == batch_dirs
 
     monkeypatch.setattr(service, "run_extraction_worker", actual_run)
     monkeypatch.setattr(service, "materialize", orig_materialize)
@@ -265,10 +274,45 @@ def test_corrupted_stale_and_incompatible_checkpoints_are_rejected(tmp_path):
     loaded = store.load_completed("primary", {"PaddleOCR": [job]}, model_fps)
     assert list(loaded.get("PaddleOCR", {})) == ["j1"]
 
-    # Incompatible configuration triggers meta reset in prepare()
+    # Incompatible configuration gets a fresh active directory while retaining the prior one.
     store2 = BatchCheckpointStore(tmp_path / "ck", "rev1", "changed-cfg", {"rev": "rev1"})
     store2.prepare()
     assert list(store2.batches_dir.iterdir()) == []
+    assert list((tmp_path / "ck").glob(".preserved-ckpt-*"))
+
+
+def test_prepare_preserves_checkpoint_data_when_runtime_fingerprint_changes(tmp_path):
+    settings = _make_settings(tmp_path)
+    root = tmp_path / "checkpoint-root"
+    identity = {"run_id": "run", "document_id": "document", "revision": "revision"}
+    original = BatchCheckpointStore(root, "revision", "cpu-config", identity)
+    original.prepare()
+    retained = original.batches_dir / "retained-evidence.bin"
+    retained.write_bytes(b"authenticated checkpoint bytes")
+
+    changed = BatchCheckpointStore(root, "revision", "cuda-config", identity)
+    changed.prepare()
+
+    preserved = list(root.glob(".preserved-ckpt-*"))
+    assert len(preserved) == 1
+    assert (preserved[0] / "b" / retained.name).read_bytes() == b"authenticated checkpoint bytes"
+    new_meta = json.loads(read_checked_manifest(changed.meta_dir))
+    assert new_meta["config_fingerprint"] == "cuda-config"
+
+
+def test_configured_cuda_uses_cpu_checkpoint_identity_when_ram_guard_selects_cpu(tmp_path, monkeypatch):
+    worker = tmp_path / "gpu" / "Scripts" / "python.exe"
+    worker.parent.mkdir(parents=True)
+    worker.write_bytes(b"synthetic executable path")
+    requested = _make_settings(tmp_path / "data", compute_device="cuda", paddle_gpu_python=worker)
+    cpu = requested.model_copy(update={"compute_device": "cpu"})
+    args = (uuid4(), uuid4(), "a" * 64, "b" * 64, "revision", EXTRACTION_REVISION)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: type("Memory", (), {"available": 2 * 1024**3})())
+    assert effective_compute_device(requested) == "cpu"
+    assert extraction_config_fingerprint(requested, *args) == extraction_config_fingerprint(cpu, *args)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: type("Memory", (), {"available": 4 * 1024**3})())
+    assert effective_compute_device(requested) == "cuda"
+    assert extraction_config_fingerprint(requested, *args) != extraction_config_fingerprint(cpu, *args)
 
 
 def test_completeness_guard_rejects_missing_pages_duplicates_and_pending_regions():

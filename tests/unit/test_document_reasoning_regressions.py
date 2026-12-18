@@ -2,16 +2,70 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
-from app.calculations.decimal_ops import VerificationError
+from app.calculations.decimal_ops import VerificationError, periods_covered
 from app.extraction.service import corroborate_visual_text, finish_pages, materialize, plan_jobs
 from app.generation.verdict import (
-    ProposedFinding, capture_rejected_proposal, evidence_catalog, expand_calculation_dependencies,
+    ProposedFinding, assemble_findings, capture_rejected_proposal, evidence_catalog, expand_calculation_dependencies,
+    incomplete_population_aggregate, selected_plan_tasks, validation_feedback,
     verified_chart_extremum, verify_finding,
 )
-from app.reconstruction.document import BENCHMARK, attach_context, infer_raster_headers, numeric_attributes
+from app.reconstruction.document import BENCHMARK, attach_context, infer_raster_headers, numeric_attributes, visual_card_facts
+from app.generation.verdict import ReasoningEnvelope
+from pydantic import ValidationError
 from app.schemas.extracted_pdf import Attempt, ExtractionRegion, SourceElement
 from app.schemas.prepared_document import Unit
+
+
+def test_prompt_budget_guard_only_blocks_requested_population_aggregates():
+    candidate = SimpleNamespace(calculations=[SimpleNamespace(operation="sum")])
+    assert not incomplete_population_aggregate(
+        {"required_operations": [{"operation": "reconcile"}]}, candidate, {"unrelated"}
+    )
+    assert incomplete_population_aggregate(
+        {"required_operations": [{"operation": "sum"}]}, candidate, {"unseen_population"}
+    )
+
+
+def test_task_selective_reasoning_preserves_original_task_identifiers():
+    plan = {"tasks": [{"objective": "first"}, {"objective": "second"}, {"objective": "third"}]}
+    assert selected_plan_tasks(plan, ["T2"]) == {"T2": plan["tasks"][1]}
+    with pytest.raises(ValueError):
+        selected_plan_tasks(plan, ["T4"])
+
+
+def test_task_selective_findings_assembly_preserves_committed_siblings():
+    retained = {"id": "stable", "task": "T1", "status": "reported"}
+    current = {"task": "T2", "status": "abstained"}
+    result = assemble_findings({"T1": {"objective": "a"}, "T2": {"objective": "b"}},
+                               {"T1": retained, "T2": current}, {"T2": "invalid operation"}, {})
+    assert result[0] is retained
+    assert result[1]["prior_validation_feedback"] == "invalid operation"
+
+
+def test_invalid_operation_feedback_includes_field_and_allowed_values():
+    with pytest.raises(ValidationError) as error:
+        ProposedFinding.model_validate({"task": "T1", "mode": "calculate", "calculations": [
+            {"key": "R1", "operation": "invalid_operation", "operands": ["E1"]}
+        ]})
+    message = validation_feedback(error.value)
+    assert "calculations.0.operation" in message
+    assert "sum" in message and "difference" in message
+
+
+def test_validation_feedback_names_the_invalid_string_field():
+    with pytest.raises(ValidationError) as error:
+        ProposedFinding.model_validate({"task": "T1", "mode": "calculate", "calculations": [
+            {"key": 7, "operation": "sum", "operands": ["E1"]}
+        ]})
+    message = validation_feedback(error.value)
+    assert "calculations.0.key_string_type" in message
+
+
+def test_fiscal_year_accepts_its_explicit_year_end_date_only():
+    assert periods_covered(["2024-25"], ["31 March 2025"])
+    assert not periods_covered(["2024-25"], ["31 March 2024"])
 
 
 def source(key, text, *, kind="unit", attrs=None, links=None, number=None):
@@ -70,6 +124,43 @@ def test_period_cells_and_explicit_benchmark_support_verified_decimal_chain():
                        eligible["T1"], sources, scopes, aliases, set(), identities)
 
 
+def test_visual_card_fact_requires_cross_engine_value_and_unique_same_figure_label():
+    parent = "#/pictures/0"
+    label = SourceElement(element_id="page:Docling:1", kind="text", raw_text="GDP growth in 2024-25",
+                          bbox=[10, 20, 30, 32], attributes={"parent": parent})
+    value = SourceElement(element_id="page:Docling:2", kind="text", raw_text="1.3%",
+                          bbox=[10, 10, 30, 18], attributes={"parent": parent})
+    corroboration = SourceElement(element_id="page:PP-StructureV3:3", kind="text", raw_text="1.3%",
+                                  bbox=[10, 10, 30, 18], attributes={"duplicate_of": value.element_id})
+    label_unit = Unit(id=label.element_id, kind="text", text=label.raw_text, page=7, bbox=label.bbox,
+                      evidence=[label.element_id])
+    units, outcomes = [label_unit], {}
+    visual_card_facts([label, value, corroboration], units, 7, outcomes)
+    fact, = [unit for unit in units if unit.id.startswith("visual-card-value:")]
+    assert fact.id == "visual-card-value:" + value.element_id
+    assert fact.attributes["numeric_literal"] == "1.3%"
+    assert fact.attributes["periods"] == ["2024-25"]
+    assert fact.links == {"row_headers": [label.element_id], "chart_category": [label.element_id]}
+    assert set(fact.evidence) == {value.element_id, corroboration.element_id}
+    assert outcomes[value.element_id].unit_id == outcomes[corroboration.element_id].unit_id == fact.id
+
+
+def test_visual_card_fact_rejects_single_engine_or_unmatched_label():
+    parent = "#/pictures/0"
+    label = SourceElement(element_id="page:Docling:1", kind="text", raw_text="GDP growth in 2024-25",
+                          bbox=[10, 20, 30, 32], attributes={"parent": parent})
+    value = SourceElement(element_id="page:Docling:2", kind="text", raw_text="1.3%",
+                          bbox=[10, 10, 30, 18], attributes={"parent": parent})
+    unit = Unit(id=label.element_id, kind="text", text=label.raw_text, page=7, bbox=label.bbox,
+                evidence=[label.element_id])
+    for elements in ([label, value], [label, value, SourceElement(
+            element_id="page:Docling:3", kind="text", raw_text="1.3%", bbox=value.bbox,
+            attributes={"duplicate_of": value.element_id})]):
+        units, outcomes = [unit.model_copy(deep=True)], {}
+        visual_card_facts(elements, units, 7, outcomes)
+        assert len(units) == 1 and not outcomes
+
+
 def test_private_rejected_proposal_projects_alias_membership_without_free_text(tmp_path):
     settings = SimpleNamespace(processed_dir=tmp_path, reasoning_diagnostics_enabled=True)
     first, second, third = ("rev", "one"), ("rev", "two"), ("rev", "three")
@@ -84,6 +175,13 @@ def test_private_rejected_proposal_projects_alias_membership_without_free_text(t
     assert [c["kind"] for c in json.loads(raw)["citations"]] == [
         "sent", "eligible_not_sent", "other_task", "unknown_alias", "local_result", "invalid_reference",
     ]
+
+
+def test_reasoning_schema_rejects_citation_objects_before_verification():
+    with pytest.raises(ValidationError):
+        ReasoningEnvelope.model_validate({"findings": [{"task": "T2", "mode": "quote",
+            "citations": [{"source_id": "source:1", "quote": "unsupported"}],
+            "calculations": [], "decision": None}]})
 
 
 def test_vector_bars_need_unique_geometry_and_complete_comparison_population():
@@ -162,7 +260,7 @@ def test_native_vector_marks_survive_text_reassignment_without_masking_failures(
 
 def test_compact_vector_grid_routes_to_paddle_and_keeps_docling_fallback():
     def region(key, kind, box):
-        return SimpleNamespace(region_id=key, kind=kind, bbox=box, crop=None,
+        return SimpleNamespace(region_id=key, kind=kind, bbox=box, crop=None, rotation_degrees=None,
                                uncertainty=["intersecting_vector_grid_candidate"] if kind == "table" else [],
                                plan=SimpleNamespace(primary="PP-StructureV3", alternative="Docling",
                                                     availability="verified_synthetic"))
