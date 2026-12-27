@@ -6,7 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.intake import Sha256
-from app.schemas.pdf_analysis import Box
+from app.schemas.pdf_analysis import Artifact, Box
 from app.schemas.extracted_pdf import Attempt, SourceElement
 
 
@@ -38,6 +38,7 @@ class ReviewedReading(BaseModel):
     unit_id: str
     attempt: Attempt
     reading: SourceElement
+    source_crop: Artifact | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Reconstruction(BaseModel):

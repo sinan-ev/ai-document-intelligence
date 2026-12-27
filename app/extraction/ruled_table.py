@@ -1,7 +1,7 @@
 """Recover a rectangular ruled grid from pixels, independently of model spans."""
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from statistics import median
 
 import cv2
@@ -20,7 +20,7 @@ def split_merged_numeric_boxes(image, cells):
     OCR on its own source polygon before its value can be admitted.
     """
     right_edges = defaultdict(dict)
-    occupied = defaultdict(set)
+    occupied = defaultdict(Counter)
     for cell in cells:
         row, col, box = cell["row"], cell["column"], cell["bbox"]
         for covered in range(row, row + cell["row_span"]):
@@ -35,24 +35,31 @@ def split_merged_numeric_boxes(image, cells):
     recovered = {}
     height, width = gray.shape
     for index, cell in enumerate(cells):
-        row, last, box = cell["row"], cell["column"], cell["bbox"]
+        row, assigned, box = cell["row"], cell["column"], cell["bbox"]
         parts = cell["text"].split()
         if (box is None or not 2 <= len(parts) <= 8 or cell["row_span"] != 1
                 or cell["column_span"] != 1 or not all(NUMBER.fullmatch(part) for part in parts)):
             continue
-        first = last - len(parts) + 1
-        columns = range(first, last + 1)
-        if first < 0 or any(col not in stable or (col != last and col in occupied[row]) for col in columns):
-            continue
         x0, y0, x1, y1 = map(round, box)
         if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
             continue
-        if abs(x1 - stable[last]) > 12 or (first - 1 in stable and x0 < stable[first - 1] - 3):
+        # A collapsed observation can be assigned to any one of the columns it covers.
+        # Rebind only when recurring right edges and unoccupied slots imply one span.
+        spans = []
+        for first in range(max(0, assigned - len(parts) + 1), assigned + 1):
+            columns = range(first, first + len(parts))
+            if (any(col not in stable or occupied[row][col] > int(col == assigned) for col in columns)
+                    or abs(x1 - stable[columns[-1]]) > 12
+                    or (first - 1 in stable and x0 < stable[first - 1] - 3)):
+                continue
+            spans.append(columns)
+        if len(spans) != 1:
             continue
+        columns, = spans
         _, ink = cv2.threshold(gray[y0:y1, x0:x1], 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
         blank = ~np.any(ink, axis=0)
         cuts = [x0]
-        for col in range(first, last):
+        for col in columns[:-1]:
             edge, following = stable[col], stable[col + 1]
             spread = following - edge
             if spread < 12:

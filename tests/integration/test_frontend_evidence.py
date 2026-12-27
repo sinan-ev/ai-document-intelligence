@@ -342,9 +342,11 @@ def test_verdict_cards_show_verified_questions_calculations_and_citation(monkeyp
     question = "What was the inventory change?"
     citation = {"page": 2, "quote": "125", "source_id": "unit:balance", "revision_id": "source",
                 "original_sha256": "a" * 64, "bbox": [1, 2, 3, 4]}
+    full_email = "Hello. " + question + " This is an unrelated request."
     email = {"status": "applicable", "request": question,
-             "citation": {"quote": question, "email_metadata": {}, "source_id": "unit:email"}}
-    finding = {"status": "calculated", "objective": question, "answer": "The change was 25 GBP million.",
+             "citation": {"quote": full_email, "email_metadata": {}, "source_id": "unit:email"}}
+    finding = {"status": "calculated", "objective": "Calculate inventory.", "answer": "The change was 25 GBP million.",
+               "instruction_request": {"source_id": "unit:email", "quote": question},
                "citations": [citation], "calculations": [{
                    "id": "calc", "operation": "absolute_change", "value": "25", "currency": "GBP", "scale": "million",
                    "inputs": [{"source_id": "unit:balance", "revision_id": "source", "metric": "Inventory",
@@ -353,7 +355,8 @@ def test_verdict_cards_show_verified_questions_calculations_and_citation(monkeyp
     reports = {"verdict_id": "verdict", "objective": "Inventory review", "status": "completed_with_limitations",
                "instructions": [email], "findings": [finding, {
                    "status": "partial", "objective": "Report stock levels", "citations": [], "calculations": [],
-               }, {"status": "abstained", "objective": "Confirm approval", "citations": [], "calculations": []}],
+               }, {"status": "abstained", "objective": "Confirm approval", "citations": [], "calculations": [],
+                   "approval": {"status": "not_established"}}],
                "documents": [{"revision_id": "source", "attachment_id": "attachment"}],
                "limitations": [], "planning_uncertainties": [], "ai_audit": []}
     calls = []
@@ -383,9 +386,12 @@ def test_verdict_cards_show_verified_questions_calculations_and_citation(monkeyp
     assert [heading.value for heading in ui.subheader][-3:] == ["1. Question", "2. Question", "3. Question"]
     assert sum("Verified original email excerpt" == item.value for item in ui.caption) == 1
     assert sum("verbatim question link is unavailable" in item.value for item in ui.caption) == 2
+    assert question in [item.value for item in ui.text]
+    assert not {full_email, reports["objective"]}.intersection(item.value for item in ui.text)
+    assert any("Formal approval could not be established" in item.value for item in ui.warning)
     assert any("Last operand − first operand" in item.value for item in ui.caption)
-    assert any(item.value == "25 GBP million" for item in ui.metric)
-    assert any("Inventory · FY 2025 · 125 GBP million" in item.value for item in ui.text)
+    assert any(item.value == "£25 million" for item in ui.metric)
+    assert any("Inventory · FY 2025 · £125 million" in item.value for item in ui.text)
     assert any("<strong>25</strong>" in item.value for item in ui.markdown)
     assert any("Consolidated verdict" in item.value for item in ui.markdown)
     assert {item.value for item in ui.markdown if "-badge[" in item.value} == {

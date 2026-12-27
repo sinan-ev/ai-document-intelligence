@@ -9,11 +9,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import load_settings
-from app.core.exceptions import IndexingError, SecurityError
+from app.core.exceptions import IndexingError, SecurityError, StorageError
 from app.indexing.graph import compare_evidence_neighbors, graph_snapshot, sync_graph
 from app.indexing.vector_index import index_census, index_probe, index_revision
 from app.storage.document import Finding, admit_snapshot, digest, put_snapshot, readback
@@ -63,7 +63,7 @@ def test_committed_provenance_idempotent_readback(database, business):
     finally:
         new_engine.dispose()
     assert result["revision_id"] == repeated["revision_id"] == reread["revision_id"]
-    assert result["chunks"] == 9
+    assert result["chunks"] == len(business.chunks) > 0
     with engine.connect() as db:
         facts = dict(db.execute(select(records.c.raw_text, records.c.numeric_value).where(
             records.c.revision_id == result["revision_id"], records.c.kind == "reported_fact")).all())
@@ -77,12 +77,45 @@ def test_committed_provenance_idempotent_readback(database, business):
     print("STEP07 committed", result, "seconds", round(elapsed, 3))
 
 
+def test_existing_revision_uses_bounded_readback_and_rejects_changed_rows(database, business, monkeypatch):
+    engine, _, _ = database
+    put_snapshot(engine, business)
+    monkeypatch.setattr("app.storage.document.READBACK_BATCH", 2)
+    writes = []
+    streamed = set()
+
+    def inspect_statement(_conn, _cursor, statement, _parameters, context, _executemany):
+        if statement.lstrip().split(maxsplit=1)[0].upper() in {"INSERT", "UPDATE", "DELETE"}:
+            writes.append(True)
+        if context.execution_options.get("yield_per") == 2:
+            for table in ("di_record", "di_link", "di_chunk"):
+                if f"FROM {table} " in statement.replace("\n", " "):
+                    streamed.add(table)
+
+    event.listen(engine, "before_cursor_execute", inspect_statement)
+    try:
+        assert not put_snapshot(engine, business)["created"]
+        changed_record = {**business.records[-1], "raw_text": "Synthetic mismatching value"}
+        with pytest.raises(StorageError, match="Committed records population differs"):
+            put_snapshot(engine, replace(business, records=[*business.records[:-1], changed_record]))
+        with pytest.raises(StorageError, match="Committed links population differs"):
+            put_snapshot(engine, replace(business, links=business.links[:-1]))
+        manifests = {**business.revision["manifests"], "findings": []}
+        with pytest.raises(StorageError, match="Committed manifest differs"):
+            put_snapshot(engine, replace(business, revision={**business.revision, "manifests": manifests}))
+        assert not writes
+        assert streamed == {"di_record", "di_link", "di_chunk"}
+    finally:
+        event.remove(engine, "before_cursor_execute", inspect_statement)
+
+
 def test_authorized_storage_route(database):
     from app.main import create_app
 
     _, settings, identities = database
     run, document = identities["business"]
     url = f"/intake/{run}/attachments/{document}/storage"
+    expected_chunks = len(admit_snapshot(settings, run, document, budget=64).chunks)
 
     async def check():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(settings)), base_url="http://test") as client:
@@ -92,7 +125,8 @@ def test_authorized_storage_route(database):
             second = await client.post(url, headers=headers, params={"budget": 64})
             assert first.status_code == second.status_code == 200
             assert first.json()["revision_id"] == second.json()["revision_id"]
-            assert second.json()["chunks"] == 9 and not second.json()["created"]
+            assert first.json()["chunks"] == second.json()["chunks"] == expected_chunks > 0
+            assert not second.json()["created"]
             unknown = await client.post(f"{url}/{'0'*64}/vector", headers=headers)
             assert unknown.status_code == 404
 
@@ -141,7 +175,10 @@ def test_failed_embedding_no_partial_vectors(database, business, monkeypatch):
     monkeypatch.setattr("app.indexing.vector_index.stream_index_windows", incomplete)
     with pytest.raises(IndexingError, match="embedding_population_mismatch"):
         index_revision(engine, settings, revision)
-    assert index_census(engine, revision) == {"eligible": 9, "fts": 9, "vectors": 0, "complete": False}
+    expected_chunks = len(snapshot.chunks)
+    assert index_census(engine, revision) == {
+        "eligible": expected_chunks, "fts": expected_chunks, "vectors": 0, "complete": False,
+    }
     with engine.connect() as db:
         assert db.execute(select(jobs.c.status).where(jobs.c.revision_id == revision,
                                                      jobs.c.stage == "vector")).scalar_one() == "failed"
@@ -162,7 +199,7 @@ def test_failed_embedding_no_partial_vectors(database, business, monkeypatch):
         db.execute(delete(embeddings).where(embeddings.c.revision_id == revision, embeddings.c.chunk_id == missing))
     repaired = index_revision(engine, settings, revision)
     assert repaired["complete"] and calls[1] == [missing]
-    assert index_census(engine, revision)["vectors"] == 9
+    assert index_census(engine, revision)["vectors"] == expected_chunks
     assert index_revision(engine, settings, revision) == repaired
     assert len(calls) == 2
 
@@ -176,7 +213,10 @@ def test_live_bge_fts_and_vector_readback(database, business):
     snapshot = admit_snapshot(settings, *identities["business"], budget=64, findings=[fresh])
     revision = put_snapshot(engine, snapshot)["revision_id"]
     result = index_revision(engine, settings, revision)
-    assert index_census(engine, revision) == {"eligible": 9, "fts": 9, "vectors": 9, "complete": True}
+    expected_chunks = len(snapshot.chunks)
+    assert index_census(engine, revision) == {
+        "eligible": expected_chunks, "fts": expected_chunks, "vectors": expected_chunks, "complete": True,
+    }
     assert index_revision(engine, settings, revision) == result
     anchor = next(row["id"] for row in business.chunks if "Revenue growth target" in row["body"])
     verified = index_probe(engine, revision, "Revenue growth target", anchor)
@@ -221,6 +261,8 @@ def test_multi_window_timeout_resume(database, business, monkeypatch):
     )
 
     revision = put_snapshot(engine, snapshot)["revision_id"]
+    expected_chunks = len(snapshot.chunks)
+    assert expected_chunks > 4
 
     monkeypatch.setattr(vector_index, "INDEX_WINDOW_SIZE", 4)
 
@@ -242,7 +284,7 @@ def test_multi_window_timeout_resume(database, business, monkeypatch):
 
     def interrupted(_, rows, commit):
         calls.append([row["id"] for row in rows])
-        assert len(rows) == 9
+        assert len(rows) == expected_chunks
         commit(rows[:4], response(rows[:4]))
         raise IndexingError("bge_m3_worker_timeout")
 
@@ -254,8 +296,8 @@ def test_multi_window_timeout_resume(database, business, monkeypatch):
         index_revision(engine, settings, revision)
 
     assert index_census(engine, revision) == {
-        "eligible": 9,
-        "fts": 9,
+        "eligible": expected_chunks,
+        "fts": expected_chunks,
         "vectors": 4,
         "complete": False,
     }
@@ -282,7 +324,7 @@ def test_multi_window_timeout_resume(database, business, monkeypatch):
     def resume(_, rows, commit):
         calls.append([row["id"] for row in rows])
 
-        assert len(rows) == 5
+        assert len(rows) == expected_chunks - len(preserved)
         assert not preserved.intersection(calls[-1])
 
         for start in range(0, len(rows), 4):
@@ -297,9 +339,9 @@ def test_multi_window_timeout_resume(database, business, monkeypatch):
 
     assert result["complete"]
     assert index_census(engine, revision) == {
-        "eligible": 9,
-        "fts": 9,
-        "vectors": 9,
+        "eligible": expected_chunks,
+        "fts": expected_chunks,
+        "vectors": expected_chunks,
         "complete": True,
     }
 

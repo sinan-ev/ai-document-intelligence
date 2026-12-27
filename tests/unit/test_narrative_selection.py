@@ -71,6 +71,19 @@ def test_narrative_selection_complete_passages_and_task_isolation():
     assert result == saved
 
 
+def test_independently_verified_footnote_takes_precedence_over_raw_ocr_duplicate():
+    result, tasks, catalog, edges = fixture()
+    note = deepcopy(catalog["unit:note"])
+    note["id"] = "unit:checked-note"
+    note["raw_text"] = "[14] Prior periods have been restated to correct the inputs."
+    note["payload"].update(id="checked-note", kind="footnote",
+                           attributes={"verification_state": "independently_verified"})
+    catalog[note["id"]] = note
+    enrich_narrative_evidence(result, tasks, catalog, edges)
+    assert result["results"][0]["narrative_context_ids"] == [note["id"]]
+    assert not result["results"][0].get("narrative_supplement_issues")
+
+
 def test_narrative_selection_does_not_choose_ambiguous_or_unsupported_passages():
     result, tasks, catalog, edges = fixture()
     second = deepcopy(catalog["unit:opinion"])
@@ -126,6 +139,70 @@ def test_final_page_contact_requires_census_and_two_overlapping_engines():
     assert "physical PDF page 2" in finding["answer"]
     assert find({k: v for k, v in catalog.items() if not k.endswith("Tesseract:1")}) is None
     assert find({k: v for k, v in catalog.items() if k != "page:1"}) is None
+    for key in ("raw:contact:Tesseract:1", "unit:contact:Tesseract:1"):
+        row = catalog.pop(key)
+        prefix, _, rest = key.partition(":contact:")
+        row["id"] = f"{prefix}:different-crop:{rest}"
+        row["payload"]["evidence"] = ["different-crop:Tesseract:1"]
+        catalog[row["id"]] = row
+    assert find(catalog) is None
+
+
+def test_final_page_address_line_can_be_verified_inside_conflicting_region():
+    from app.reconstruction.document import scoped_narrative_lines
+    from app.schemas.extracted_pdf import Attempt, ExtractedPage, ExtractionRegion, SourceElement
+
+    scope, grid = "page:contact:1", (0, 0, 200, 75)
+    slots = [
+        ("PaddleOCR", 1, "For correspondence: team@example.test", (10, 10, 190, 23)),
+        ("Tesseract", 1, "For", (11, 11, 25, 22)),
+        ("Tesseract", 2, "correspondence:", (29, 11, 95, 22)),
+        ("Tesseract", 3, "team@example.test", (100, 11, 186, 22)),
+        ("PaddleOCR", 2, "An unrelated claim", (10, 33, 144, 44)),
+        ("Tesseract", 4, "disagreement", (12, 34, 140, 43)),
+    ]
+    elements = [SourceElement(element_id=f"{scope}:{tool}:{index}", kind="text", raw_text=text,
+                              label="ocr_line" if tool=="PaddleOCR" else "ocr_word", bbox=box)
+                for tool, index, text, box in slots]
+    attempts = [Attempt(tool=tool, status="extracted", scope_id=scope, scope_bbox=grid,
+                        input_artifact_sha256="a" * 64) for tool in ("PaddleOCR", "Tesseract")]
+    region = ExtractionRegion(region_id="page:contact", bbox=grid, status="failed",
+                              reason="unknown_region_independent_conflict", attempts=attempts, elements=elements)
+    page = ExtractedPage(page_id="page", page_number=2, status="partial", regions=[region])
+    units = []
+    scoped_narrative_lines(page, grid, units, [], {}, [])
+    unit, = units
+    assert unit.text == slots[0][2] and unit.bbox == slots[0][3]
+    assert unit.evidence == [e.element_id for e in elements[:4]]
+    assert unit.attributes["scoped_ocr_line"] and region.status == "failed"
+
+    elements[3].raw_text = "office@example.test"
+    units.clear()
+    scoped_narrative_lines(page, grid, units, [], {}, [])
+    assert not units
+
+
+def test_scoped_audit_reviews_stay_near_the_key_audit_matters_section():
+    from app.reconstruction.document import scoped_narrative_lines
+    from app.schemas.extracted_pdf import Attempt, ExtractedPage, ExtractionRegion, SourceElement
+
+    scope, grid = "page:audit:1", (0, 0, 200, 100)
+    lines = [SourceElement(element_id=f"{scope}:PaddleOCR:{index}", label="ocr_line", kind="text",
+                           bbox=(8, y, 154, y+10), raw_text=text)
+             for index, (y, text) in enumerate([
+                 (25, "In our opinion, the financial statements:"), (40, "give a true and fair view.")], 1)]
+    attempts = [Attempt(tool=tool, status="extracted", scope_id=scope, scope_bbox=grid,
+                        input_artifact_sha256="a" * 64) for tool in ("PaddleOCR", "Tesseract")]
+    region = ExtractionRegion(region_id="page:audit", bbox=grid, status="failed", reason="ocr_conflict",
+                              elements=lines, attempts=attempts)
+    page = ExtractedPage(page_id="page", page_number=12, status="partial", regions=[region])
+    checks = []
+    scoped_narrative_lines(page, grid, [], checks, {}, [], {4})
+    assert not checks
+    scoped_narrative_lines(page, grid, [], checks, {}, [], {13})
+    assert [c["unit_id"] for c in checks] == [f"audit-line:{line.element_id}:source-4x" for line in lines]
+    assert [c["bbox"] for c in checks] == [line.bbox for line in lines]
+    assert all(c["source_scale"] == 4 and not c["alternate"] for c in checks)
 
 
 def test_narrative_selection_priority_is_task_local_and_preserves_all_roots():

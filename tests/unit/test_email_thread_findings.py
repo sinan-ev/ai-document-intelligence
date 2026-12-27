@@ -160,6 +160,45 @@ def test_thread_finding_is_partial_when_a_requested_fact_is_missing(thread):
     assert result["unresolved_thread_facts"] == ["missing_item"]
 
 
+def test_quoted_message_boundaries_preserve_senders_and_keep_questions_out_of_scope():
+    from app.generation.thread_evidence import thread_quotes
+
+    current = ("Use consolidated figures for the year ended 30 June 2027.\n"
+               "My earlier instruction to use local figures is withdrawn.\n"
+               "Q4. Calculate the difference using the prior year as denominator.")
+    earlier = ("----- Original Message -----\nFrom: Analyst <analyst@example.test>\n"
+               "Sent: 12 July 2027 08:00 IST\nSubject: Follow-up\n\nThe report is ready.\n"
+               "----- Original Message -----\nFrom: Lead <lead@example.test>\n"
+               "Sent: 11 July 2027 09:00 IST\nSubject: Initial request\n\nPlease use local figures.")
+    intake = SimpleNamespace(headers=[("From", "Lead <lead@example.test>"),
+                                      ("Date", "Tue, 13 Jul 2027 11:00:00 +0530")],
+                             email=SimpleNamespace(sha256=EMAIL_SHA), conversation_segments=[
+                                 dict(kind="current", text=current), dict(kind="quoted_history", text=earlier)])
+    oldest, follow_up, latest = email_units(intake)
+    assert oldest.attributes["quoted_from"] == "Lead <lead@example.test>"
+    assert follow_up.attributes["quoted_from"] == "Analyst <analyst@example.test>"
+    assert oldest.attributes["observed_dates"] == ["11 July 2027 09:00 IST"]
+    assert follow_up.attributes["observed_dates"] == ["12 July 2027 08:00 IST"]
+    assert latest.attributes["envelope_from"] == "Lead <lead@example.test>"
+    assert all("envelope_from" not in unit.attributes for unit in (oldest, follow_up))
+    rows = [dict(kind="unit", page=None, raw_text=unit.text, payload=unit.model_dump())
+            for unit in (oldest, latest)]
+    assert thread_quotes(rows[0], {"chronology"}) == {"chronology": ["Please use local figures."]}
+    assert thread_quotes(rows[1], {"reporting_scope"}) == {
+        "reporting_scope": ["Use consolidated figures for the year ended 30 June 2027."]}
+
+
+@pytest.mark.parametrize("quote", ["Approval was requested but no reconciliation was provided.",
+                                    "Approval was granted but no reconciliation was provided.",
+                                    "No signed approval is required and no reconciliation was provided."])
+def test_absence_of_other_documents_is_not_evidence_that_approval_is_outstanding(thread, quote):
+    current = {**thread["current"], "raw_text": f"{DEADLINE}\n{quote}"}
+    finding_data = finding("T1", ("deadline", "E1", DEADLINE), ("missing_item", "E1", quote))
+    result = verify(finding_data, task("What is the deadline, what is missing and is approval established?",
+                                      "verify_decision"), current)
+    assert result["approval"]["status"] == "abstained"
+
+
 def test_forged_or_superseded_thread_quotes_are_rejected(thread):
     current, earlier = thread["current"], thread["quoted_history"]
     question = task("What reporting scope applies and what was superseded?")

@@ -9,7 +9,7 @@ from app.core.performance import trace_attempt
 from app.extraction import service
 from app.extraction.checkpoints import BatchCheckpointStore
 from app.extraction.service import PersistentWorkerSession, adaptive_batch_size, run_extraction_worker, run_jobs
-from app.reconstruction.service import FinancialReviewCheckpoint
+from app.reconstruction.service import FinancialReviewCheckpoint, PreparedDocumentService
 
 
 def test_dispatch_round_trips_financial_review_checkpoint(tmp_path, monkeypatch):
@@ -44,6 +44,72 @@ def test_dispatch_round_trips_financial_review_checkpoint(tmp_path, monkeypatch)
     assert first["cell"][1][0]["raw_text"] == "(450)"
     monkeypatch.setattr(service, "run_extraction_worker", unexpected_dispatch)
     assert run_jobs(tmp_path, {"Tesseract": [job]}, digest, 30, **options) == first
+    moved = {**job, "bbox": (0, 0, 1, 2)}
+    assert not options["checkpoint"].load_completed("financial-review", {"Tesseract": [moved]},
+                                                    options["model_fps"])["Tesseract"]
+
+
+def test_reordered_review_crop_reuses_exact_legacy_checkpoint(tmp_path):
+    from app.schemas.extracted_pdf import Attempt
+
+    digest = "a" * 64
+    bbox = (0, 0, 1, 1)
+    legacy = FinancialReviewCheckpoint(tmp_path, digest)
+    current = FinancialReviewCheckpoint(tmp_path, digest, derived_crop_keys={"unit"})
+    job = {"key": "unit", "bbox": bbox,
+           "artifact": {"name": "p1-r3-crop.png", "sha256": digest, "source_to_image": (1, 0, 0, 1, 0, 0)}}
+    attempt = Attempt(tool="Tesseract", status="extracted", scope_id="unit", scope_bbox=bbox,
+                      input_artifact_sha256=digest, version="synthetic")
+    readings = [{"kind": "text", "raw_text": "(450)", "bbox": list(bbox)}]
+    legacy.save_batch("review", "Tesseract", [job], {"unit": (attempt, readings)}, "engine")
+    reordered = {**job, "artifact": {**job["artifact"], "name": "p1-r1-crop.png"}}
+    assert current.fingerprint("review", "Tesseract", job, "engine") == current.fingerprint(
+        "review", "Tesseract", reordered, "engine")
+    assert current.load_completed("review", {"Tesseract": [reordered]}, {"Tesseract": "engine"}) == {
+        "Tesseract": {"unit": (attempt, readings)},
+    }
+    for artifact in ({**reordered["artifact"], "sha256": "b" * 64},
+                     {**reordered["artifact"], "source_to_image": (1, 0, 0, 1, 1, 0)}):
+        assert not current.load_completed(
+            "review", {"Tesseract": [{**reordered, "artifact": artifact}]}, {"Tesseract": "engine"},
+        )["Tesseract"]
+    assert not current.load_completed("review", {"Tesseract": [reordered]}, {"Tesseract": "changed"})["Tesseract"]
+
+
+def test_financial_grid_prioritizes_missing_summary_label_review_with_its_value(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.schemas.prepared_document import Unit
+    import app.reconstruction.service as reconstruction_service
+
+    def check(kind, index, **extra):
+        return {"result": kind, "page": 1, "row_index": index, "unit_id": f"{kind}:{index}", **extra}
+
+    label_box = (0, 20, 100, 35)
+    source = Unit(id="source", kind="text", page=1, text="Total net assets", bbox=(10, 22, 72, 32),
+                  evidence=["page:region:scope:PaddleOCR:1"])
+    fragment = Unit(id="fragment", kind="text", page=1, text="assets", bbox=(52, 22, 72, 32),
+                    evidence=["page:region:scope:Tesseract:1"])
+    ordinary = check("financial_row_label_review", 1, bbox=(0, 6, 100, 16), candidate_label="Reserves")
+    total = check("financial_row_label_review", 2, bbox=label_box)
+    value = check("financial_numeric_review", 2, bbox=(101, 20, 130, 35))
+    result = SimpleNamespace(units=[source, fragment], checks=[
+        {"result": "financial_geometry_candidate", "page": 1}, ordinary, total, value])
+    analysis = SimpleNamespace(pages=[object()])
+    monkeypatch.setattr(reconstruction_service, "choose_artifact", lambda *a, **kw: SimpleNamespace(
+        model_dump=lambda **kwargs: {"name": "page.png"}))
+    prepared = PreparedDocumentService(None)
+    dispatched = []
+    monkeypatch.setattr(prepared, "_review_window", lambda result, analysis, directory, root, work, *args:
+                        dispatched.extend(job["key"] for job in work) or {})
+    prepared.recheck(result, analysis, tmp_path, tmp_path)
+    assert dispatched == [total["unit_id"], value["unit_id"], ordinary["unit_id"]]
+    assert "candidate_label" not in total
+
+    dispatched.clear()
+    result.units.append(source.model_copy(update={"id": "conflict", "text": "Total liabilities"}))
+    prepared.recheck(result, analysis, tmp_path, tmp_path)
+    assert dispatched == [ordinary["unit_id"], total["unit_id"], value["unit_id"]]
 
 
 def _prepare_synthetic_stage(tmp_path: Path, page_count: int = 15):

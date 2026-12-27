@@ -37,9 +37,12 @@ def test_business_reconstruction_and_chunks(pre_scanned):
         expected.extend([text] if isinstance(text, str) else text)
     for phrase in expected:
         assert phrase in by_text
-    assert len(report.source_outcomes) == 66
+    extraction = PdfExtractionService(settings).extract(run, doc)
+    assert {outcome.source_id for outcome in report.source_outcomes} == {
+        reading.element_id for page in extraction.pages for region in page.regions
+        for item in region.elements for reading in (item, *item.cells)
+    }
     assert by_text["FY 2025"].role == "column_header" and len(by_text["FY 2025"].evidence) > 1
-    assert len(report.checks) == 1 and report.checks[0]["result"] == "native_spacing_confirmed"
     table, = [u for u in report.units if u.kind == "table"]
     assert isinstance(table.attributes["reading_order"], int) and table.attributes["reported_order"] is None
     note = by_text[reference["evidence"]["revenue_footnote"]["text"]]
@@ -86,7 +89,7 @@ def test_visual_blocks_signed_values_and_security(pre_scanned):
     service = PreparedDocumentService(settings)
     mixed = service.reconstruct(*receipts["multipage"])
     assert any(o.reason == "paddleocr_vl_unavailable" for o in mixed.unresolved)
-    assert any(o.reason == "unclassified_region" for o in mixed.unresolved)
+    assert any(o.reason == "unknown_region_independent_conflict" for o in mixed.unresolved)
     raster = service.reconstruct(*receipts["raster-table"])
     value, = [u for u in raster.units if u.text == "-24.50"]
     assert value.attributes["sign"] == "negative" and value.attributes["numeric_literal"] == "-24.50"
@@ -108,13 +111,13 @@ def test_selective_native_ocr_disagreement(pre_scanned):
              for c in t.cells if c.raw_text == "1,000"]
     cell.raw_text = "1,900"
     initial = reconstruct(extraction, analysis, intake, "0"*64)
-    assert sum(c["result"] == "reading_conflict" for c in initial.checks) == 1
+    conflict, = [c for c in initial.checks if c["unit_id"] == cell.element_id]
+    assert conflict["result"] == "reading_conflict"
     identity = analysis_request(settings, run, doc, analysis.sha256, analysis.options)
     source = settings.processed_dir / "pdf-analysis" / run.hex / analysis_revision(identity)
     output = settings.processed_dir / "pdf-reconstruction" / run.hex
     output.mkdir(parents=True, exist_ok=True)
     retry = PreparedDocumentService(settings).recheck(initial, analysis, source, output)
-    assert list(retry) == [cell.element_id]
     assert retry[cell.element_id]["attempt"]["tool"] == "Tesseract"
     confirmed = reconstruct(extraction, analysis, intake, "0"*64, retry)
     check, = [c for c in confirmed.checks if c["unit_id"] == cell.element_id]

@@ -70,7 +70,8 @@ def test_caption_period_never_overrides_prior_or_comparative_columns():
 
 @pytest.mark.parametrize("edges, values", [((44, 85, 127), ("-72", "991", "3,120")),
                                            ((51, 104, 161), ("(46)", "84", "5,720"))])
-def test_merged_values_require_recurring_alignment_and_real_pixel_gutters(edges, values):
+@pytest.mark.parametrize("assigned", [0, 1, 2])
+def test_merged_values_require_recurring_alignment_and_real_pixel_gutters(edges, values, assigned):
     if importlib.util.find_spec("cv2") is None:
         pytest.skip("requires the extraction worker's OpenCV environment")
     import numpy as np
@@ -84,11 +85,12 @@ def test_merged_values_require_recurring_alignment_and_real_pixel_gutters(edges,
             for r in range(3) for c, edge in enumerate(edges)]
     for edge in edges:
         image[52:61, edge - 16:edge - 2] = 0
-    merged = cell(4, 2, " ".join(values), (edges[0] - 17, 49, edges[-1], 65))
+    merged = cell(4, assigned, " ".join(values), (edges[0] - 17, 49, edges[-1], 65))
 
     split = split_merged_numeric_boxes(image, [*rows, merged])[len(rows)]
     assert [(column, text) for column, text, _ in split] == list(enumerate(values))
     assert all(a[2][2] == b[2][0] for a, b in zip(split, split[1:]))
     assert not split_merged_numeric_boxes(image, [*rows[:6], merged])
+    assert not split_merged_numeric_boxes(image, [*rows, merged, cell(4, 1, "10", (70, 50, 85, 64))])
     image[52:61, edges[0] - 12:edges[0] + 18] = 0
     assert not split_merged_numeric_boxes(image, [*rows, merged])

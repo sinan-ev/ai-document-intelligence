@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from app.core.config import PROJECT_ROOT
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
 from app.core.performance import measured, record
+from app.extraction.checkpoints import validate_job_elements
 from app.extraction.service import (
     PdfExtractionService, choose_artifact, extraction_revision, read_extraction_receipt, run_jobs,
 )
@@ -20,16 +21,36 @@ from app.preprocessing.service import (
     MAX_DERIVED_RECEIPT_BYTES, PdfAnalysisService, analysis_request, analysis_revision,
     read_checked_manifest, read_result, stage_manifest,
 )
-from app.reconstruction.document import reconstruct
+from app.reconstruction.document import audit_definition_page_numbers, occupies, reconstruct, scoped_narrative_lines
+from app.schemas.extracted_pdf import Attempt
 from app.schemas.intake import IntakeManifest, Integrity
 from app.schemas.prepared_document import ChunkReceipt, Reconstruction
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, verified_artifact, write_artifact
 from scripts.fetch_bge_m3_tokenizer import REVISION
 
 VERIFICATION_LIMIT = 6
-RECONSTRUCTION_REVISION = 32
+RECONSTRUCTION_REVISION = 42
 FINANCIAL_REVIEW_LIMIT = 96
+AUDIT_SOURCE_REVIEW_LIMIT = 24
 CHUNKING_REVISION = 2
+
+
+def reconstruction_revision(extraction_hash, intake_bytes, *, version=None):
+    review_mode = "extended" if os.environ.get("DOCINTEL_EXTENDED_FINANCIAL_REVIEW") == "1" else "standard"
+    return sha256(
+        f"{version or RECONSTRUCTION_REVISION}:review-v2:{review_mode}:{extraction_hash}:{sha256(intake_bytes).hexdigest()}".encode()
+    ).hexdigest()
+
+
+def validate_reconstruction(result, extraction, intake, extraction_hash):
+    if (result.run_id, result.document_id, result.sha256, result.extraction_sha256, result.email_sha256) != (
+        extraction.run_id, extraction.document_id, extraction.sha256, extraction_hash, intake.email.sha256,
+    ):
+        raise StorageError("Reconstruction source mismatch")
+    expected = {item.element_id for page in extraction.pages for region in page.regions
+                for element in region.elements for item in (element, *element.cells)}
+    if {item.source_id for item in result.source_outcomes} != expected:
+        raise StorageError("Reconstruction omitted extracted evidence")
 
 
 def checked_model(folder, model, *, max_bytes=MAX_DERIVED_RECEIPT_BYTES):
@@ -278,15 +299,7 @@ class PreparedDocumentService:
         root = settings.processed_dir / "pdf-reconstruction" / run_id.hex
         check_path(root)
         root.mkdir(parents=True, exist_ok=True)
-        import os
-        review_mode = (
-            "extended"
-            if os.environ.get("DOCINTEL_EXTENDED_FINANCIAL_REVIEW") == "1"
-            else "standard"
-        )
-        revision = sha256(
-            f"{RECONSTRUCTION_REVISION}:review-v2:{review_mode}:{extraction_hash}:{sha256(intake_bytes).hexdigest()}".encode()
-        ).hexdigest()
+        revision = reconstruction_revision(extraction_hash, intake_bytes)
         published = root / revision
         with intake_lock(root / f"{revision}.lock"):
             check_path(published)
@@ -296,24 +309,73 @@ class PreparedDocumentService:
             if exists:
                 result = checked_model(published, Reconstruction, max_bytes=MAX_DERIVED_RECEIPT_BYTES)
             else:
-                result = reconstruct(extraction, analysis, intake, extraction_hash)
-                retries = self.recheck(result, analysis, analysis_dir, root)
-                if retries:
-                    result = reconstruct(extraction, analysis, intake, extraction_hash, retries)
-
-
-            if (result.run_id, result.document_id, result.sha256, result.extraction_sha256, result.email_sha256) != (
-                run_id, document_id, extraction.sha256, extraction_hash, intake.email.sha256,
-            ):
-                raise StorageError("Reconstruction source mismatch")
-            expected = {item.element_id for page in extraction.pages for region in page.regions
-                        for element in region.elements for item in (element, *element.cells)}
-            if {item.source_id for item in result.source_outcomes} != expected:
-                raise StorageError("Reconstruction omitted extracted evidence")
+                predecessor = root / reconstruction_revision(extraction_hash, intake_bytes, version=40)
+                check_path(predecessor)
+                if predecessor.is_dir():
+                    saved = checked_model(predecessor, Reconstruction)
+                    validate_reconstruction(saved, extraction, intake, extraction_hash)
+                    result = self.refresh_audit_reviews(saved, extraction, analysis, analysis_dir, root)
+                else:
+                    result = self.reconstruct_with_reviews(
+                        extraction, analysis, intake, extraction_hash, analysis_dir, root)
+            validate_reconstruction(result, extraction, intake, extraction_hash)
             if not exists:
                 publish(published, result)
             return result
 
+    def refresh_audit_reviews(self, saved, extraction, analysis, analysis_dir, root):
+        """Reconcile only audit lines from the compatible predecessor receipt."""
+        pending_pages = {check["page"] for check in saved.checks if check.get("result") == "audit_line_review"}
+        if not pending_pages:
+            return saved
+        definition_pages = audit_definition_page_numbers(extraction)
+        established = {unit.id for unit in saved.units}
+        other_checks = [check for check in saved.checks if check.get("result") != "audit_line_review"]
+
+        def assemble(retries):
+            additions = {}
+            checks, reviews = [], []
+            for page, source in zip(extraction.pages, analysis.pages, strict=True):
+                if page.page_number in pending_pages:
+                    units = additions.setdefault(page.page_number, [])
+                    scoped_narrative_lines(page, source.source_box, units, checks, retries, reviews,
+                                           definition_pages, established=established)
+            return saved.model_copy(update={
+                "units": [*saved.units, *(unit for units in additions.values() for unit in units)],
+                "checks": [*other_checks, *checks],
+                "reviewed_readings": [*saved.reviewed_readings, *reviews],
+            })
+
+        result = assemble({})
+        retries = {}
+        for _ in range(2):
+            pending = [check for check in result.checks if check.get("result") == "audit_line_review"
+                       and check["unit_id"] not in retries]
+            if not pending:
+                break
+            reviewed = self.recheck(result.model_copy(update={"checks": pending}), analysis, analysis_dir, root)
+            if not reviewed:
+                break
+            retries.update(reviewed)
+            result = assemble(retries)
+        return result
+
+    def reconstruct_with_reviews(self, extraction, analysis, intake, extraction_hash, analysis_dir, root):
+        result = reconstruct(extraction, analysis, intake, extraction_hash)
+        retries = self.recheck(result, analysis, analysis_dir, root)
+        if not retries:
+            return result
+        result = reconstruct(extraction, analysis, intake, extraction_hash, retries)
+        missing = [check for check in result.checks if check.get("result") == "audit_line_review"
+                   and check.get("alternate") and check["unit_id"] not in retries]
+        if missing:
+            additional = self.recheck(result.model_copy(update={"checks": missing}), analysis, analysis_dir, root)
+            if additional:
+                result = reconstruct(extraction, analysis, intake, extraction_hash, retries | additional)
+        return result
+
+    def dispatch_reviews(self, *args, **kwargs):
+        return run_jobs(*args, **kwargs)
 
     def high_resolution_reviews(self, result, analysis, stage, jobs):
         from app.storage.intake import open_clean_attachment_receipt
@@ -347,7 +409,7 @@ class PreparedDocumentService:
             check["unit_id"]: check
             for check in result.checks
             if check.get("unit_id")
-            and check.get("result") == "financial_monetary_review"
+            and check.get("result") in {"financial_monetary_review", "audit_line_review"}
         }
 
         requests = []
@@ -364,7 +426,7 @@ class PreparedDocumentService:
                 "page": check["page"],
                 "bbox": job["bbox"],
                 "name": f"p{check['page']}-r{index}-crop.png",
-                "scale": 4,
+                "scale": check.get("source_scale", 4),
             })
 
         if not requests:
@@ -498,7 +560,6 @@ with fitz.open(stream=source, filetype="pdf") as document:
         import os
         from collections import defaultdict
         from itertools import zip_longest
-        import re
 
         extended = os.environ.get(
             "DOCINTEL_EXTENDED_FINANCIAL_REVIEW"
@@ -514,6 +575,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
         review_types = {
             "reading_conflict",
             "empty_cell_review",
+            "audit_line_review",
             "financial_header_review",
             "financial_period_review",
             "financial_monetary_review",
@@ -527,10 +589,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
 
         total_rows = {(u.parent_table, u.row) for u in result.units if u.kind == "cell"
                       and u.role == "row_header" and "total" in u.text.casefold().split()}
-        summary_rows = {(c["page"], c.get("row_index")) for c in result.checks
-                        if c.get("result") == "financial_row_label_review" and re.search(
-                            r"\b(?:total|subtotal|aggregate|net|balance)\b",
-                            c.get("candidate_label") or c.get("raw_text") or "", re.I)}
+        summary_rows = financial_summary_rows(result, geometry_pages)
 
         def review_priority(check):
             kind = check["result"]
@@ -552,8 +611,12 @@ with fitz.open(stream=source, filetype="pdf") as document:
                           for check in group if check is not None]
 
         scheduled = set()
+        audit_jobs = 0
         for check in ordered_checks:
             if check["unit_id"] in scheduled:
+                continue
+            audit_source = check["result"] == "audit_line_review" and check.get("source_scale")
+            if audit_source and audit_jobs >= AUDIT_SOURCE_REVIEW_LIMIT:
                 continue
             if (not extended and check["result"] in row_reviews
                     and check.get("page") not in (rotated_table_pages | geometry_pages)):
@@ -575,6 +638,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
                     job["review_upscale"] = 2
                 work.append(job)
                 scheduled.add(job["key"])
+                audit_jobs += bool(audit_source)
         if not work:
             return {}
         # Preserve the standard prefix and existing limit for unrelated reviews.
@@ -582,7 +646,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
         if not extended:
             limit = FINANCIAL_REVIEW_LIMIT if geometry_pages or rotated_table_pages else VERIFICATION_LIMIT + 24
             financial_ids = {c["unit_id"] for c in ordered_checks
-                             if c["result"].startswith(("financial_", "rotated_"))}
+                             if c["result"].startswith(("financial_", "rotated_", "audit_"))}
             work = work[:limit] + [j for j in work[limit:] if j["key"] in financial_ids]
         record("selective_recheck_jobs", len(work))
         print("REVIEW_JOBS:", len(work), flush=True)
@@ -596,17 +660,18 @@ with fitz.open(stream=source, filetype="pdf") as document:
         with intake_lock(self.settings.processed_dir / "pdf-analysis/.worker.lock"):
             with TemporaryDirectory(prefix=".review-", dir=root) as temporary:
                 stage = Path(temporary)
-                for image in {job["artifact"]["name"]: job["artifact"] for job in work}.values():
+                audit_source_ids = {
+                    check["unit_id"] for check in ordered_checks
+                    if check["result"] == "audit_line_review" and check.get("source_scale")
+                }
+                images = {job["artifact"]["name"]: job["artifact"] for job in work
+                          if job["key"] not in audit_source_ids}
+                for image in images.values():
                     receipt = Integrity(sha256=image["sha256"], size_bytes=image["size_bytes"])
                     with verified_artifact(analysis_dir / image["name"], receipt) as handle:
                         if write_artifact(stage / image["name"], iter(lambda: handle.read(CHUNK_SIZE), b"")) != receipt:
                             raise SecurityError("Review image changed during staging")
-                checkpoint = FinancialReviewCheckpoint(
-                    root / "financial-review-checkpoints",
-                    result.sha256,
-                )
-
-                monetary_ids = {
+                crop_ids = audit_source_ids | {
                     check["unit_id"]
                     for check in ordered_checks
                     if check["result"] == "financial_monetary_review"
@@ -616,19 +681,45 @@ with fitz.open(stream=source, filetype="pdf") as document:
                     result,
                     analysis,
                     stage,
-                    [job for job in work if job["key"] in monetary_ids],
+                    [job for job in work if job["key"] in crop_ids],
                 )
 
                 replacements = {
                     job["key"]: job["artifact"] for job in highres
                 }
+                audit_crops = {key: artifact for key, artifact in replacements.items() if key in audit_source_ids}
+                if audit_crops:
+                    crop_root = (self.settings.processed_dir / "pdf-reconstruction" / result.run_id.hex
+                                 / "source-review-crops")
+                    check_path(crop_root)
+                    crop_root.mkdir(parents=True, exist_ok=True)
+                    for artifact in audit_crops.values():
+                        integrity = Integrity(sha256=artifact["sha256"], size_bytes=artifact["size_bytes"])
+                        target = crop_root / (integrity.sha256 + ".png")
+                        check_path(target)
+                        if not target.exists():
+                            with TemporaryDirectory(prefix=".crop-", dir=crop_root) as temporary_crop:
+                                draft = Path(temporary_crop) / target.name
+                                with verified_artifact(stage / artifact["name"], integrity) as source:
+                                    if write_artifact(draft, iter(lambda: source.read(CHUNK_SIZE), b"")) != integrity:
+                                        raise SecurityError("Source review crop changed during publication")
+                                draft.rename(target)
+                        with verified_artifact(target, integrity):
+                            pass
+                checkpoint = FinancialReviewCheckpoint(
+                    root / "financial-review-checkpoints",
+                    result.sha256,
+                    derived_crop_keys=replacements,
+                )
 
                 work = [
                     {**job, "artifact": replacements[job["key"]]} if job["key"] in replacements else job
-                    for job in work
+                    for job in work if job["key"] not in audit_source_ids or job["key"] in replacements
                 ]
+                if not work:
+                    return {}
 
-                done = run_jobs(
+                done = self.dispatch_reviews(
                     stage,
                     {"Tesseract": work},
                     result.sha256,
@@ -638,6 +729,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
                     settings=self.settings,
                 )
                 recovery_types = {
+                    "audit_line_review",
                     "financial_header_review",
                     "financial_row_label_review",
                     "financial_monetary_review",
@@ -665,7 +757,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
                         flush=True,
                     )
 
-                    paddle_done = run_jobs(
+                    paddle_done = self.dispatch_reviews(
                         stage,
                         {"PaddleOCR": recovery_work},
                         result.sha256,
@@ -676,6 +768,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
                         checkpoint=checkpoint,
                         phase="financial-paddle-review",
                         settings=self.settings,
+                        ocr_batch_size=self.settings.ocr_batch_size,
                     )
 
         reviews = {
@@ -698,6 +791,8 @@ with fitz.open(stream=source, filetype="pdf") as document:
                 "readings": readings,
                 "attempt": attempt.model_dump(mode="json"),
             }
+            if original_key in audit_crops:
+                reviews[original_key]["source_crop"] = audit_crops[original_key]
 
         return reviews
 
@@ -783,6 +878,33 @@ def chunk_in_worker(stage, reconstruction, reconstruction_hash, budget):
         raise ExtractionError("chunk_worker_invalid_result") from None
 
 
+def financial_summary_rows(result, geometry_pages):
+    """Prioritize review scopes with a summary label without admitting their readings."""
+    import re
+    from collections import defaultdict
+
+    summary = re.compile(r"\b(?:total|subtotal|aggregate|net|balance)\b", re.I)
+    page_text = defaultdict(list)
+    for unit in result.units:
+        if (unit.page in geometry_pages and unit.kind in {"text", "heading"} and unit.text.strip()
+                and any(":PaddleOCR:" in source for source in unit.evidence)):
+            page_text[unit.page].append(unit)
+
+    rows = set()
+    for check in result.checks:
+        if check.get("result") != "financial_row_label_review":
+            continue
+        label = check.get("candidate_label") or check.get("raw_text")
+        if not label and check.get("bbox") and check["page"] in geometry_pages:
+            candidates = {" ".join(unit.text.casefold().split()) for unit in page_text[check["page"]]
+                          if occupies(unit, check["bbox"])}
+            if len(candidates) == 1:
+                label = next(iter(candidates))
+        if label and summary.search(label):
+            rows.add((check["page"], check.get("row_index")))
+    return rows
+
+
 def financial_review_batches(jobs, batch_size=20):
     if not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("Invalid verification batch size")
@@ -817,7 +939,7 @@ def financial_review_fingerprint(job, pdf_sha256, engine_fingerprint):
 
 
 
-def save_financial_review_checkpoint(root, fingerprint, result):
+def save_financial_review_checkpoint(root, fingerprint, result, *, preserve_existing=False):
     import json
     import os
     import re
@@ -862,7 +984,16 @@ def save_financial_review_checkpoint(root, fingerprint, result):
         handle.flush()
         os.fsync(handle.fileno())
 
-    os.replace(temporary, target)
+    if not preserve_existing:
+        os.replace(temporary, target)
+        return True
+    try:
+        os.link(temporary, target)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        temporary.unlink()
 
 
 def load_financial_review_checkpoint(root, fingerprint):
@@ -903,11 +1034,19 @@ def load_financial_review_checkpoint(root, fingerprint):
 
 
 class FinancialReviewCheckpoint:
-    def __init__(self, root, pdf_sha256):
+    def __init__(self, root, pdf_sha256, *, derived_crop_keys=()):
         self.root = Path(root)
         self.pdf_sha256 = pdf_sha256
+        self.derived_crop_keys = frozenset(derived_crop_keys)
 
     def fingerprint(self, phase, tool, job, model_fp):
+        if job["key"].removesuffix(":paddle") in self.derived_crop_keys:
+            # The staging filename depends on batch position. Retain the exact
+            # image digest, transform, scope and model in the checkpoint key.
+            job = {**job, "artifact": {key: value for key, value in job["artifact"].items() if key != "name"}}
+        return self._fingerprint(phase, tool, job, model_fp)
+
+    def _fingerprint(self, phase, tool, job, model_fp):
         return financial_review_fingerprint(
             {"phase": phase, "tool": tool, "job": job},
             self.pdf_sha256,
@@ -915,11 +1054,6 @@ class FinancialReviewCheckpoint:
         )
 
     def load_completed(self, phase, pending, model_fps):
-        from app.extraction.service import run_jobs
-
-        attempt_type = run_jobs.__globals__["Attempt"]
-        validate = run_jobs.__globals__["validate_job_elements"]
-
         recovered = {}
 
         for tool, jobs in pending.items():
@@ -933,11 +1067,21 @@ class FinancialReviewCheckpoint:
                 saved = load_financial_review_checkpoint(
                     self.root, fingerprint
                 )
+                if saved is None and job["key"].removesuffix(":paddle") in self.derived_crop_keys:
+                    name = job["artifact"]["name"]
+                    page, _, _ = name.partition("-r")
+                    for index in range(1, FINANCIAL_REVIEW_LIMIT + 1):
+                        legacy = {**job, "artifact": {**job["artifact"], "name": f"{page}-r{index}-crop.png"}}
+                        saved = load_financial_review_checkpoint(
+                            self.root, self._fingerprint(phase, tool, legacy, model_fps[tool]),
+                        )
+                        if saved is not None:
+                            break
 
                 if saved is None:
                     continue
 
-                attempt = attempt_type.model_validate(
+                attempt = Attempt.model_validate(
                     saved["attempt"]
                 )
 
@@ -958,7 +1102,7 @@ class FinancialReviewCheckpoint:
                         "Financial checkpoint provenance mismatch"
                     )
 
-                validate(tool, attempt.status, readings)
+                validate_job_elements(tool, attempt.status, readings)
 
                 completed[job["key"]] = attempt, readings
 

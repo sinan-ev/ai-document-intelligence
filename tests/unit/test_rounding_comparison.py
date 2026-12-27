@@ -26,6 +26,69 @@ def test_rounding_comparison_rejects_unexplained_discrepancy():
         verified_rounding(Decimal("12.3"), Decimal("12267"), "millions", "billions")
 
 
+@pytest.mark.parametrize("change", [None, "conflicting_value", "split_digits", "different_scope", "different_artifact"])
+def test_comparative_figure_rechecks_same_crop_word_fragments(change):
+    from app.reconstruction.document import comparative_chart_facts
+    from app.schemas.extracted_pdf import Attempt, ExtractionRegion, SourceElement
+    from app.schemas.prepared_document import Outcome, Unit
+
+    crop = (0, 0, 200, 100)
+    scope = "page:region:1"
+    def reading(engine, index, text, box):
+        label = "ocr_line" if engine == "PaddleOCR" else "ocr_word"
+        return SourceElement(element_id=f"{scope}:{engine}:{index}", kind="text", label=label,
+                             raw_text=text, bbox=box)
+
+    caption = "Figure 8: Example Group Assets as at 31 March 2026 (\u00a3bn)"
+    lines = [reading("PaddleOCR", index, text, box) for index, (text, box) in enumerate([
+        (caption, (0, 0, 180, 10)), ("2025-26", (70, 30, 110, 40)),
+        ("\u00a312.3bn", (65, 42, 115, 52)), ("(2024-25\u00a313.4bn)", (63, 55, 118, 65)),
+    ], 1)]
+    words = [reading("Tesseract", index, text, box) for index, (text, box) in enumerate([
+        (caption, (0, 1, 178, 9)), ("2025-26", (71, 31, 109, 39)),
+        ("\u00a312.3bn", (66, 43, 114, 51)), ("(2024-25", (64, 56, 87, 64)),
+        ("\u00a313.4bn)", (89, 56, 117, 64)),
+    ], 1)]
+    attempts = [Attempt(tool=engine, status="extracted", scope_id=scope, scope_bbox=crop,
+                        input_artifact_sha256="a" * 64) for engine in ("PaddleOCR", "Tesseract")]
+    if change == "conflicting_value":
+        words[-1].raw_text = "\u00a313.9bn)"
+    if change == "split_digits":
+        words[-1].raw_text = "\u00a313."
+        words[-1].bbox = (89, 56, 102, 64)
+        words.append(reading("Tesseract", 6, "4bn)", (104, 56, 117, 64)))
+    if change == "different_scope":
+        words[-1].element_id = "page:other:1:Tesseract:5"
+    if change == "different_artifact":
+        attempts[-1].input_artifact_sha256 = "b" * 64
+    region = ExtractionRegion(region_id="page:region", bbox=crop, status="failed", reason="ocr_conflict",
+                              elements=lines + words, attempts=attempts)
+    heading = Unit(id="caption", kind="text", page=4, bbox=lines[0].bbox, text=caption,
+                   evidence=[lines[0].element_id])
+    units = [heading]
+    outcomes = {lines[0].element_id: Outcome(source_id=lines[0].element_id, unit_id=heading.id, reason="retained")}
+    comparative_chart_facts(region.elements, units, 4, outcomes, [region])
+    facts = [unit for unit in units if unit.attributes.get("comparative_figure_pair")]
+    if change:
+        assert not facts
+        return
+    assert len(facts) == 2
+    old = next(fact for fact in facts if fact.attributes["source_literal_with_period"])
+    sources = {("r", "unit:" + unit.id): {"kind": "unit", "raw_text": unit.text, "page": 4,
+                                          "payload": unit.model_dump()} for unit in units}
+    sources.update({("r", "raw:" + element.element_id): {"kind": "raw_reading", "raw_text": element.raw_text,
+                                                       "page": 4, "payload": element.model_dump()}
+                    for element in region.elements})
+    key = ("r", "fact:old")
+    sources[key] = {"kind": "reported_fact", "page": 4, "numeric_value": "13.4", "raw_text": old.text,
+                    "payload": old.model_dump()}
+    assert verified_literal(key, sources, set(), visual=True)[0] == Decimal("13.4")
+    words[-1].bbox = (120, 56, 145, 64)
+    sources["r", "raw:" + words[-1].element_id]["payload"] = words[-1].model_dump()
+    with pytest.raises(VerificationError, match="independent_readings_unverified"):
+        verified_literal(key, sources, set(), visual=True)
+
+
 def fixture():
     rev = "fixture"
     task = {

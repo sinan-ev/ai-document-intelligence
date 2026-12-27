@@ -43,7 +43,9 @@ from app.schemas.pdf_analysis import REGION_PADDING, AnalysisOptions, PdfAnalysi
 from app.storage.intake import CHUNK_SIZE, check_path, intake_lock, open_clean_attachment_receipt, verified_artifact, write_artifact
 
 MODELS = PROJECT_ROOT / ".cache/phase2ca"
-EXTRACTION_REVISION = 17
+EXTRACTION_REVISION = 18
+# Revision 17 preserved the raw probe readings used by revision 18.
+REVALIDATABLE_EXTRACTION_REVISION = 17
 ENGINE_LOCATIONS = {
     "PyMuPDF": ("paddle", MODELS),
     "PaddleOCR": ("paddle", MODELS / "paddlex/official_models"),
@@ -57,6 +59,7 @@ VISUAL_UNAVAILABLE = {"visual_platform_unsupported", "visual_asset_missing", "vi
                       "visual_asset_integrity_mismatch", "local_engine_or_model_unavailable"}
 VISUAL_DEFERRED = {"visual_insufficient_available_ram", "visual_worker_memory_limit"}
 UNKNOWN_REGION_PROBE_LIMIT = 24
+SIDEWAYS_TABLE_RETRY_LIMIT = 12
 MAX_EXTRACTION_RECEIPT_BYTES = MAX_DERIVED_RECEIPT_BYTES
 WORKER_DIAGNOSTIC_BYTES = 8192
 _ACTIVE_WORKER_SESSION: ContextVar["PersistentWorkerSession | None"] = ContextVar(
@@ -65,8 +68,8 @@ _ACTIVE_WORKER_SESSION: ContextVar["PersistentWorkerSession | None"] = ContextVa
 _WORKER_SETTINGS: ContextVar[Settings | None] = ContextVar("extraction_worker_settings", default=None)
 
 
-def extraction_revision(settings, analysis_hash):
-    version = f"{EXTRACTION_REVISION}-visual-2" if settings.paddle_vl_enabled else str(EXTRACTION_REVISION)
+def extraction_revision(settings, analysis_hash, *, version=EXTRACTION_REVISION):
+    version = f"{version}-visual-2" if settings.paddle_vl_enabled else str(version)
     return sha256(f"{version}:{analysis_hash}".encode()).hexdigest()
 
 
@@ -750,42 +753,99 @@ def classify_unknown_region(page, region, *, probe_count):
 
 def unknown_probe_agreement(elements):
     """Mark independently agreeing OCR lines; return false on gaps or conflict."""
-    readings = [element for element in elements if element.label == "ocr_line" and element.raw_text
-                and element.bbox and area(element.bbox) > 0]
-    paddle = [item for item in readings if ":PaddleOCR:" in item.element_id]
-    tess = [item for item in readings if ":Tesseract:" in item.element_id]
+    paddle = [item for item in elements if item.label == "ocr_line" and ":PaddleOCR:" in item.element_id]
+    tess = [item for item in elements if item.label in {"ocr_word", "ocr_line"} and ":Tesseract:" in item.element_id]
     if not paddle or not tess:
+        return False
+    if any(not item.raw_text or not item.raw_text.strip() or not area(item.bbox) for item in (*paddle, *tess)):
         return False
 
     def norm(value):
         return " ".join(value.casefold().split())
 
+    def ordered_pair(left, right):
+        if left.bbox[2] <= right.bbox[0] + 1:
+            return True
+        if left.label != "ocr_word" or right.label != "ocr_word":
+            return False
+        # Tesseract word bounds can overlap at glyph edges. Require its own line
+        # and emission order to corroborate two spatially distinct word centers.
+        line_key = tuple(left.attributes.get(key) for key in ("block", "paragraph", "line"))
+        if (not all(isinstance(value, int) and value > 0 for value in line_key)
+                or line_key != tuple(right.attributes.get(key) for key in ("block", "paragraph", "line"))):
+            return False
+        left_index = left.element_id.rsplit(":", 1)[1]
+        right_index = right.element_id.rsplit(":", 1)[1]
+        return (left_index.isdecimal() and right_index.isdecimal() and int(left_index) + 1 == int(right_index)
+                and (left.bbox[0] + left.bbox[2]) / 2 < right.bbox[0]
+                and left.bbox[2] < (right.bbox[0] + right.bbox[2]) / 2)
+
     def complete_agreement(lines, fragments):
+        by_scope = defaultdict(list)
+        for item in fragments:
+            by_scope[item.element_id.rsplit(":", 2)[0]].append(item)
         matched = set()
         agreement = []
         for line in lines:
-            candidates = [item for item in fragments if area(intersection(line.bbox, item.bbox))
+            candidates = [item for item in by_scope[line.element_id.rsplit(":", 2)[0]]
+                          if area(intersection(line.bbox, item.bbox))
                           >= .65 * area(item.bbox)
                           and line.bbox[1] <= (item.bbox[1] + item.bbox[3]) / 2 <= line.bbox[3]]
             candidates.sort(key=lambda item: item.bbox[0])
             if (not candidates or norm(" ".join(item.raw_text for item in candidates)) != norm(line.raw_text)
                     or any(item.element_id in matched for item in candidates)
-                    or any(a.bbox[2] > b.bbox[0] + 1 for a, b in zip(candidates, candidates[1:]))):
+                    or not all(ordered_pair(a, b) for a, b in zip(candidates, candidates[1:]))):
                 return []
             matched.update(item.element_id for item in candidates)
             agreement.append((line, candidates))
         return agreement if len(matched) == len(fragments) else []
 
-    agreement = complete_agreement(paddle, tess) or complete_agreement(tess, paddle)
+    agreement = complete_agreement(paddle, tess)
+    if not agreement and all(item.label == "ocr_line" for item in tess):
+        agreement = complete_agreement(tess, paddle)
     if not agreement:
         return False
     for first, candidates in agreement:
         first.attributes["independent_ocr_match"] = candidates[0].element_id
         first.attributes["independent_ocr_readings"] = [item.element_id for item in candidates]
+        first.attributes["verification_state"] = "independently_verified"
         for item in candidates:
             item.attributes["independent_ocr_match"] = first.element_id
+            item.attributes["verification_state"] = "independently_verified"
             item.supporting = True
     return True
+
+
+def finish_unknown_probe(record):
+    attempts = defaultdict(dict)
+    for attempt in record.attempts:
+        attempts[attempt.scope_id][attempt.tool] = attempt
+    for pair in attempts.values():
+        paddle, tess = pair.get("PaddleOCR"), pair.get("Tesseract")
+        if (not paddle or not tess or not paddle.scope_id or not paddle.scope_bbox
+                or paddle.scope_bbox != tess.scope_bbox
+                or paddle.status != tess.status or paddle.status not in {"extracted", "blank"}
+                or paddle.error or tess.error or not paddle.input_artifact_sha256
+                or paddle.input_artifact_sha256 != tess.input_artifact_sha256):
+            break
+    else:
+        # Blank scopes need no text match. Every extracted scope needs readings from both tools.
+        observed = defaultdict(set)
+        for item in record.elements:
+            if item.label in {"ocr_line", "ocr_word"}:
+                scope, _, tool = item.element_id.rpartition(":")[0].rpartition(":")
+                observed[scope].add(tool)
+        expected = {scope: {"PaddleOCR", "Tesseract"} for scope, pair in attempts.items()
+                    if pair["PaddleOCR"].status == "extracted"}
+        if expected and observed == expected and unknown_probe_agreement(record.elements):
+            record.status, record.reason = "extracted", "verified_unknown_region_ocr_agreement"
+            return
+    record.status = "failed"
+    record.reason = next((attempt.error for attempt in record.attempts
+                          if attempt.tool in {"PaddleOCR", "Tesseract"} and attempt.error),
+                         "unknown_region_independent_conflict")
+    if "independent_ocr_conflict_or_incomplete" not in record.uncertainty:
+        record.uncertainty.append("independent_ocr_conflict_or_incomplete")
 
 
 def plan_jobs(analysis, *, enable_visual=False, region_crops=True):
@@ -1053,11 +1113,22 @@ def _table_direction(table):
 
 def opposite_table_jobs(records, jobs):
     pending = {}
+    missing = {}
     for tool in ("PP-StructureV3", "Docling"):
         for job in jobs.get(tool, []):
             region = job["region"]
-            tables = [e for e in records[region].elements if e.kind == "table" and not e.supporting]
-            if len(tables) != 1 or region in pending or not job.get("table_bbox"):
+            record = records[region]
+            tables = [e for e in record.elements if e.kind == "table" and not e.supporting]
+            if region in pending or not job.get("table_bbox"):
+                continue
+            if not tables:
+                angle = job.get("orientation_correction_degrees")
+                if angle in (-90, 90) and record.attempts:
+                    missing.setdefault(region, dict(job, key=job["key"] + ":opposite:rotate:alternate",
+                                                   artifact=job.get("parent_artifact") or job["artifact"],
+                                                   full_page=None, orientation_correction_degrees=-angle))
+                continue
+            if len(tables) != 1:
                 continue
             table = tables[0]
             angle = table.attributes.get("orientation_correction_degrees")
@@ -1068,6 +1139,7 @@ def opposite_table_jobs(records, jobs):
             pending[region] = dict(job, key=job["key"] + ":opposite:rotate:alternate",
                                    artifact=job.get("parent_artifact") or job["artifact"],
                                    full_page=None, orientation_correction_degrees=-angle)
+    pending.update(list(missing.items())[:SIDEWAYS_TABLE_RETRY_LIMIT])
     return {"Docling": list(pending.values())} if pending else {}
 
 
@@ -1083,6 +1155,9 @@ def reconcile_opposite(report, records, pending):
                 and area(previous[0].bbox)>0
                 and area(intersection(previous[0].bbox,tables[0].bbox)) >= .8*area(previous[0].bbox)):
             previous[0].supporting=True
+        elif (not previous and len(tables) == 1 and _table_direction(tables[0]) == 1
+              and cardinal_table_correction(tables[0]) == job["orientation_correction_degrees"]):
+            region.status, region.reason = "extracted", "rotated_table_recovered"
         else:
             for e in added:
                 e.supporting=True
@@ -1116,6 +1191,91 @@ def rotated_table_alternates(records, pending):
             for job in pending.get("PP-StructureV3", [])
             if not any(e.kind == "table" and not e.supporting for e in records[job["region"]].elements)]
     return {"Docling": jobs} if jobs else {}
+
+
+def sideways_probe_table_jobs(analysis, pages):
+    """Bound a table retry to unknown regions with a strong sideways OCR pattern."""
+    jobs = []
+    for page in analysis.pages:
+        artifact = choose_artifact(page, table=True)
+        if not artifact:
+            continue
+        for region in pages[page.page_id].values():
+            if region.reason != "unknown_region_classification_probe" or len(region.attempts) != 2:
+                continue
+            first, second = region.attempts
+            if (first.tool != "PaddleOCR" or second.tool != "Tesseract"
+                    or first.status != second.status or first.status != "extracted"
+                    or first.error or second.error or not first.scope_id or first.scope_id != second.scope_id
+                    or first.scope_bbox != region.bbox or second.scope_bbox != region.bbox
+                    or not first.input_artifact_sha256 or first.input_artifact_sha256 != second.input_artifact_sha256):
+                continue
+            lines = [e for e in region.elements if e.label == "ocr_line" and e.bbox
+                     and e.element_id.startswith(first.scope_id + ":PaddleOCR:")
+                     and len((e.raw_text or "").strip()) >= 4]
+            vertical = [e for e in lines if e.bbox[3]-e.bbox[1] > 1.35*(e.bbox[2]-e.bbox[0])]
+            if len(vertical) < max(8, .8 * len(lines)) or sum(
+                    sum(c.isdigit() for c in e.raw_text) >= 3 for e in vertical) < 6:
+                continue
+            jobs.append(dict(key=region.region_id + ":quarter-turn:rotate:alternate", region=region.region_id,
+                             page_number=page.page_number, bbox=region.bbox, table_bbox=region.bbox,
+                             artifact=artifact.model_dump(mode="json"), orientation_correction_degrees=-90))
+            if len(jobs) == SIDEWAYS_TABLE_RETRY_LIMIT:
+                return jobs
+    return jobs
+
+
+def reconcile_sideways_probe_tables(report, records, jobs):
+    retry = []
+    for job in jobs:
+        region = records[job["region"]]
+        start = len(region.elements)
+        materialize(report, records, {"Docling": [job]}, fallback=True)
+        added = region.elements[start:]
+        tables = [e for e in added if e.kind == "table" and not e.supporting]
+        angle = job["orientation_correction_degrees"]
+        if (len(tables) == 1 and cardinal_table_correction(tables[0]) == angle
+                and _table_direction(tables[0]) == 1):
+            region.status, region.reason = "extracted", "rotated_table_recovered"
+        else:
+            for element in added:
+                element.supporting = True
+            if angle == -90:
+                retry.append(dict(job, key=job["key"] + ":opposite:rotate:alternate",
+                                  orientation_correction_degrees=90))
+    return retry
+
+
+def run_sideways_probe_tables(analysis, pages, stage, timeout, **worker_options):
+    jobs = sideways_probe_table_jobs(analysis, pages)
+    records = {job["region"]: pages[analysis.pages[job["page_number"] - 1].page_id][job["region"]] for job in jobs}
+    for phase in ("quarter-turn-table", "quarter-turn-opposite"):
+        if not jobs:
+            break
+        readings = run_jobs(stage, {"Docling": jobs}, analysis.sha256, timeout, phase=phase, **worker_options)
+        jobs = reconcile_sideways_probe_tables(readings, records, jobs)
+
+
+def revalidate_probe_pages(previous, analysis, stage, timeout, **worker_options):
+    """Reapply the current probe gates to compatible raw readings without repeating OCR."""
+    pages = {page.page_id: {region.region_id: region for region in page.regions} for page in previous.pages}
+    candidates = []
+    for page in previous.pages:
+        for region in page.regions:
+            if region.status == "failed" and region.reason == "unknown_region_independent_conflict":
+                region.reason = "unknown_region_classification_probe"
+                region.uncertainty = [issue for issue in region.uncertainty
+                                      if issue != "independent_ocr_conflict_or_incomplete"]
+                candidates.append(region)
+    run_sideways_probe_tables(analysis, pages, stage, timeout, **worker_options)
+    for region in candidates:
+        if region.reason == "unknown_region_classification_probe":
+            finish_unknown_probe(region)
+    for page in previous.pages:
+        if page.status == "partial" and all(region.status not in {"failed", "blocked"} for region in page.regions):
+            page.status = "extracted"
+    record("revalidated_extraction_probes", len(candidates))
+    return previous.pages
 
 
 def materialize(report, records, pending, *, fallback=False):
@@ -1370,6 +1530,10 @@ def finish_pages(analysis, pages):
                             and area(element.bbox) for element in native.elements)):
                 native.status, native.reason = "preserved", "native_readings_assigned_to_regions"
         for record in entries:
+            unknown_probe = record.reason == "unknown_region_classification_probe"
+            reconcile_probe = unknown_probe and any(attempt.status == "extracted" for attempt in record.attempts)
+            if reconcile_probe:
+                finish_unknown_probe(record)
             observations = [e for e in record.elements if e.kind in {"text", "table"}]
             for element in observations:
                 if element.kind != "text" or not element.raw_text or not area(element.bbox):
@@ -1389,8 +1553,11 @@ def finish_pages(analysis, pages):
                     element.attributes["table_crop_evidence"] = True
                 elif not element.supporting:
                     readings_by_text[text].append(element)
+            if reconcile_probe:
+                continue
             if record.attempts:
-                by_scope = {attempt.scope_id: attempt for attempt in record.attempts}
+                by_scope = {(attempt.scope_id, attempt.tool if unknown_probe else None): attempt
+                            for attempt in record.attempts}
                 unsuccessful = [a for a in by_scope.values() if a.status not in {"extracted", "blank"}]
                 if (unsuccessful and all(a.tool in {"PP-StructureV3", "Docling"} for a in unsuccessful)
                         and any(e.kind == "table" and not e.supporting and ":rotate:" in e.element_id
@@ -1422,16 +1589,6 @@ def finish_pages(analysis, pages):
                 record.status, record.reason = "blocked", "visual_candidate_needs_grounded_relationships"
             if record.visual_outcome in {"unavailable", "deferred"}:
                 record.status = "blocked"
-            if (record.reason == "unknown_region_classification_probe"
-                    and any(attempt.tool == "Tesseract" for attempt in record.attempts)):
-                if unknown_probe_agreement(record.elements):
-                    record.status, record.reason = "extracted", "verified_unknown_region_ocr_agreement"
-                    for element in record.elements:
-                        if element.label == "ocr_line" and element.attributes.get("independent_ocr_match"):
-                            element.attributes["verification_state"] = "independently_verified"
-                else:
-                    record.status, record.reason = "failed", "unknown_region_independent_conflict"
-                    record.uncertainty.append("independent_ocr_conflict_or_incomplete")
         status = (
             "failed" if page.status != "analyzed" else "blank" if page.content == "blank" else
             "partial" if any(e.status in {"failed", "blocked"} for e in entries) else "extracted"
@@ -1520,9 +1677,68 @@ def verify_extraction_completeness(analysis, completed):
             raise StorageError("Page status differs from region outcomes")
 
 
+def select_checkpoint_execution_settings(
+    settings, root, revision, identity,
+):
+    """Select a compatible CPU recovery context without changing global settings."""
+    if settings.compute_device != "cuda":
+        return settings
+
+    meta_dir = root / f"ckpt-{revision[:16]}" / "meta"
+
+    if not meta_dir.is_dir():
+        return settings
+
+    try:
+        meta = json.loads(read_checked_manifest(meta_dir))
+    except (StorageError, OSError, ValueError):
+        return settings
+
+    cpu_settings = settings.model_copy(
+        update={"compute_device": "cpu"}
+    )
+
+    cpu_fp = extraction_config_fingerprint(
+        cpu_settings,
+        identity["run_id"],
+        identity["document_id"],
+        identity["pdf_sha256"],
+        identity["analysis_sha256"],
+        identity["revision"],
+        EXTRACTION_REVISION,
+    )
+
+    expected = {
+        "format": CHECKPOINT_FORMAT,
+        "config_fingerprint": cpu_fp,
+        "identity": identity,
+    }
+
+    if meta == expected:
+        return cpu_settings
+
+    return settings
+
+
 class PdfExtractionService:
     def __init__(self, settings: Settings):
         self.settings = settings
+
+    @staticmethod
+    def read_published(directory, analysis, analysis_hash):
+        with extraction_finalization_boundary("published_receipt_read", analysis.run_id):
+            stored = read_extraction_receipt(directory)
+        try:
+            with extraction_finalization_boundary("published_receipt_schema_validation", analysis.run_id):
+                result = ExtractedPdf.model_validate_json(stored)
+        except ValidationError:
+            raise StorageError("Invalid stored extraction receipt") from None
+        if (result.run_id, result.document_id, result.sha256, result.analysis_sha256) != (
+            analysis.run_id, analysis.document_id, analysis.sha256, analysis_hash,
+        ):
+            raise StorageError("Extraction provenance differs from its parent")
+        verify_extraction_completeness(analysis, result.pages)
+        return result
 
     def resumable_jobs(self, run_id, document_id, source_hash):
         """Count verified primary/native jobs without starting or modifying recovery."""
@@ -1541,6 +1757,9 @@ class PdfExtractionService:
         revision = extraction_revision(settings, analysis_hash)
         identity = dict(run_id=str(run_id), document_id=str(document_id), pdf_sha256=source_hash,
                         analysis_sha256=analysis_hash, revision=revision)
+        settings = select_checkpoint_execution_settings(
+            settings, root, revision, identity,
+        )
         config_fp = extraction_config_fingerprint(
             settings, run_id, document_id, source_hash, analysis_hash, revision, EXTRACTION_REVISION,
         )
@@ -1597,19 +1816,7 @@ class PdfExtractionService:
                 check_path(published)
                 if published.exists():
                     record("checkpoint_hits")
-                    try:
-                        with extraction_finalization_boundary("published_receipt_read", run_id):
-                            stored = read_extraction_receipt(published)
-                        with extraction_finalization_boundary("published_receipt_schema_validation", run_id):
-                            result = ExtractedPdf.model_validate_json(stored)
-                    except ValidationError:
-                        raise StorageError("Invalid stored extraction receipt") from None
-                    if (result.run_id, result.document_id, result.sha256, result.analysis_sha256) != (
-                        run_id, document_id, analysis.sha256, analysis_hash,
-                    ):
-                        raise StorageError("Extraction provenance differs from its parent")
-                    verify_extraction_completeness(analysis, result.pages)
-                    return result
+                    return self.read_published(published, analysis, analysis_hash)
                 # Optional recovery safeguard.
                 import os
                 if os.environ.get("DOCINTEL_PAUSE_NEW_EXTRACTION") == "1":
@@ -1617,6 +1824,16 @@ class PdfExtractionService:
                         "New extraction paused during controlled recovery"
                     )
                 with intake_lock(settings.processed_dir / "pdf-analysis/.worker.lock"):
+                    recovery_identity = {
+                        "run_id": str(run_id),
+                        "document_id": str(document_id),
+                        "pdf_sha256": analysis.sha256,
+                        "analysis_sha256": analysis_hash,
+                        "revision": revision,
+                    }
+                    settings = select_checkpoint_execution_settings(
+                        settings, root, revision, recovery_identity,
+                    )
                     model_fps = {}
                     model_fp_components = {}
                     config_fp = extraction_config_fingerprint(
@@ -1640,6 +1857,21 @@ class PdfExtractionService:
                     checkpoint.prepare()
                     with TemporaryDirectory(prefix=".pending-", dir=root) as pending_dir:
                         stage = Path(pending_dir)
+                        staging = {"analysis_dir": analysis_dir, "image_byte_limit": analysis.options.max_artifact_bytes,
+                                   "ocr_batch_size": settings.ocr_batch_size, "settings": settings,
+                                   "model_fp_components": model_fp_components}
+                        compatible = root / extraction_revision(
+                            settings, analysis_hash, version=REVALIDATABLE_EXTRACTION_REVISION,
+                        )
+                        check_path(compatible)
+                        if compatible.exists():
+                            previous = self.read_published(compatible, analysis, analysis_hash)
+                            with extraction_finalization_boundary("extraction_probe_revalidation", run_id):
+                                completed = revalidate_probe_pages(
+                                    previous, analysis, stage, settings.pdf_extraction_timeout_seconds,
+                                    checkpoint=checkpoint, model_fps=model_fps, **staging,
+                                )
+                            return self.publish(stage, published, analysis, analysis_hash, completed, started)
                         pages, jobs = plan_jobs(analysis, enable_visual=settings.paddle_vl_enabled)
                         records = {key: value for page in pages.values() for key, value in page.items()}
                         staged_source = False
@@ -1656,9 +1888,6 @@ class PdfExtractionService:
                             checkpoint=checkpoint, model_fps=model_fps,
                             model_fp_components=model_fp_components, stage_source=stage_source,
                         )
-                        staging = {"analysis_dir": analysis_dir, "image_byte_limit": analysis.options.max_artifact_bytes,
-                                   "ocr_batch_size": settings.ocr_batch_size, "settings": settings,
-                                   "model_fp_components": model_fp_components}
                         if visual := jobs.pop("PaddleOCR-VL", []):
                             pending_visual = {"PaddleOCR-VL": visual}
                             timeout = settings.pdf_extraction_timeout_seconds
@@ -1717,29 +1946,37 @@ class PdfExtractionService:
                             )
                             with extraction_finalization_boundary("rotated_table_alternate_reconciliation", run_id):
                                 reconcile_opposite(opposite_results, records, opposite)
+                        with extraction_finalization_boundary("rotated_table_reconciliation", run_id):
+                            run_sideways_probe_tables(analysis, pages, stage, settings.pdf_extraction_timeout_seconds,
+                                                      checkpoint=checkpoint, model_fps=model_fps, **staging)
                         with extraction_finalization_boundary("page_aggregation_duplicate_resolution", run_id):
                             completed = finish_pages(analysis, pages)
                         for page in completed:
                             for region in page.regions:
                                 if region.visual_outcome:
                                     record(f"visual_regions_{region.visual_outcome}")
-                        with extraction_finalization_boundary("completeness_validation", run_id):
-                            verify_extraction_completeness(analysis, completed)
                         if staged_source:
                             (stage / "source.pdf").unlink()
-                        with extraction_finalization_boundary("receipt_schema_validation", run_id):
-                            result = ExtractedPdf(
-                                run_id=run_id, document_id=document_id, sha256=analysis.sha256,
-                                analysis_sha256=analysis_hash, page_count=analysis.page_count, pages=completed,
-                                duration_ms=(perf_counter()-started)*1000,
-                                status="extracted" if all(p.status in {"extracted", "blank"} for p in completed)
-                                else "partial",
-                            )
-                        with extraction_finalization_boundary("receipt_serialization", run_id):
-                            receipt_bytes = result.model_dump_json().encode()
-                        with extraction_finalization_boundary("manifest_size_and_storage", run_id):
-                            stage_extraction_receipt(stage, receipt_bytes)
-                        with extraction_finalization_boundary("atomic_receipt_publication", run_id):
-                            stage.rename(published)
+                        result = self.publish(stage, published, analysis, analysis_hash, completed, started)
                         checkpoint.cleanup()
                         return result
+
+    @staticmethod
+    def publish(stage, published, analysis, analysis_hash, completed, started):
+        run_id = analysis.run_id
+        with extraction_finalization_boundary("completeness_validation", run_id):
+            verify_extraction_completeness(analysis, completed)
+        with extraction_finalization_boundary("receipt_schema_validation", run_id):
+            result = ExtractedPdf(
+                run_id=run_id, document_id=analysis.document_id, sha256=analysis.sha256,
+                analysis_sha256=analysis_hash, page_count=analysis.page_count, pages=completed,
+                duration_ms=(perf_counter()-started)*1000,
+                status="extracted" if all(p.status in {"extracted", "blank"} for p in completed) else "partial",
+            )
+        with extraction_finalization_boundary("receipt_serialization", run_id):
+            receipt_bytes = result.model_dump_json().encode()
+        with extraction_finalization_boundary("manifest_size_and_storage", run_id):
+            stage_extraction_receipt(stage, receipt_bytes)
+        with extraction_finalization_boundary("atomic_receipt_publication", run_id):
+            stage.rename(published)
+        return result

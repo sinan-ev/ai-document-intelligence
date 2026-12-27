@@ -77,7 +77,8 @@ def test_frontend_upload_auto_commits_renders_and_reprocesses(upload_database, m
             "requests": [{"source_id": source["source_id"], "request": source["text"], "status": "applicable"}],
             "tasks": [{
                 "objective": "Identify the correspondence email on the final physical PDF page",
-                "source_ids": [source["source_id"]], "scope": "Attached catalog", "deadline": None,
+                "source_ids": [source["source_id"]], "source_requests": [source["text"]],
+                "scope": "Attached catalog", "deadline": None,
                 "evidence_requirements": ["Final physical page and original correspondence email"],
                 "search_terms": ["correspondence email"], "periods": [], "calculation_intent": None,
                 "formal_decision": False, "operations": [{"operation": "retrieve", "periods": []}],

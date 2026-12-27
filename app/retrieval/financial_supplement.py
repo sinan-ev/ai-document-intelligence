@@ -138,8 +138,10 @@ def supplement_comparative_evidence(engine, revision, result, tasks):
     )
     from app.retrieval.visual_supplement import visual_terms, enrich_visual_evidence
 
+    from app.generation.general_evidence import request_kind, supplement
     if not tasks or not any(
-        len(spec.get("periods", [])) >= 2 or any(narrative_requirements(spec))
+        request_kind(spec)
+        or len(spec.get("periods", [])) >= 2 or any(narrative_requirements(spec))
         or combined_row_request(spec)
         or any(op.get("operation") == "reconcile" for op in spec.get("required_operations", []))
         or visual_terms(spec) or final_page_contact(spec)
@@ -150,6 +152,7 @@ def supplement_comparative_evidence(engine, revision, result, tasks):
         raise ValueError("comparative_retrieval_task_population_mismatch")
     catalog, edges = read_evidence(engine, revision)
     serialize_numeric(catalog)
+    supplement(result, tasks, catalog)
     enrich_financial_evidence(result, tasks, catalog, edges)
     enrich_narrative_evidence(result, tasks, catalog, edges)
     enrich_final_page_contact(result, tasks, catalog)

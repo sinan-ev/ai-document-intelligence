@@ -14,6 +14,9 @@ import streamlit as st
 from frontend.access import (
     ApiSession, allows_workspace, browser_is_direct_loopback, hosted_origin,
 )
+from frontend.verdict_presentation import (
+    comparison_label, consolidated_conclusion, financial_value, format_answer, limitation_groups,
+)
 
 TITLE = "AI Document Intelligence"
 PAGES = ("Home", "Process Email", "AI Analysis", "Ask AI", "Document History", "Evaluation")
@@ -105,11 +108,22 @@ def display_evidence(token, run_id, documents, citations, key, *, label="Claim e
         return
     with st.expander(label):
         selection = f"selected-citation-{key}"
+        groups = {}
         for index, citation in enumerate(citations):
             page = citation.get("page")
-            action = f"Open PDF · page {page}" if page else "Open source"
-            if st.button(f"{index + 1}. {action}", key=f"citation-{key}-{index}"):
-                st.session_state[selection] = index
+            group = ((citation.get("revision_id"), page) if page else
+                     (None, "Email thread" if citation.get("email_metadata") is not None else "Other sources"))
+            groups.setdefault(group, []).append((index, citation))
+        doc_numbers = {revision: index for index, revision in enumerate(documents, 1)}
+        for (revision, location), entries in groups.items():
+            title = f"Page {location}" if isinstance(location, int) else location
+            if revision in doc_numbers:
+                title = f"Attachment {doc_numbers[revision]} · {title}"
+            st.caption(title)
+            for index, citation in entries:
+                action = f"Open PDF · page {location}" if citation.get("page") else "Open source"
+                if st.button(f"{index + 1}. {action}", key=f"citation-{key}-{index}"):
+                    st.session_state[selection] = index
         index = st.session_state.get(selection)
         if index is None or index >= len(citations):
             return
@@ -188,35 +202,20 @@ def calculation_sources(calculations, calculation):
 
 
 def original_question(finding, instructions):
-    objective = " ".join((finding.get("objective") or "").split())
-    if not objective:
-        return None
+    from app.planning.source_bindings import normalize_source_text, source_contains
+
+    linked = finding.get("instruction_request") or {}
+    objective = linked.get("quote") or finding.get("objective") or ""
+    candidates = []
     for instruction in instructions:
         citation = instruction.get("citation") or {}
         quote = citation.get("quote")
         if (instruction.get("status") == "applicable" and citation.get("email_metadata") is not None
-                and isinstance(quote, str)
-                and " ".join(quote.split()) == objective
-                and " ".join(instruction["request"].split()) == objective):
-            return quote
-    return None
-
-
-def original_instruction_excerpts(finding, instructions):
-    source_ids = set(finding.get("instruction_source_ids", ()))
-    excerpts = []
-    for instruction in instructions:
-        citation = instruction.get("citation") or {}
-        quote = citation.get("quote")
-        if (instruction.get("status") == "applicable" and citation.get("source_id") in source_ids
-                and citation.get("email_metadata") is not None and isinstance(quote, str) and quote.strip()):
-            excerpts.append(quote)
-    return list(dict.fromkeys(excerpts))
-
-
-def financial_value(item):
-    return " ".join(dict.fromkeys(str(item[key]) for key in ("value", "currency", "unit", "scale")
-                                  if item.get(key) is not None and item[key] != ""))
+                and (not linked or citation.get("source_id") == linked.get("source_id"))
+                and isinstance(quote, str) and source_contains(quote, instruction["request"])
+                and normalize_source_text(instruction["request"]) == normalize_source_text(objective)):
+            candidates.append(instruction["request"])
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def calculation_formula(calculation):
@@ -252,7 +251,6 @@ def display_finding(finding, token, run_id, documents, key, *, number=None, inst
     if number is not None:
         st.subheader(f"{number}. Question")
     original = original_question(finding, instructions)
-    excerpts = [] if original else original_instruction_excerpts(finding, instructions)
     if original:
         st.caption("Verified original email excerpt")
         st.text(original)
@@ -260,11 +258,8 @@ def display_finding(finding, token, run_id, documents, key, *, number=None, inst
         if not original:
             st.caption("Planned question")
             st.text(finding["objective"])
-            if number is not None and not excerpts:
+            if number is not None:
                 st.caption("A verbatim question link is unavailable in this saved verdict.")
-    for excerpt in excerpts:
-        st.caption("Verified original email excerpt")
-        st.text(excerpt)
     st.markdown("**Answer**")
     status = finding["status"]
     badges = {"reported": "Verified", "calculated": "Verified", "documented_decision": "Verified",
@@ -282,24 +277,29 @@ def display_finding(finding, token, run_id, documents, key, *, number=None, inst
         for fact in finding["thread_facts"]:
             st.text(f"{fact['kind'].replace('_', ' ').capitalize()} (email thread) · {fact['quote']}")
     elif finding.get("answer"):
-        highlight_values(finding["answer"])
+        highlight_values(format_answer(finding["answer"]))
     elif finding["status"] == "reported":
         for citation in finding["citations"]:
             if citation.get("quote"):
                 highlight_values(citation["quote"])
-    if finding.get("approval", {}).get("status") == "abstained":
+    if finding.get("approval", {}).get("status") in {"abstained", "not_established"}:
         st.warning("Formal approval could not be established from verified evidence.")
     calculations = finding["calculations"]
     citations = finding["citations"]
     for index, calculation in enumerate(calculations):
         operation = calculation["operation"].replace("_", " ").title()
-        value = financial_value(calculation)
-        st.metric(f"{operation} · final result", value)
+        reconciliation = calculation.get("reconciliation")
+        if calculation["operation"] == "compare" and calculation.get("unit") == "ordering":
+            st.metric("Comparison", comparison_label(calculation))
+        else:
+            label = ("Reconciliation residual" if reconciliation else
+                     "Difference between compared amounts" if calculation.get("comparison") else operation)
+            st.metric(label, financial_value(calculation))
         if formula := calculation_formula(calculation):
             st.caption(f"Formula: {formula}")
-        if reconciliation := calculation.get("reconciliation"):
-            st.text(f"Calculated total {reconciliation['calculated_total']} · "
-                    f"Reported total {reconciliation['reported_total']}")
+        if reconciliation:
+            for field, label in (("calculated_total", "Calculated total"), ("reported_total", "Reported total")):
+                st.text(f"{label} · {financial_value({**calculation, 'value': reconciliation[field]})}")
         for operand_index, operand in enumerate(calculation["inputs"], 1):
             label = operand.get("metric") or ("Prior calculation" if operand.get("calculation_id") else "Source value")
             if reconciliation and operand_index == len(calculation["inputs"]):
@@ -307,8 +307,6 @@ def display_finding(finding, token, run_id, documents, key, *, number=None, inst
             periods = ", ".join(operand.get("periods", ()))
             st.text(" · ".join(filter(None, (f"Operand {operand_index}: {label}", periods,
                                               financial_value(operand)))))
-        if calculation.get("comparison"):
-            st.text(f"Comparison: {calculation['comparison']}")
         sources = calculation_sources(calculations, calculation)
         operand_citations = [cite for cite in citations if (cite["revision_id"], cite["source_id"]) in sources]
         display_evidence(token, run_id, documents, operand_citations, f"{key}-operand-{index}",
@@ -319,7 +317,7 @@ def display_finding(finding, token, run_id, documents, key, *, number=None, inst
         st.text(f"{operation} · {outcome}")
     display_evidence(token, run_id, documents, citations, key,
                      label="Evidence explaining the abstention" if finding["status"] == "abstained" else "Claim evidence")
-    with st.expander("Source citations and calculation operands"):
+    with st.expander("Source citations and exact calculation values"):
         st.json({"reason": finding.get("reason"), "citations": finding["citations"],
                  "calculations": finding["calculations"]}, expanded=False)
 
@@ -332,7 +330,8 @@ def display_verdict(verdict, token, run_id, *, searchable=False):
     abstained = sum(item["status"] == "abstained" for item in findings)
     with st.container(border=True):
         st.markdown("**Consolidated verdict**")
-        st.text(verdict["objective"])
+        if conclusion := consolidated_conclusion(findings):
+            st.write(conclusion)
         st.caption(verdict["status"].replace("_", " ").capitalize())
         columns = st.columns(4)
         for column, label, count in zip(columns, ("Verified", "Partial", "Insufficient evidence", "Limitations"),
@@ -360,6 +359,19 @@ def display_verdict(verdict, token, run_id, *, searchable=False):
         st.warning("The verdict contains unresolved evidence or planning limitations.")
     with st.expander("Limitations and run evidence"):
         st.caption(f"Verdict ID {verdict['verdict_id']}")
+        for category, items in limitation_groups(verdict["limitations"]).items():
+            st.markdown(f"**{category}** · {len(items)}")
+            scoped = {}
+            for item in items:
+                scope = item.get("task") or "Document-level; no question assigned"
+                reason = item.get("reason", "Unspecified limitation").replace("_", " ")
+                scoped[scope, reason] = scoped.get((scope, reason), 0) + 1
+            for (scope, reason), count in scoped.items():
+                st.text(f"{scope} · {reason} ({count})")
+        if verdict["planning_uncertainties"]:
+            st.markdown("**Planning uncertainties**")
+            for item in verdict["planning_uncertainties"]:
+                st.text(item)
         st.json({key: verdict[key] for key in ("limitations", "planning_uncertainties", "documents", "ai_audit")},
                 expanded=False)
     download("Download verdict and citations", verdict, "business-verdict.json", "verdict-download")

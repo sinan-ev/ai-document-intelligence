@@ -46,6 +46,37 @@ def evidence_record(db, revision_id, source_id, page):
     return row
 
 
+def reviewed_narrative_crop(text, box, page, readings, source_hash):
+    from app.reconstruction.document import narrative_ocr_text
+
+    engines = {"PaddleOCR": [], "Tesseract": []}
+    crops = set()
+    scopes = set()
+    for reading in readings:
+        attrs = reading.payload.get("attributes") or {}
+        attempt = attrs.get("ocr_attempt") or {}
+        scope = attempt.get("scope_bbox")
+        bounds = reading.payload.get("bbox")
+        tool = attempt.get("tool")
+        crop = attempt.get("input_artifact_sha256")
+        if (reading.page != page or attrs.get("source_pdf_sha256") != source_hash
+                or not crop or tool not in engines or attempt.get("status") != "extracted"
+                or attempt.get("error") or not scope or not valid_box(box, scope)
+                or not valid_box(bounds, (scope[0]-1, scope[1]-1, scope[2]+1, scope[3]+1))
+                or not reading.raw_text):
+            return None
+        scopes.add(tuple(scope))
+        crops.add(crop)
+        engines[tool].append((bounds[0], reading.raw_text))
+    if len(crops) != 1 or len(scopes) != 1:
+        return None
+    expected = narrative_ocr_text(text)
+    if not expected or any(narrative_ocr_text(" ".join(value for _, value in sorted(words))) != expected
+                           for words in engines.values()):
+        return None
+    return next(iter(crops))
+
+
 def source_details(engine, revision_id, source_id, page, page_bounds, original_sha256):
     with engine.connect() as db:
         row = evidence_record(db, revision_id, source_id, page)
@@ -76,6 +107,17 @@ def source_details(engine, revision_id, source_id, page, page_bounds, original_s
             scope = "source_box"
         elif row.kind == "raw_reading" and not payload.get("supporting"):
             scope = "source_box"
+        elif (row.kind == "unit" and attributes.get("scoped_ocr_line")
+              and attributes.get("verification_state") == "independently_verified"):
+            crop = reviewed_narrative_crop(row.raw_text, box, page, readings, original_sha256)
+            if crop is not None:
+                with engine.connect() as db:
+                    asset = db.scalar(select(records.c.id).where(
+                        records.c.revision_id == revision_id, records.c.page == page,
+                        records.c.kind == "image", records.c.blob_sha256 == crop,
+                    ).limit(1))
+                if asset is not None:
+                    scope = "source_box"
         elif kind == "cell" and payload.get("role") == "column_header":
             alternate = corroborated_header_span(row.raw_text, payload, page, readings)
             if alternate is not None:

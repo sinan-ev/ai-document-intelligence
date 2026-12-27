@@ -12,6 +12,90 @@ from app.generation.verdict import (
     verified_chart_extremum, verify_finding,
 )
 from app.reconstruction.document import BENCHMARK, attach_context, infer_raster_headers, numeric_attributes, visual_card_facts
+
+
+def test_numbered_footnote_requires_independent_agreement_on_explanation():
+    from app.reconstruction.document import verified_numbered_footnotes
+    from app.schemas.extracted_pdf import Attempt, ExtractionRegion, SourceElement
+
+    box = (20, 95, 125, 99)
+    scope = "page:region:1"
+    attempts = [Attempt(tool=tool, status="extracted", scope_id=scope, scope_bbox=box,
+                        input_artifact_sha256="a" * 64) for tool in ("PaddleOCR", "Tesseract")]
+    line = SourceElement(element_id=f"{scope}:PaddleOCR:1", kind="text", label="ocr_line", bbox=box,
+                         raw_text="8 Prior figures were restated. See")
+    words = [SourceElement(element_id=f"{scope}:Tesseract:{i+1}", kind="text", label="ocr_word",
+                           bbox=(21+15*i, 96, 31+15*i, 98), raw_text=word)
+             for i, word in enumerate(line.raw_text.split())]
+    region = ExtractionRegion(region_id="page:region", bbox=box, status="failed", reason="ocr_conflict",
+                              attempts=attempts, elements=[line, *words])
+    notes = []
+    verified_numbered_footnotes([region], notes, 2, (0, 0, 130, 100))
+    note, = notes
+    assert note.text == "[8] Prior figures were restated."
+    assert note.evidence == [line.element_id, *(word.element_id for word in words)]
+
+    words[-2].raw_text = "unchanged."
+    notes.clear()
+    verified_numbered_footnotes([region], notes, 2, (0, 0, 130, 100))
+    assert not notes
+
+
+def test_scope_note_marker_normalization_preserves_scope_and_restatement():
+    from app.reconstruction.document import normalize_financial_scope_text
+
+    assert normalize_financial_scope_text("Departmental Group (Restated)\u00b05") == "departmental group (restated)"
+    assert normalize_financial_scope_text("Departmental Group \u00b05") == "departmental group \u00b05"
+    assert normalize_financial_scope_text("Departmental Group (Restated)\u00b0") == "departmental group (restated)\u00b0"
+
+
+@pytest.mark.parametrize("variant", ["verified", "cross_card_label", "different_crop", "competing_value"])
+def test_failed_table_visual_cards_require_distinct_scoped_labels(variant):
+    from app.schemas.extracted_pdf import Attempt, ExtractionRegion, SourceElement
+    from app.schemas.prepared_document import Unit
+
+    scope = "page:region:1"
+    scope_box = (0, 0, 120, 90)
+    attempts = [Attempt(tool=tool, status="failed", error="structured_table_missing", scope_id=scope,
+                        scope_bbox=scope_box, input_artifact_sha256="a" * 64)
+                for tool in ("Docling", "PP-StructureV3")]
+
+    def reading(tool, index, text, box):
+        attributes = {"parent": "#/pictures/0"} if tool == "Docling" else {}
+        return SourceElement(element_id=f"{scope}:{tool}:{index}", kind="text", bbox=box, raw_text=text,
+                             label="text" if attributes else "table_crop_ocr", attributes=attributes)
+
+    docling = [reading("Docling", index, text, box) for index, (text, box) in enumerate([
+        ("7.4%", (12, 10, 46, 20)), ("Revenue growth in 2028-29", (8, 25, 50, 55)),
+        ("\u00a378m", (71, 10, 102, 20)), ("Total spending", (66, 25, 108, 48)),
+    ], 1)]
+    pp = [reading("PP-StructureV3", index, text, box) for index, (text, box) in enumerate([
+        ("7.4%", (13, 11, 45, 19)), ("Revenue growth", (9, 25, 49, 35)), ("in 2028-29", (11, 42, 47, 53)),
+        ("\u00a378m", (72, 11, 101, 19)), ("Total spending", (67, 26, 107, 47)),
+    ], 1)]
+    if variant == "cross_card_label":
+        pp[1].raw_text = "Revenue per member growth"
+    if variant == "different_crop":
+        attempts[1].scope_bbox = (0, 0, 120, 80)
+    if variant == "competing_value":
+        docling.append(reading("Docling", 5, "6.5%", (10, 0, 46, 8)))
+    region = ExtractionRegion(region_id="page:region", bbox=scope_box, status="failed",
+                              reason="structured_table_missing", elements=docling + pp, attempts=attempts)
+    units = [Unit(id=e.element_id, kind="text", page=1, text=e.raw_text, bbox=e.bbox, evidence=[e.element_id])
+             for e in docling]
+    visual_card_facts(region.elements, units, 1, {}, [region])
+    facts = {u.text: u for u in units if u.id.startswith("visual-card-value:")}
+    if variant == "different_crop":
+        assert not facts
+        return
+    spending = facts["\u00a378m"]
+    assert spending.links["row_headers"] == [docling[3].element_id] and spending.attributes["periods"] == []
+    if variant != "verified":
+        assert set(facts) == {"\u00a378m"}
+        return
+    growth = facts["7.4%"]
+    assert growth.links["row_headers"] == [docling[1].element_id] and growth.attributes["periods"] == ["2028-29"]
+    assert units[1].evidence == [docling[1].element_id, pp[1].element_id, pp[2].element_id]
 from app.generation.verdict import ReasoningEnvelope
 from pydantic import ValidationError
 from app.schemas.extracted_pdf import Attempt, ExtractionRegion, SourceElement

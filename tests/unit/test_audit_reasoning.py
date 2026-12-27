@@ -79,3 +79,34 @@ def test_audit_reasoning_rejects_missing_raw_provenance_or_partial_verifier_resu
     result, verify = run(task, sources, aliases, docs, allowed, answer)
     assert result is None
     verify.assert_called_once()
+
+
+def test_scoped_audit_requires_qualification_and_keeps_full_opinion():
+    task, sources, aliases, docs, allowed, answer = fixture()
+    identifiers = docs[0]["results"][0]["narrative_context_ids"]
+    caveat = "unit:caveat"
+    row = deepcopy(sources["rev", "unit:3"])
+    row["id"] = caveat
+    row["raw_text"] = "do not provide a separate opinion on these matters."
+    row["payload"].update(id="caveat", bbox=[0, 65, 200, 75], evidence=["caveat"])
+    sources["rev", caveat] = row
+    sources["rev", "raw:caveat"] = dict(raw_text=row["raw_text"], page=3)
+    aliases["E9"] = ("rev", caveat)
+    allowed.add(("rev", caveat))
+    answer["citations"].append({"revision_id": "rev", "source_id": caveat})
+    identifiers.insert(4, caveat)
+    groups = {"opinion": identifiers[:2], "definition": identifiers[2:4],
+              "qualification": identifiers[4:5], "additions": identifiers[5:]}
+    for name, group in groups.items():
+        for index, uid in enumerate(group):
+            sources["rev", uid]["payload"]["attributes"] = dict(
+                audit_passage=name, audit_anchor=group[0], audit_index=index, audit_size=len(group),
+                verification_state="independently_verified", scoped_ocr_line=True)
+    sources["rev", "unit:1"]["raw_text"] = "give a true and fair view; and were properly prepared."
+    result, _ = run(task, sources, aliases, docs, allowed, answer)
+    assert "true and fair view; and were properly prepared." in result["answer"]
+    assert row["raw_text"] in result["answer"]
+    row["payload"]["attributes"].pop("scoped_ocr_line")
+    result, verify = run(task, sources, aliases, docs, allowed, answer)
+    assert result is None
+    verify.assert_not_called()

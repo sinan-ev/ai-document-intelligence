@@ -395,6 +395,7 @@ def test_new_planner_requires_typed_operations_but_legacy_shape_remains_readable
         fields.pop("kind")
         fields["formal_decision"] = False
         fields["operations"] = fields.pop("required_operations", [])
+        fields["source_requests"] = [OBJECTIVE]
         return fields
 
     invalid_draft = draft(task_fields(

@@ -63,6 +63,9 @@ def test_quota_denial_has_one_request_and_recoverable_audit(monkeypatch):
     request = {"max_completion_tokens": 10, "messages": [{"role": "user", "content": "synthetic"}],
                "response_format": {"type": "json_object"}}
     calls, audits = [], []
+    for name, initial in (("_groq_next_request_at", 0.0), ("_groq_remaining_tokens", None),
+                          ("_groq_token_limit", None), ("_groq_retry_at", 0.0)):
+        monkeypatch.setattr(f"app.planning.service.{name}", initial)
     monkeypatch.setattr("app.planning.service.dotenv_values", lambda *a, **k: {"GROQ_API_KEY": "synthetic"})
 
     def denied(url, **kwargs):

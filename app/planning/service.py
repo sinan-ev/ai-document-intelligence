@@ -4,8 +4,12 @@ import json
 import logging
 import re
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from decimal import Decimal
-from time import perf_counter
+from email.utils import parsedate_to_datetime
+from math import isfinite
+from threading import Lock
+from time import monotonic, perf_counter, sleep
 from typing import Literal
 
 import httpx
@@ -19,6 +23,9 @@ from app.core.config import PROJECT_ROOT
 from app.core.exceptions import PipelineError
 from app.core.logging import Event, Stage
 from app.core.performance import measured, record
+from app.planning.source_bindings import (
+    HISTORY_KINDS, normalize_draft, normalize_source_text, question_catalog, source_contains,
+)
 from app.reconstruction.document import email_units
 from app.schemas.intake import IntakeManifest
 from app.storage.document import digest
@@ -26,7 +33,7 @@ from app.storage.schema_v1 import revisions
 from app.storage.schema_v2 import plans
 
 MODEL = "openai/gpt-oss-120b"
-PLANNING_REVISION = 2
+PLANNING_REVISION = 7
 request_observer = ContextVar("request_observer", default=None)
 
 
@@ -111,6 +118,8 @@ class TaskRequirements(StrictModel):
 class BusinessTask(TaskRequirements):
     objective: str
     source_ids: list[str]
+    source_requests: list[str] = Field(default_factory=list, max_length=32,
+                                      exclude_if=lambda requests: not requests)
     scope: str
     deadline: str | None
     evidence_requirements: list[str]
@@ -122,27 +131,80 @@ RECONCILIATION_REQUEST = re.compile(
     r"ledger|accounts?|arithmetically)\w*\b"
     r"|\b(?:calculate|compute|check)\b[^.?!]{0,75}\b(?:arithmetic|numeric) reconciliation\b", re.I,
 )
+NEGATED_OPERATION = re.compile(
+    r"\b(?:do\s+not|don't|must\s+not|should\s+not|never|avoid|without|no\s+need\s+to)"
+    r"(?:\s+\w+){0,3}\s*$", re.I,
+)
 ARITHMETIC_REQUEST = re.compile(r"\b(?:calculate|compute|recalculate)\b", re.I)
 REPORT_REQUEST = re.compile(
     r"^\s*(?:report|retrieve|list|state|give|show|extract)\b"
     r"|\b(?:report|retrieve|list|state|give|show|extract)\b[^.?!]{0,160}"
     r"\b(?:and|then)\b[^.?!]{0,40}\b(?:calculate|compute|reconcile)\b", re.I,
 )
+EXPLICIT_REPORT = re.compile(
+    r"(?:^|[,;.!?]\s*|\b(?:and|then)\s+)(?:please\s+)?"
+    r"(?:report|retrieve|list|state|give|show|extract)\b", re.I,
+)
 FORMAL_DECISION_REQUEST = re.compile(
     r"\b(?:whether|if)\b[^.?!]{0,80}\b(?:approved|rejected|authorized)\b"
-    r"|\b(?:verify|establish|confirm)\b[^.?!]{0,45}\b(?:formal|official) (?:approval|decision)\b", re.I,
+    r"|\b(?:verify|establish|confirm)\b[^.?!]{0,45}\b(?:formal|official) (?:approval|decision)\b"
+    r"|\b(?:can|could)\b[^.?!]{0,55}\b(?:conclude|establish|confirm|verify)\b"
+    r"[^.?!]{0,100}\b(?:is|was|has been)\s+(?:formally\s+)?(?:approved|rejected|authorized)\b", re.I,
 )
+
+
+DOCUMENTARY_APPROVAL_REQUEST = re.compile(
+    r"^(?:\d+[.)]\s+)?"
+    r"(?:does|did|can)\s+[^.?!]{1,100}"
+    r"\b(?:establish|demonstrate|confirm|prove|record|show)"
+    r"\s+(?:the\s+)?(?:formal\s+|official\s+)?"
+    r"(?:approval|authorization|rejection)\b",
+    re.I,
+)
+
+
+def decision_requested(task):
+    """Preserve documentary decision intent from bound requests."""
+    texts = [
+        task.objective,
+        *getattr(task, "source_requests", []),
+    ]
+
+    return any(
+        FORMAL_DECISION_REQUEST.search(text)
+        or DOCUMENTARY_APPROVAL_REQUEST.search(text.strip())
+        for text in texts
+    )
+
+
+def decision_contains_arithmetic(task):
+    texts = [
+        task.objective,
+        *getattr(task, "source_requests", []),
+    ]
+
+    return any(
+        ARITHMETIC_REQUEST.search(text)
+        or reconciliation_requested(text)
+        for text in texts
+    )
+
+
+def reconciliation_requested(text):
+    return any(not NEGATED_OPERATION.search(text[max(0, match.start() - 64):match.start()])
+               for match in RECONCILIATION_REQUEST.finditer(text))
 
 
 def validate_planned_operations(task):
     """Reject explicit numerical deliverables lost in a fresh plan. Saved plans keep their original schema."""
-    from app.planning.temporal_operations import ABSOLUTE_CHANGE_REQUEST
+    from app.planning.temporal_operations import ABSOLUTE_CHANGE_REQUEST, PERCENTAGE_CHANGE_REQUEST
 
     objective = task.objective
     operations = {item.operation for item in task.required_operations}
-    reconciles = RECONCILIATION_REQUEST.search(objective)
+    reconciles = any(reconciliation_requested(text)
+                     for text in (objective, *getattr(task, "source_requests", [])))
     arithmetic = ARITHMETIC_REQUEST.search(objective)
-    if task.kind == "compound" and FORMAL_DECISION_REQUEST.search(objective):
+    if task.kind == "compound" and decision_requested(task):
         raise PlanningError("formal_decision_requires_separate_task")
     if reconciles and "reconcile" not in operations:
         raise PlanningError("required_reconciliation_not_planned")
@@ -155,10 +217,12 @@ def validate_planned_operations(task):
             r"\b(?:target|benchmark|budget|forecast|goal)\b", objective, re.I):
         if not operations & {"compare", "difference", "percentage_point_difference"}:
             raise PlanningError("required_comparison_not_planned")
-    if task.kind == "compound" and (arithmetic or ABSOLUTE_CHANGE_REQUEST.search(objective)):
-        if re.search(r"\b(?:percent(?:age)?|relative) change\b", objective, re.I) and "percent_change" not in operations:
+    change_texts = [objective, *getattr(task, "source_requests", [])]
+    absolute_change = any(ABSOLUTE_CHANGE_REQUEST.search(text) for text in change_texts)
+    if task.kind == "compound" and (arithmetic or absolute_change or operations & {"absolute_change", "percent_change"}):
+        if any(PERCENTAGE_CHANGE_REQUEST.search(text) for text in change_texts) and "percent_change" not in operations:
             raise PlanningError("required_percentage_change_not_planned")
-        if ABSOLUTE_CHANGE_REQUEST.search(objective) and "absolute_change" not in operations:
+        if absolute_change and "absolute_change" not in operations:
             raise PlanningError("required_absolute_change_not_planned")
 
 
@@ -294,6 +358,8 @@ class ProposedPlan(StrictModel):
 class BusinessTaskDraft(StrictModel):
     objective: str
     source_ids: list[str]
+    source_requests: list[str] = Field(default_factory=list, max_length=32,
+                                      exclude_if=lambda requests: not requests)
     scope: str
     deadline: str | None
     evidence_requirements: list[str]
@@ -311,22 +377,6 @@ class BusinessPlanDraft(StrictModel):
     unresolved: list[str]
 
 
-def normalize_source_text(value):
-    """Normalize typography without changing financial meaning."""
-    import unicodedata
-
-    value = unicodedata.normalize("NFC", value)
-    value = value.translate(str.maketrans({
-        "\u2010": "-",
-        "\u2011": "-",
-        "\u2012": "-",
-        "\u2013": "-",
-        "\u2014": "-",
-        "\u2212": "-",
-    }))
-    return " ".join(value.casefold().split())
-
-
 def combined_total_scope(objective):
     """Recognize a request for one total row that combines named categories."""
     text = normalize_source_text(objective)
@@ -342,10 +392,45 @@ def combined_total_scope(objective):
     ))
 
 
+def normalize_reconciliation(requests, periods, operations):
+    if len(requests) != 1 or not reconciliation_requested(requests[0]):
+        return operations
+    request = requests[0]
+    names = {item["operation"] for item in operations}
+    substitute = names & {"difference", "sum", "compare"}
+    reports = EXPLICIT_REPORT.search(request)
+    if (len(periods) > 1 or any(set(item["periods"] or periods) != set(periods) for item in operations)
+            or names - {"retrieve", "difference", "sum", "compare", "reconcile", "conclude"}
+            or len(substitute) > 1):
+        return operations
+    if substitute and ("reconcile" in names or re.search(
+            r"\b(?:calculate|compute|sum|difference|compare)\b", request, re.I)):
+        return operations
+    updated = [{**item, "operation": "reconcile"} if item["operation"] in substitute else item
+               for item in operations]
+    if "reconcile" not in names and not substitute:
+        updated.append({"operation": "reconcile", "periods": periods.copy()})
+    if reports and "retrieve" not in names:
+        updated.insert(0, {"operation": "retrieve", "periods": periods.copy()})
+    # Preserve the typed operation even when retrieval is implicit in a reconciliation.
+    if len(updated) == 1 and updated[0]["operation"] == "reconcile":
+        updated.insert(0, {"operation": "retrieve", "periods": periods.copy()})
+    return updated
+
+
 def compile_business_plan(output, audit, text_by_source):
-    draft = BusinessPlanDraft.model_validate_json(output)
+    from app.planning.temporal_operations import (
+        ABSOLUTE_CHANGE_REQUEST, PERCENTAGE_CHANGE_REQUEST, compile_absolute_change,
+        grounded_monthly_change_periods, normalize_grounded_monthly_operations,
+    )
+
+    draft = output if isinstance(output, BusinessPlanDraft) else BusinessPlanDraft.model_validate_json(output)
     compiled = []
     decisions = []
+    applicable_bindings = {(request.source_id, normalize_source_text(request.request))
+                           for request in draft.requests if request.status == "applicable"}
+    required_changes = set()
+    covered_changes = set()
 
     for index, task in enumerate(draft.tasks):
         if not task.source_ids or any(
@@ -366,6 +451,33 @@ def compile_business_plan(output, audit, text_by_source):
             pattern = rf"(?<!\w){re.escape(normalized)}(?!\w)"
             return any(re.search(pattern, text)
                        for text in source_texts)
+
+        if task.source_requests:
+            applicable = {
+                normalize_source_text(request.request)
+                for request in draft.requests
+                if request.status == "applicable"
+                and request.source_id in task.source_ids
+                and request.source_id in text_by_source
+                and normalize_source_text(request.request)
+                and source_contains(text_by_source[request.source_id], request.request)
+            }
+
+            bound = [
+                normalize_source_text(request)
+                for request in task.source_requests
+            ]
+
+            if (
+                any(not request for request in bound)
+                or len(bound) != len(set(bound))
+                or not set(bound) <= applicable
+                or any(not stated(request)
+                       for request in task.source_requests)
+            ):
+                raise PlanningError(
+                    "compiler_invalid_request_binding"
+                )
 
         data = task.model_dump(
             exclude={"formal_decision", "operations"}
@@ -443,19 +555,87 @@ def compile_business_plan(output, audit, text_by_source):
                 "periods": grounded
             })
 
+        grounded_direction = grounded_monthly_change_periods(
+            task.source_requests
+        )
+
+        if grounded_direction is not None:
+            normalized = normalize_grounded_monthly_operations(
+                task.source_requests,
+                periods,
+                operations,
+            )
+
+            if normalized is None:
+                raise PlanningError(
+                    "compiler_grounded_temporal_operations_mismatch"
+                )
+
+            normalized_periods, normalized_operations = normalized
+
+            if (
+                periods != normalized_periods
+                or operations != normalized_operations
+            ):
+                audit.setdefault(
+                    "operation_normalizations", []
+                ).append({
+                    "task_index": index,
+                    "action": "grounded_monthly_change_normalization",
+                    "original_periods": periods,
+                    "original_operations": operations,
+                    "normalized_periods": normalized_periods,
+                    "normalized_operations": normalized_operations,
+                })
+
+            periods = normalized_periods
+            operations = normalized_operations
+        else:
+            normalized = compile_absolute_change(task.source_requests, periods, operations)
+            if normalized != operations:
+                audit.setdefault("operation_normalizations", []).append({
+                    "task_index": index, "action": "compiled_grounded_absolute_change",
+                    "original_operations": operations, "normalized_operations": normalized,
+                })
+                operations = normalized
+
+        normalized = normalize_reconciliation(task.source_requests, periods, operations)
+        if (len(task.source_requests) == 1 and EXPLICIT_REPORT.search(task.source_requests[0])
+                and any(item["operation"] not in {"retrieve", "conclude"} for item in normalized)
+                and all(item["operation"] != "retrieve" for item in normalized)
+                and all(set(item["periods"] or periods) == set(periods) for item in normalized)):
+            normalized = [{"operation": "retrieve", "periods": periods.copy()}, *normalized]
+        if normalized != operations:
+            audit.setdefault("operation_normalizations", []).append({
+                "task_index": index, "action": "compiled_grounded_reporting_operations",
+                "original_operations": operations, "normalized_operations": normalized,
+            })
+            operations = normalized
         names = {
             item["operation"]
             for item in operations
         }
 
         arithmetic = names - {"retrieve", "conclude"}
+        if arithmetic and "absolute_change" not in names and any(
+            ABSOLUTE_CHANGE_REQUEST.search(text) for text in (task.objective, *task.source_requests)
+        ):
+            raise PlanningError("required_absolute_change_not_planned")
+        for request in task.source_requests:
+            normalized_request = normalize_source_text(request)
+            for operation, pattern in (("absolute_change", ABSOLUTE_CHANGE_REQUEST),
+                                       ("percent_change", PERCENTAGE_CHANGE_REQUEST)):
+                if pattern.search(request):
+                    keys = {(source, normalized_request, operation) for source in task.source_ids
+                            if (source, normalized_request) in applicable_bindings}
+                    required_changes.update(keys)
+                    if operation in names:
+                        covered_changes.update(keys)
 
-        explicit_decision = bool(
-            FORMAL_DECISION_REQUEST.search(task.objective)
-        )
+        explicit_decision = decision_requested(task)
 
         if explicit_decision and not task.formal_decision:
-            if arithmetic or ARITHMETIC_REQUEST.search(task.objective):
+            if arithmetic or decision_contains_arithmetic(task):
                 raise PlanningError(
                     "compiler_decision_requires_separation"
                 )
@@ -468,7 +648,7 @@ def compile_business_plan(output, audit, text_by_source):
                     "compiler_decision_requires_separation"
                 )
 
-            if ARITHMETIC_REQUEST.search(task.objective):
+            if decision_contains_arithmetic(task):
                 raise PlanningError(
                     "compiler_decision_contains_arithmetic"
                 )
@@ -477,7 +657,7 @@ def compile_business_plan(output, audit, text_by_source):
             intent = None
             required = []
 
-        elif FORMAL_DECISION_REQUEST.search(task.objective):
+        elif decision_requested(task):
             raise PlanningError(
                 "compiler_unclassified_formal_decision"
             )
@@ -532,11 +712,51 @@ def compile_business_plan(output, audit, text_by_source):
                     else "calculate"
                 )
                 required = []
+                if names == {"absolute_change"}:
+                    intent += " Use the signed later value minus the earlier baseline."
 
             else:
                 raise PlanningError(
                     "compiler_multiple_calculation_windows"
                 )
+
+        if grounded_direction is not None:
+            if kind != "compound" or len(periods) != 2:
+                raise PlanningError(
+                    "compiler_grounded_monthly_intent_mismatch"
+                )
+
+            before, after = periods
+
+            normalized_intent = (
+                "Original request: "
+                + task.source_requests[0].strip()
+                + " Retrieve both verified counts for "
+                + before + " and " + after + ". "
+                + "Calculate the signed absolute change as "
+                + after + " count minus " + before + " count. "
+                + "Calculate percentage change as ("
+                + after + " count minus " + before
+                + " count) divided by " + before
+                + " count, multiplied by 100. "
+                + "Preserve the requested metric, scope and units. "
+                + "Verify both reporting periods and operands "
+                + "against source evidence. "
+                + "Do not calculate percentage change "
+                + "when the baseline is zero."
+            )
+
+            if intent != normalized_intent:
+                audit.setdefault(
+                    "calculation_intent_normalizations", []
+                ).append({
+                    "task_index": index,
+                    "action": "grounded_monthly_intent_normalization",
+                    "original_intent": task.calculation_intent,
+                    "normalized_intent": normalized_intent,
+                })
+
+            intent = normalized_intent
 
         data.update(
             kind=kind,
@@ -564,6 +784,11 @@ def compile_business_plan(output, audit, text_by_source):
             "period_count": len(periods)
         })
 
+    missing_changes = {operation for _, _, operation in required_changes - covered_changes}
+    if "absolute_change" in missing_changes:
+        raise PlanningError("required_absolute_change_not_planned")
+    if "percent_change" in missing_changes:
+        raise PlanningError("required_percentage_change_not_planned")
     audit["compiler_decisions"] = decisions
 
     return ProposedPlan(
@@ -592,6 +817,143 @@ def committed_conversation(engine, revision_id):
     return {"headers": headers, "segments": [
         {"source_id": "unit:" + unit["id"], "text": unit["text"], "metadata": unit["attributes"]}
         for unit in units]}
+
+
+def validate_request_dispositions(dispositions, text_by_source, audit=None):
+    applicable = set()
+    excluded = set()
+
+    for position, request in enumerate(dispositions, 1):
+        text = normalize_source_text(request.request)
+        key = (request.source_id, text)
+
+        if request.status != "applicable":
+            excluded.add(key)
+            continue
+
+        if not source_contains(text_by_source.get(request.source_id, ""), request.request):
+            if audit is not None:
+                audit["request_grounding_failure"] = {
+                    "disposition_index": position,
+                    "source_alias": request.source_id if request.source_id in text_by_source else None,
+                    "verbatim_match_count": sum(source_contains(original, request.request)
+                                                for original in text_by_source.values()),
+                }
+            raise PlanningError("applicable_request_not_grounded")
+
+        if key in applicable:
+            raise PlanningError(
+                "duplicate_applicable_request"
+            )
+
+        applicable.add(key)
+
+    if applicable & excluded:
+        raise PlanningError(
+            "conflicting_request_dispositions"
+        )
+    return applicable
+
+
+def validate_source_request_coverage(plan, text_by_source):
+    """Validate fresh-plan request coverage without positional matching."""
+    applicable = validate_request_dispositions(plan.requests, text_by_source)
+    covered = set()
+
+    for task in plan.tasks:
+        if not task.source_requests:
+            raise PlanningError(
+                "fresh_task_request_binding_required"
+            )
+
+        task_covered = set()
+
+        for request in task.source_requests:
+            text = normalize_source_text(request)
+
+            matches = {
+                (label, text)
+                for label in task.source_ids
+                if (label, text) in applicable
+            }
+
+            if len(matches) != 1:
+                raise PlanningError(
+                    "ambiguous_or_invalid_request_binding"
+                )
+
+            task_covered.update(matches)
+
+        if {label for label, _ in task_covered} != set(
+            task.source_ids
+        ):
+            raise PlanningError(
+                "unbound_task_source"
+            )
+
+        covered.update(task_covered)
+
+    if covered != applicable:
+        raise PlanningError(
+            "applicable_request_coverage_incomplete"
+        )
+
+    return plan
+
+
+def retain_correction_tasks(draft, previous, text_by_source, audit):
+    """Carry forward single, fully validated tasks only for the same exact request."""
+    grouped = {}
+    for task in draft.tasks:
+        if len(task.source_ids) == len(task.source_requests) == 1:
+            key = task.source_ids[0], normalize_source_text(task.source_requests[0])
+            grouped.setdefault(key, []).append(task)
+    dispositions = {}
+    for item in draft.requests:
+        key = item.source_id, normalize_source_text(item.request)
+        dispositions.setdefault(key, []).append(item)
+
+    reusable = {}
+    for key, tasks in grouped.items():
+        rows = dispositions.get(key, [])
+        if len(tasks) != 1 or len(rows) != 1 or rows[0].status != "applicable":
+            continue
+        candidate = draft.model_copy(update={"tasks": tasks, "requests": rows}, deep=True)
+        try:
+            plan = compile_business_plan(candidate, {}, text_by_source)
+            validate_plan(plan, [key[0]])
+            validate_source_request_coverage(plan, text_by_source)
+            ground_dates(plan, text_by_source)
+            validate_planned_operations(plan.tasks[0])
+        except (PlanningError, ValidationError):
+            continue
+        reusable[key] = tasks[0], rows[0]
+
+    restored = 0
+    for key, (task, row) in previous.items():
+        if key in reusable or len(grouped.get(key, [])) > 1:
+            continue
+        rows = dispositions.get(key, [])
+        if any(item.status != "applicable" for item in rows):
+            raise PlanningError("compiler_conflicting_correction_disposition")
+        if len(rows) > 1:
+            continue
+        # A multi-request replacement may intentionally restructure the task.
+        if any(len(new.source_requests) > 1 and key[0] in new.source_ids
+               and key[1] in map(normalize_source_text, new.source_requests) for new in draft.tasks):
+            continue
+        if key in grouped:
+            index = next(index for index, existing in enumerate(draft.tasks) if existing is grouped[key][0])
+            draft.tasks[index] = task.model_copy(deep=True)
+        else:
+            draft.tasks.append(task.model_copy(deep=True))
+        if not rows:
+            draft.requests.append(row.model_copy(deep=True))
+        restored += 1
+    if restored:
+        audit["retained_correction_tasks"] = restored
+    previous.update(reusable)
+    return draft
 
 
 def validate_plan(plan, source_ids):
@@ -766,9 +1128,18 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
         label = f"M{index}"
         aliases[label] = segment["source_id"]
         segment["source_id"] = label
+    inventory = question_catalog(conversation["segments"])
+    if references := [ref for ref, _, _ in inventory if ref]:
+        conversation["numbered_request_refs"] = references
     content = json.dumps(conversation, ensure_ascii=False)
     if len(content.encode()) > 48000:
         raise PlanningError("complete_conversation_exceeds_planning_budget")
+    response_schema = BusinessPlanDraft.model_json_schema()
+    task_schema = response_schema["$defs"]["BusinessTaskDraft"]
+    required = task_schema.setdefault("required", [])
+    if "source_requests" not in required:
+        required.append("source_requests")
+    task_schema["properties"]["source_requests"]["minItems"] = 1
     request = {
         "model": MODEL, "max_completion_tokens": 4096, "temperature": 0,
         "reasoning_effort": "low", "reasoning_format": "hidden",
@@ -782,6 +1153,14 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
                 "requests. For a segment with no request emit an informational disposition. Keep the original "
                 "request wording in the disposition. In each task copy the source ID for its applicable request "
                 "into source_ids and supply at least one search term. "
+                "For every task, source_requests must contain the exact original "
+                "applicable request wording copied from its cited email segment. "
+                "For labeled current questions, you may instead put the listed request reference alone "
+                "in a request or source_requests string, with the matching message source ID. "
+                "Do not add a separate applicable disposition that paraphrases an already listed question. "
+                "Each applicable request must be covered by at least one task. "
+                "Do not paraphrase source_requests or associate requests by list position. "
+                "Keep the complete request, including its scope and qualifications. "
                 "Every task source ID must have an applicable request disposition. "
                 "Do not cite superseded or informational sources as task instruction sources. "
                 "A task may ask about a superseded instruction while citing the applicable request that asks about it. "
@@ -792,6 +1171,8 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
                 "For every task, provide operations describing the requested work. "
                 "Use retrieve for requested source facts and the appropriate arithmetic "
                 "operation for each requested calculation. "
+                "Use absolute_change for the signed later value minus its baseline when absolute change "
+                "is requested, and include a separate percent_change when requested. "
                 "Use conclude only when a calculated conclusion is requested. "
                 "For documented approval or rejection, set formal_decision to true. "
                 "Keep formal decisions separate from numerical calculations. "
@@ -812,17 +1193,35 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
             {"role": "user", "content": content},
         ],
         "response_format": {"type": "json_schema", "json_schema": {
-            "name": "business_plan", "strict": True, "schema": BusinessPlanDraft.model_json_schema()}},
+            "name": "business_plan", "strict": True, "schema": response_schema}},
     }
-    def accept(output, audit):
+    previously_valid = {}
+    quoted_dispositions = {}
+
+    def compile_draft(output, audit):
         text_by_source = {
             segment["source_id"]: segment["text"]
             for segment in conversation["segments"]
         }
+        draft = BusinessPlanDraft.model_validate_json(output)
+        quoted = {segment["source_id"] for segment in conversation["segments"]
+                  if segment.get("metadata", {}).get("kind") in HISTORY_KINDS}
+        observed = {item.source_id for item in draft.requests}
+        for alias in quoted - observed:
+            draft.requests.extend(item.model_copy(deep=True) for item in quoted_dispositions.get(alias, ()))
+        for alias in quoted & observed:
+            rows = [item for item in draft.requests if item.source_id == alias]
+            if all(item.status != "applicable" and source_contains(text_by_source[alias], item.request)
+                   for item in rows):
+                quoted_dispositions[alias] = [item.model_copy(deep=True) for item in rows]
+        draft = normalize_draft(draft, conversation["segments"], audit, RequestDisposition, inventory)
+        retain_correction_tasks(draft, previously_valid, text_by_source, audit)
+        validate_request_dispositions(draft.requests, text_by_source, audit)
         plan = validate_plan(
-            compile_business_plan(output, audit, text_by_source),
+            compile_business_plan(draft, audit, text_by_source),
             aliases.keys()
         )
+        validate_source_request_coverage(plan, text_by_source)
         for task in plan.tasks:
             validate_planned_operations(task)
         ground_dates(plan, {segment["source_id"]: segment["text"] for segment in conversation["segments"]})
@@ -830,7 +1229,14 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
             item.source_id = aliases[item.source_id]
         for task in plan.tasks:
             task.source_ids = [aliases[label] for label in task.source_ids]
-        data = plan.model_dump()
+        return plan.model_dump()
+
+    def accept(output, audit):
+        try:
+            data = compile_draft(output, audit)
+        except (PlanningError, ValidationError):
+            audit["draft_validation_failed"] = True
+            raise
         audit = {**audit, "planning_revision": PLANNING_REVISION}
         return commit_plan(engine, {
             "revision_id": revision_id, "plan_id": plan_identity(revision_id, data, audit),
@@ -841,6 +1247,7 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
     original_system = request["messages"][0]["content"]
 
     for attempt in range(3):
+        audit_count = len(attempts)
         try:
             return structured_call(
                 settings,
@@ -852,26 +1259,14 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
             )
 
         except PlanningError as exc:
-            audit = attempts[-1] if attempts else {}
+            audit = attempts[-1] if len(attempts) > audit_count else {}
             actual_error = str(exc)
             code = audit.get("planning_error_code", "")
             if actual_error.startswith("compiler_plan_validation:"):
                 code = actual_error
             validation = audit.get("validation_details", [])
 
-            recoverable = (
-                audit.get("http_status") == 200
-                and (
-                    bool(validation)
-                    or code.startswith((
-                        "compiler_",
-                        "required_",
-                        "compound_",
-                        "formal_decision_",
-                    ))
-                    or code == "invalid_plan_provenance_or_bounds"
-                )
-            )
+            recoverable = audit.get("http_status") == 200 and audit.get("draft_validation_failed") is True
 
             if not recoverable or attempt == 2:
                 raise
@@ -880,6 +1275,8 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
                 "compiler_error": code,
                 "validation_errors": validation[:12],
             }
+            if failure := audit.get("request_grounding_failure"):
+                feedback["request_grounding_failure"] = failure
 
             if feedback not in correction_history:
                 correction_history.append(feedback)
@@ -896,7 +1293,8 @@ def plan_revision(engine, settings, revision_id, *, cloud_authorized=False):
                 + "Correct the following validation problems: "
                 + json.dumps(correction_history, separators=(",", ":"))
                 + " Return the complete corrected plan, not a partial plan. "
-                + "Preserve every applicable business request. "
+                + "Keep each valid task unchanged and preserve every applicable business request. "
+                + "Copy full original questions into source_requests. Include all message dispositions. "
                 + "Do not invent dates, evidence or source IDs. "
                 + "Use exact source wording for explicit reporting periods. "
                 + "If periods are only implied, leave period lists empty "
@@ -1019,9 +1417,7 @@ def structured_call(settings, revision_id, stage, request, accept, *, attempts=N
                 "ai_call": audit})
 
 
-def post_groq_once(settings, key, request, audit):
-    """Fail fast on provider responses such as 429; retries risk quota amplification."""
-    audit["rate_limit_retries"] = []
+def post_groq_once(settings, key, request):
     return httpx.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {key}"},
@@ -1031,89 +1427,96 @@ def post_groq_once(settings, key, request, audit):
     )
 
 
-
-from threading import Lock as _GroqLock
-
-_groq_schedule_lock = _GroqLock()
+_groq_schedule_lock = Lock()
 _groq_next_request_at = 0.0
 _groq_remaining_tokens = None
+_groq_token_limit = None
+_groq_retry_at = 0.0
+GROQ_MAX_RATE_RETRIES = 2
+GROQ_MAX_RETRY_WAIT = 30.0
+GROQ_MAX_SCHEDULE_WAIT = 180.0
 
 
 def groq_reset_seconds(value):
-    import re
-
     value = str(value or "").strip()
-
-    if not value:
+    if not value or len(value) > 32:
         return None
-
     if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value):
         return float(value)
-
     parts = re.findall(r"([0-9]+(?:[.][0-9]+)?)(ms|h|m|s)", value)
-
-    if not parts:
+    if not parts or "".join(number + unit for number, unit in parts) != value:
         return None
-
-    if "".join(number + unit for number, unit in parts) != value:
-        return None
-
     scales = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
-
     return sum(float(number) * scales[unit] for number, unit in parts)
 
 
+def groq_retry_seconds(value):
+    delay = groq_reset_seconds(value)
+    if delay is not None or not value or len(value) > 64:
+        return delay
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def quota_count(value):
+    return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value) else None
+
+
 def scheduled_groq_request(settings, key, request, audit):
-    import time
-
-    global _groq_next_request_at
-    global _groq_remaining_tokens
-
+    global _groq_next_request_at, _groq_remaining_tokens, _groq_token_limit, _groq_retry_at
     from app.planning.budget import request_tokens
 
-    required = request_tokens(request) + request["max_completion_tokens"]
-
+    budget = audit.get("estimated_input_tokens")
+    required = (budget if budget is not None else request_tokens(request)) + request["max_completion_tokens"]
+    audit["reserved_tokens"] = required
+    audit["rate_limit_retries"] = []
     with _groq_schedule_lock:
-
-        wait = max(0.0, _groq_next_request_at - time.monotonic())
-
-        if (
-            _groq_remaining_tokens is not None
-            and required > _groq_remaining_tokens
-            and wait > 0
-        ):
-            if wait > 180:
-                raise PlanningError("groq_schedule_wait_exceeds_limit")
-
+        if _groq_token_limit is not None and required > _groq_token_limit:
+            raise PlanningError("groq_request_exceeds_provider_token_budget")
+        deadline = _groq_retry_at
+        if _groq_remaining_tokens is not None and required > _groq_remaining_tokens:
+            deadline = max(deadline, _groq_next_request_at)
+        wait = max(0.0, deadline - monotonic())
+        if wait > GROQ_MAX_SCHEDULE_WAIT:
+            raise PlanningError("groq_schedule_wait_exceeds_limit")
+        if wait:
             audit["proactive_wait_seconds"] = round(wait, 2)
+            sleep(wait)
 
-            print(
-                f"GROQ_TOKEN_WAIT: {wait:.1f}s",
-                flush=True
-            )
+        retry_wait = 0.0
+        for attempt in range(GROQ_MAX_RATE_RETRIES + 1):
+            response = post_groq_once(settings, key, request)
+            headers = response.headers
+            now = monotonic()
+            _groq_remaining_tokens = quota_count(headers.get("x-ratelimit-remaining-tokens"))
+            _groq_token_limit = quota_count(headers.get("x-ratelimit-limit-tokens")) or _groq_token_limit
+            reset = groq_reset_seconds(headers.get("x-ratelimit-reset-tokens"))
+            _groq_next_request_at = now + reset if reset is not None else 0.0
+            if response.status_code != 429:
+                _groq_retry_at = 0.0
+                return response
 
-            time.sleep(wait)
-
-        response = post_groq_once(
-            settings, key, request, audit
-        )
-
-        remaining = response.headers.get(
-            "x-ratelimit-remaining-tokens"
-        )
-
-        reset = groq_reset_seconds(
-            response.headers.get("x-ratelimit-reset-tokens")
-        )
-
-        try:
-            _groq_remaining_tokens = max(0, int(remaining))
-        except (ValueError, TypeError):
-            _groq_remaining_tokens = None
-
-        _groq_next_request_at = (
-            time.monotonic() + reset + 2
-            if reset is not None else 0.0
-        )
-
-        return response
+            retry_after = groq_retry_seconds(headers.get("retry-after"))
+            delays = [retry_after]
+            # Retry-After describes when this request can be retried. The token
+            # reset may describe when the full allowance will be restored.
+            if retry_after is None and _groq_remaining_tokens is not None and required > _groq_remaining_tokens:
+                delays.append(reset)
+            if quota_count(headers.get("x-ratelimit-remaining-requests")) == 0:
+                delays.append(groq_reset_seconds(headers.get("x-ratelimit-reset-requests")))
+            delays = [delay for delay in delays if delay is not None and isfinite(delay)]
+            if not delays:
+                return response
+            wait = max(1.0, *delays)
+            _groq_retry_at = now + wait
+            if (attempt == GROQ_MAX_RATE_RETRIES or retry_wait + wait > GROQ_MAX_RETRY_WAIT
+                    or (_groq_token_limit is not None and required > _groq_token_limit)):
+                return response
+            audit["rate_limit_retries"].append({"http_status": 429, "wait_seconds": round(wait, 2)})
+            retry_wait += wait
+            sleep(wait)

@@ -36,6 +36,9 @@ def enrich_final_page_contact(result, tasks, catalog):
     final = max(census)
     matches = [row for row in catalog.values() if row["kind"] == "unit" and row["page"] == final
                and row["payload"].get("kind") in {"text", "footer"} and ADDRESS.search(row.get("raw_text") or "")]
+    scoped = [row for row in matches if row["payload"].get("attributes", {}).get("scoped_ocr_line")]
+    if scoped:
+        matches = scoped
     if not 1 <= len(matches) <= 16:
         return
     extras = {row["id"]: row for row in matches}
@@ -61,8 +64,15 @@ def enrich_narrative_evidence(result, tasks, catalog, edges):
     if not any(any(narrative_requirements(spec)) for spec in tasks):
         return result
     pages = defaultdict(list)
+    scoped_audit = defaultdict(list)
+    audit_from_scopes = False
     for row in catalog.values():
         payload = row.get("payload", {})
+        attrs = payload.get("attributes", {})
+        if attrs.get("audit_scope_pending"):
+            audit_from_scopes = True
+        if attrs.get("audit_passage") and attrs.get("scoped_ocr_line"):
+            scoped_audit[attrs["audit_passage"]].append(row)
         box = payload.get("bbox")
         if (row.get("kind") == "unit" and isinstance(row.get("page"), int)
                 and payload.get("kind") in {"text", "heading", "footnote", "footer"}
@@ -123,15 +133,7 @@ def enrich_narrative_evidence(result, tasks, catalog, edges):
         selected = []
         additions = set()
 
-        def admit(label, anchors, limit, validate=lambda rows: True):
-            if len(anchors) != 1:
-                issues.append({"passage": label, "reason": "anchor_missing_or_ambiguous",
-                               "matches": len(anchors)})
-                return
-            rows = passage(anchors[0], limit)
-            if not rows or not validate(rows):
-                issues.append({"passage": label, "reason": "passage_incomplete"})
-                return
+        def admit_rows(label, rows):
             # Include all direct raw evidence before assigning priority.
             bundle = set()
             for row in rows:
@@ -144,6 +146,17 @@ def enrich_narrative_evidence(result, tasks, catalog, edges):
             selected.extend(row["id"] for row in rows)
             additions.update(bundle)
 
+        def admit(label, anchors, limit, validate=lambda rows: True):
+            if len(anchors) != 1:
+                issues.append({"passage": label, "reason": "anchor_missing_or_ambiguous",
+                               "matches": len(anchors)})
+                return
+            rows = passage(anchors[0], limit)
+            if not rows or not validate(rows):
+                issues.append({"passage": label, "reason": "passage_incomplete"})
+                return
+            admit_rows(label, rows)
+
         if restatement:
             comparative_pages = set()
             for identifier in item.get("supplemental_record_ids", []):
@@ -153,10 +166,23 @@ def enrich_narrative_evidence(result, tasks, catalog, edges):
                         and attrs.get("verification_state") == "independently_verified"
                         and attrs.get("periods") and isinstance(row.get("page"), int)):
                     comparative_pages.add(row["page"])
-            admit("restatement_footnote",
-                  find(r"^\s*(?:\d+[.)]?|\[\d+\])\s+.*restated", comparative_pages), 5)
+            notes = find(r"^\s*(?:\d+[.)]?|\[\d+\])\s+.*restated", comparative_pages)
+            verified_notes = [note for note in notes if note["payload"].get("kind") == "footnote"
+                              and note["payload"].get("attributes", {}).get("verification_state")
+                              == "independently_verified"]
+            admit("restatement_footnote", verified_notes or notes, 5)
 
-        if audit:
+        if audit and (audit_from_scopes or scoped_audit):
+            for label in ("opinion", "definition", "qualification", "additions"):
+                rows = scoped_audit[label]
+                attrs = [row["payload"]["attributes"] for row in rows]
+                if (not rows or {a.get("audit_size") for a in attrs} != {len(rows)}
+                        or len({a.get("audit_anchor") for a in attrs}) != 1
+                        or {a.get("audit_index") for a in attrs} != set(range(len(rows)))):
+                    issues.append({"passage": label, "reason": "independent_passage_incomplete"})
+                    continue
+                admit_rows(label, sorted(rows, key=lambda row: row["payload"]["attributes"]["audit_index"]))
+        elif audit:
             heading = find(r"^Opinion on (?:the )?financial statements$")
             heading_pages = {row["page"] for row in heading}
             opinion = find(r"^In (?:my|our) opinion[, ]+(?:the )?financial statements\s*:",

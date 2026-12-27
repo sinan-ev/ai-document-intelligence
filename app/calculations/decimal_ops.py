@@ -107,6 +107,9 @@ def require_compatible_operands(operands):
         raise VerificationError("incompatible_scope_unit_currency_or_period")
 
 
+MONTHS = "january february march april may june july august september october november december".split()
+
+
 @measured(11, "decimal_calculation")
 def reconcile(operands: list[Operand], equation: str | None = None, *, directions: tuple[int, ...] = ()):
     """Check a control total against components using verified directions."""
@@ -151,7 +154,7 @@ def equation_directions(operands, equation):
 
 
 @measured(11, "decimal_calculation")
-def calculate(operation: Operation, operands: list[Operand], *, annual=False):
+def calculate(operation: Operation, operands: list[Operand], *, annual=False, monthly_counts=False):
     if not 2 <= len(operands) <= 32 or (operation not in {"sum", "mean"} and len(operands) != 2):
         raise VerificationError("operation_arity")
     require_compatible_operands(operands)
@@ -161,6 +164,11 @@ def calculate(operation: Operation, operands: list[Operand], *, annual=False):
     if operation in {"percent_change", "absolute_change"}:
         before = period_key(first.periods[-1])
         after = period_key(last.periods[-1])
+        if monthly_counts:
+            if annual or first.dimensions() != ("count", None, None) or any(
+                    len(o.periods) != 1 or o.periods[0].lower() not in MONTHS for o in operands):
+                raise VerificationError("incompatible_time_series")
+            before, after = (MONTHS.index(o.periods[0].lower()) for o in operands)
         if (not same_metric or before is None or after is None or after <= before
                 or (annual and after != before + 1)):
             raise VerificationError("incompatible_time_series")

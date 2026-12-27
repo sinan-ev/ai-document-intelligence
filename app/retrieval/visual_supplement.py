@@ -7,10 +7,64 @@ def normalize(value):
     return " ".join(re.findall(r"\w+", (value or "").casefold()))
 
 
+VISUAL_TITLE = r"(?:the )?at[ -]a[ -]glance(?: visual| chart| figure)?"
+VISUAL_COMMAND = r"(?:identify|extract|report|list|provide|give|state)"
+METRIC_LABEL = re.compile(r"[\w]+(?:[ -][\w]+)*", re.UNICODE)
+
+
+def requested_visual_metrics(request, period):
+    """Accept a complete explicit metric list, with a single common period."""
+    from app.calculations.decimal_ops import period_bounds
+    from app.planning.source_bindings import normalize_source_text
+
+    text = normalize_source_text(request)
+    lead, _, qualifiers = text.partition(".")
+    match = re.fullmatch(rf"from {VISUAL_TITLE},\s*{VISUAL_COMMAND}\s+(.+?)\s*\??", lead)
+    if not match:
+        match = re.fullmatch(rf"{VISUAL_COMMAND}\s+(.+?)\s+from {VISUAL_TITLE}\s*\??", lead)
+    if not match:
+        return []
+    # Recognize follow-up instructions about units and a separate comparison
+    # label. Other scope modifiers require the ordinary verification path.
+    if qualifiers.strip() and not re.fullmatch(
+        r"\s*(?:(?:preserve|include|retain|show) (?:the )?units(?:[.,]?\s+and\s+|\.\s*|$))?"
+        r"(?:(?:distinguish (?:them|these metrics) from|exclude|do not include) [\w -]+[.?!]?)?\s*",
+        qualifiers,
+    ):
+        return []
+    population = re.fullmatch(r"(.+?)\s+(?:for|in)\s+((?:fy\s*)?\d{4}(?:\s*[-/]\s*(?:\d{4}|\d{2}))?)", match[1])
+    if not population:
+        return []
+    try:
+        bounds = period_bounds(re.sub(r"^fy\s*", "", population[2], flags=re.I))
+        planned = period_bounds(re.sub(r"^fy\s*", "", period.strip(), flags=re.I))
+    except ValueError:
+        return []
+    if not bounds or bounds[0] > bounds[1] or bounds != planned:
+        return []
+    labels = re.split(r",\s*(?:and\s+)?|\s+and\s+", population[1])
+    terms = [normalize(label.strip(" \"“”")) for label in labels]
+    if (not 0 < len(terms) <= 12 or len(set(terms)) != len(terms)
+            or any(not METRIC_LABEL.fullmatch(label.strip(" \"“”")) for label in labels)
+            or any(not any(char.isalpha() for char in term) or re.search(
+                r"\b(?:and|or|versus|vs|excluding|except|without|compared|against|from|for|in|not|only)\b", term
+            ) for term in terms)):
+        return []
+    if qualifiers:
+        excluded = re.search(r"(?:\bfrom|\bexclude|\bdo not include) ([\w -]+)", qualifiers)
+        if excluded and normalize(excluded[1]) in terms:
+            return []
+    return terms
+
+
 def visual_terms(spec):
     objective = normalize(spec.get("objective"))
     if (spec.get("kind") != "retrieve" or spec.get("required_operations")
             or len(spec.get("periods", [])) != 1 or "at a glance" not in objective):
+        return []
+    if spec.get("bound_source_request"):
+        return requested_visual_metrics(spec["bound_source_request"], spec["periods"][0])
+    if spec.get("source_requests"):
         return []
     terms = []
     for phrase in spec.get("search_terms", []):

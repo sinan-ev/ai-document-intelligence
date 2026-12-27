@@ -84,6 +84,79 @@ def test_unknown_region_probe_without_authenticated_image_stays_unresolved():
     assert record.status == "failed" and record.reason == "required_image_unavailable"
 
 
+def test_current_extraction_publishes_revalidated_receipt_without_ocr(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app.core.config import Settings
+    from app.extraction import service
+    from app.preprocessing.service import analysis_request, analysis_revision, stage_manifest
+    from app.schemas.extracted_pdf import ExtractedPage, ExtractedPdf, SourceElement
+    from app.schemas.pdf_analysis import AnalysisOptions, PdfAnalysis
+
+    settings = Settings(_env_file=None, data_dir=tmp_path)
+    run_id, document_id = uuid4(), uuid4()
+    page_id = f"{document_id.hex}:1"
+    region_id = f"{page_id}:1"
+    bbox = (10, 10, 80, 50)
+    digest, image_digest = "a" * 64, "b" * 64
+    options = AnalysisOptions()
+    analysis = PdfAnalysis(
+        run_id=run_id, document_id=document_id, sha256=digest, options=options,
+        status="analyzed", page_count=1, coverage_complete=True, duration_ms=0,
+        pages=[dict(
+            page_id=page_id, page_index=0, page_number=1, status="analyzed", content="unknown",
+            source_box=(0, 0, 100, 80), duration_ms=0,
+            artifacts=[dict(name="p1-raw.png", sha256=image_digest, size_bytes=100, width=100, height=80,
+                            source_to_image=(1, 0, 0, 1, 0, 0), image_to_source=(1, 0, 0, 1, 0, 0),
+                            operations=["render"])],
+            regions=[dict(region_id=region_id, bbox=bbox, kind="unknown", inferred=True, uncertainty=[],
+                          visual_classification="ambiguous", plan=dict(
+                              primary=None, reason="ambiguous", capabilities=["region_review"], availability="blocked"))],
+        )],
+    )
+    analysis_dir = settings.processed_dir / "pdf-analysis" / run_id.hex / analysis_revision(
+        analysis_request(settings, run_id, document_id, digest, options))
+    analysis_dir.mkdir(parents=True)
+    raw = analysis.model_dump_json().encode()
+    stage_manifest(analysis_dir, raw)
+    analysis_hash = sha256(raw).hexdigest()
+    planned, _ = service.plan_jobs(analysis)
+    region = planned[page_id][region_id]
+    region.status, region.reason = "failed", "unknown_region_independent_conflict"
+    scope = f"{region_id}:probe"
+    for tool, label in (("PaddleOCR", "ocr_line"), ("Tesseract", "ocr_word")):
+        region.attempts.append(Attempt(tool=tool, status="extracted", scope_id=scope, scope_bbox=bbox,
+                                       input_artifact_sha256=image_digest))
+        region.elements.append(SourceElement(element_id=f"{scope}:{tool}:1", kind="text", label=label,
+                                             raw_text="(125)", bbox=(20, 20, 40, 30)))
+    previous = ExtractedPdf(run_id=run_id, document_id=document_id, sha256=digest,
+                            analysis_sha256=analysis_hash, page_count=1, status="partial", duration_ms=0,
+                            pages=[ExtractedPage(page_id=page_id, page_number=1, status="partial",
+                                                 regions=list(planned[page_id].values()))])
+    old_dir = settings.processed_dir / "pdf-extraction" / run_id.hex / service.extraction_revision(
+        settings, analysis_hash, version=service.REVALIDATABLE_EXTRACTION_REVISION)
+    old_dir.mkdir(parents=True)
+    old_bytes = previous.model_dump_json().encode()
+    service.stage_extraction_receipt(old_dir, old_bytes)
+    receipt = SimpleNamespace(detected_type="application/pdf", integrity=SimpleNamespace(sha256=digest))
+    monkeypatch.setattr(service.PdfAnalysisService, "analyze", lambda *args: analysis)
+    monkeypatch.setattr(service, "open_clean_attachment_receipt", lambda *args: nullcontext((None, receipt)))
+    monkeypatch.setattr(service, "run_jobs", lambda *args, **kwargs: pytest.fail("Unexpected extraction job"))
+    monkeypatch.delenv("DOCINTEL_PAUSE_NEW_EXTRACTION", raising=False)
+
+    extraction = service.PdfExtractionService(settings)
+    current = extraction.extract(run_id, document_id)
+    recovered = next(item for item in current.pages[0].regions if item.region_id == region_id)
+    assert recovered.status == "extracted"
+    assert recovered.elements[-2].raw_text == "(125)"
+    assert recovered.elements[-1].supporting
+    assert extraction.extract(run_id, document_id) == current
+    assert service.read_extraction_receipt(old_dir) == old_bytes
+
+
 def test_unknown_region_ocr_probe_gets_one_independent_retry_and_requires_agreement():
     from app.extraction.service import materialize, unknown_probe_agreement
 
@@ -227,6 +300,143 @@ def test_unknown_probe_recognizes_segmentation_but_does_not_admit_disagreement()
                line("PaddleOCR", 2, "balance", (35, 1, 80, 11))]
     assert unknown_probe_agreement(reverse)
     assert not reverse[0].supporting and all(item.supporting for item in reverse[1:])
+
+
+@pytest.mark.parametrize("variant", ["agreement", "changed_sign", "extra_word", "missing_word",
+                                     "wrong_coordinates", "wrong_scope", "unresolved_scope", "missing_engine",
+                                     "wrong_artifact"])
+def test_finish_unknown_probe_reconciles_tesseract_words_per_scope(variant):
+    from types import SimpleNamespace
+
+    from app.extraction.service import finish_pages, materialize
+
+    page = SimpleNamespace(page_id="page", page_number=1, regions=[], status="analyzed", content="unknown")
+    scope = (0, 0, 100, 20)
+    record = ExtractionRegion(region_id="region", bbox=scope, planned_tool="PaddleOCR",
+                              status="failed", reason="unknown_region_classification_probe")
+    job = {"key": "region:1", "region": "region", "bbox": scope, "unknown_region_probe": True}
+    records = {record.region_id: record}
+    paddle = Attempt(tool="PaddleOCR", status="extracted", scope_id=job["key"], scope_bbox=scope,
+                     input_artifact_sha256="a" * 64)
+    line = dict(kind="text", label="ocr_line", bbox=(0, 0, 85, 12), raw_text="Variance -125")
+    retry = materialize({job["key"]: (paddle, [line])}, records, {"PaddleOCR": [job]})
+    tess = Attempt(tool="Tesseract", status="extracted", scope_id=job["key"], scope_bbox=scope,
+                   input_artifact_sha256="a" * 64)
+    words = [dict(kind="text", label="ocr_word", bbox=(1, 1, 54, 11), raw_text="Variance"),
+             dict(kind="text", label="ocr_word", bbox=(60, 1, 84, 11), raw_text="-125")]
+    if variant == "changed_sign":
+        words[1]["raw_text"] = "125"
+    if variant == "wrong_coordinates":
+        words[1]["bbox"] = (60, 13, 84, 20)
+    if variant == "extra_word":
+        words.append(dict(words[1], bbox=(90, 1, 98, 11)))
+    if variant == "missing_word":
+        words.pop()
+    if variant == "wrong_scope":
+        other_job = dict(job, key="region:2")
+        retry = {"Tesseract": [other_job]}
+        tess.scope_id = other_job["key"]
+    if variant == "wrong_artifact":
+        tess.input_artifact_sha256 = "b" * 64
+    if variant != "missing_engine":
+        materialize({tess.scope_id: (tess, words)}, records, retry, fallback=True)
+    if variant in {"unresolved_scope", "agreement"}:
+        for attempt in (paddle, tess):
+            status = "blank" if variant == "agreement" else "extracted"
+            record.attempts.append(attempt.model_copy(update={"scope_id": "region:3", "status": status}))
+
+    finished, = finish_pages(SimpleNamespace(pages=[page]), {page.page_id: records})
+    if variant == "agreement":
+        assert finished.status == "extracted"
+        assert record.reason == "verified_unknown_region_ocr_agreement"
+        primary, *support = record.elements
+        assert not primary.supporting and all(item.supporting for item in support)
+        assert primary.attributes["independent_ocr_readings"] == [item.element_id for item in support]
+        assert all(item.attributes["verification_state"] == "independently_verified" for item in record.elements)
+    else:
+        assert finished.status == "partial"
+        assert record.reason == "unknown_region_independent_conflict"
+        assert all("independent_ocr_match" not in item.attributes for item in record.elements)
+
+
+@pytest.mark.parametrize("variant", ["ordered", "different_line", "inside_neighbor", "reversed_order",
+                                     "missing_order", "changed_value", "two_paddle_candidates"])
+def test_unknown_probe_word_box_overlap_requires_corroborated_order(variant):
+    from app.extraction.service import unknown_probe_agreement
+    from app.schemas.extracted_pdf import SourceElement
+
+    paddle = SourceElement(element_id="region:1:PaddleOCR:1", kind="text", label="ocr_line",
+                           bbox=(0, 0, 80, 14), raw_text="Variance -125")
+    left = SourceElement(element_id="region:1:Tesseract:1", kind="text", label="ocr_word",
+                         bbox=(1, 1, 48, 12), raw_text="Variance", attributes=dict(block=1, paragraph=1, line=1))
+    right = SourceElement(element_id="region:1:Tesseract:2", kind="text", label="ocr_word",
+                          bbox=(44, 2, 74, 12), raw_text="-125", attributes=dict(block=1, paragraph=1, line=1))
+    readings = [paddle, right, left]
+    if variant == "different_line":
+        right.attributes["line"] = 2
+    if variant == "inside_neighbor":
+        right.bbox = (30, 2, 50, 12)
+    if variant == "reversed_order":
+        left.element_id, right.element_id = right.element_id, left.element_id
+    if variant == "missing_order":
+        right.attributes.pop("line")
+    if variant == "changed_value":
+        right.raw_text = "125"
+    if variant == "two_paddle_candidates":
+        readings.append(paddle.model_copy(update={"element_id": "region:1:PaddleOCR:2"}))
+
+    assert unknown_probe_agreement(readings) == (variant == "ordered")
+    if variant == "ordered":
+        assert paddle.attributes["independent_ocr_readings"] == [left.element_id, right.element_id]
+        assert left.supporting and right.supporting
+    else:
+        assert all("independent_ocr_match" not in item.attributes for item in readings)
+
+
+@pytest.mark.parametrize("case", ["sideways", "upright", "different_crop", "nonnumeric"])
+def test_unknown_ocr_probe_routes_only_a_scoped_sideways_table_candidate(case):
+    from types import SimpleNamespace
+
+    from app.extraction.service import sideways_probe_table_jobs
+    from app.schemas.extracted_pdf import SourceElement
+
+    box = (0, 0, 150, 200)
+    scope = "page:r1:1"
+    record = ExtractionRegion(region_id="page:r1", bbox=box, status="failed",
+                              reason="unknown_region_classification_probe")
+    for index in range(9):
+        y = index * 10
+        bounds = (10, y, 18, y+24) if case != "upright" else (10, y, 60, y+8)
+        record.elements.append(SourceElement(element_id=f"{scope}:PaddleOCR:{index+1}", kind="text",
+                                             label="ocr_line", bbox=bounds,
+                                             raw_text="1,255" if case != "nonnumeric" else "expenditure"))
+    record.attempts = [Attempt(tool=tool, status="extracted", scope_id=scope, scope_bbox=box,
+                               input_artifact_sha256="a" * 64) for tool in ("PaddleOCR", "Tesseract")]
+    if case == "different_crop":
+        record.attempts[-1].input_artifact_sha256 = "b" * 64
+    artifact = SimpleNamespace(name="page-raw.png", model_dump=lambda **kwargs: {"name": "page-raw.png"})
+    page = SimpleNamespace(page_id="page", page_number=2, artifacts=[artifact])
+    jobs = sideways_probe_table_jobs(SimpleNamespace(pages=[page]), {"page": {record.region_id: record}})
+    if case == "sideways":
+        job, = jobs
+        assert job["bbox"] == job["table_bbox"] == box
+        assert job["orientation_correction_degrees"] == -90
+    else:
+        assert not jobs
+
+
+def test_empty_quarter_turn_table_retries_the_opposite_direction():
+    from app.extraction.service import opposite_table_jobs
+
+    box = (0, 0, 100, 200)
+    record = ExtractionRegion(region_id="grid", bbox=box, status="failed", reason="structured_table_missing",
+                              attempts=[Attempt(tool="Docling", status="empty", scope_id="grid:1", scope_bbox=box)])
+    job = dict(key="grid:1", region="grid", bbox=box, table_bbox=box, artifact={"name": "page.png"},
+               orientation_correction_degrees=90)
+    retry, = opposite_table_jobs({"grid": record}, {"Docling": [job]})["Docling"]
+    assert retry["orientation_correction_degrees"] == -90
+    assert retry["bbox"] == job["bbox"]
+    assert not opposite_table_jobs({"grid": record}, {"Docling": [dict(job, orientation_correction_degrees=0)]})
 
 
 def test_worker_failure_diagnostic_is_bounded_and_omits_exception_text():

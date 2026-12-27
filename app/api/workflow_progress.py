@@ -3,7 +3,7 @@
 import json
 from datetime import datetime, timezone
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from app.core.performance import STAGES
@@ -55,8 +55,21 @@ class WorkflowProgress:
         draft = self.path.with_name(f"{self.path.stem}.{uuid4().hex}.pending")
         check_path(self.path)
         write_artifact(draft, [json.dumps(self.snapshot(), allow_nan=False).encode()])
-        with PROGRESS_IO:
-            draft.replace(self.path)
+        # Windows can temporarily deny atomic replacement when
+        # another process holds a file handle without delete sharing.
+        # Preserve the verified draft and retry only permission errors.
+        delays = (0.05, 0.10, 0.20, 0.40, 0.80, 1.00)
+        for attempt in range(len(delays) + 1):
+            try:
+                with PROGRESS_IO:
+                    check_path(draft)
+                    check_path(self.path)
+                    draft.replace(self.path)
+                break
+            except PermissionError:
+                if attempt == len(delays):
+                    raise
+                sleep(delays[attempt])
 
     def activity(self, label):
         self.data["stage"] = label

@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from decimal import Decimal
 from math import isfinite
 
@@ -20,6 +21,8 @@ from scripts.fetch_bge_reranker import REVISION as RERANKER_REVISION
 
 LIMIT = 16
 EXACT_LIMIT = LIMIT * 2
+CANDIDATE_TASK_BATCH = 2
+RETRIEVAL_FETCH_BATCH = 128
 MODEL_RESOURCE_FIELDS = (
     "requested_device", "compute_device", "fallback_reason", "launch_available_ram_bytes",
     "launch_free_vram_bytes", "peak_reserved_vram_bytes", "peak_process_commit_bytes",
@@ -30,6 +33,15 @@ CONTEXT_LINKS = {
     "column_headers", "footnotes", "referenced_by", "cells", "unit_context",
     "chart_series", "diagram_connects_to",
 }
+
+
+@contextmanager
+def retrieval_read(engine):
+    with engine.begin() as db:
+        # Large revision scans and hybrid unions must fit a local server's DSM.
+        # The setting expires when this transaction returns the pooled connection.
+        db.exec_driver_sql("SET LOCAL max_parallel_workers_per_gather = 0")
+        yield db
 
 
 def rrf(channels):
@@ -104,21 +116,23 @@ def batch_candidates(engine, revision_id, tasks, vectors):
     collected = [([], [], set()) for _ in unique]
     if unique:
         record("relational_searches_reused", len(keys) - len(unique))
-        with engine.connect() as db:
-            # Bound statement size and planning cost for wide task populations.
-            for start in range(0, len(unique), 8):
-                parts = [statement for index, (inputs, vector) in enumerate(unique[start:start+8], start)
+        with retrieval_read(engine) as db:
+            for start in range(0, len(unique), CANDIDATE_TASK_BATCH):
+                batch = unique[start:start + CANDIDATE_TASK_BATCH]
+                parts = [statement for index, (inputs, vector) in enumerate(batch, start)
                          for statement in candidate_statement(index, revision_id, inputs, vector)]
                 if not parts:
                     continue
                 combined = union_all(*parts).subquery()
-                for index, channel, key, _ in db.execute(select(combined).order_by(
+                statement = select(combined).order_by(
                     combined.c.task, combined.c.channel, combined.c.priority, combined.c.id,
-                )):
-                    if channel == 2:
-                        collected[index][channel].add(key)
-                    else:
-                        collected[index][channel].append(key)
+                ).execution_options(yield_per=RETRIEVAL_FETCH_BATCH)
+                with db.execute(statement) as rows:
+                    for index, channel, key, _ in rows:
+                        if channel == 2:
+                            collected[index][channel].add(key)
+                        else:
+                            collected[index][channel].append(key)
     by_key = dict(zip(unique, collected, strict=True))
     return [by_key[key] for key in keys]
 
@@ -128,13 +142,16 @@ def relational_candidates(engine, revision_id, task, vector):
 
 
 def read_evidence(engine, revision_id):
-    with engine.connect() as db:
-        evidence = {row["id"]: dict(row) for row in db.execute(
-            select(records).where(records.c.revision_id == revision_id)).mappings()}
-        edges = [tuple(row) for row in db.execute(select(
+    with retrieval_read(engine) as db:
+        statement = select(records).where(records.c.revision_id == revision_id)
+        with db.execute(statement.execution_options(yield_per=RETRIEVAL_FETCH_BATCH)) as rows:
+            evidence = {row["id"]: dict(row) for row in rows.mappings()}
+        statement = select(
             links.c.source_id, links.c.target_id, links.c.kind, links.c.evidence_id)
-            .where(links.c.revision_id == revision_id)
-            .order_by(links.c.source_id, links.c.target_id, links.c.kind, links.c.evidence_id))]
+        statement = statement.where(links.c.revision_id == revision_id).order_by(
+            links.c.source_id, links.c.target_id, links.c.kind, links.c.evidence_id)
+        with db.execute(statement.execution_options(yield_per=RETRIEVAL_FETCH_BATCH)) as rows:
+            edges = [tuple(row) for row in rows]
     return evidence, edges
 
 
@@ -320,7 +337,7 @@ def retrieve_plan(engine, settings, revision_id, plan, *, use_graph=True, use_re
     reconstruction = revisions.c.manifests["reconstruction"]
     email_ids = func.jsonb_path_query_array(
         reconstruction["units"], cast('$[*] ? (@.kind == "email").id', JSONPATH))
-    with engine.connect() as db:
+    with retrieval_read(engine) as db:
         source_ids, unresolved, exceptions, failures = db.execute(select(
             email_ids, reconstruction["unresolved"], revisions.c.manifests["chunking"]["source_exceptions"],
             revisions.c.manifests["chunking"]["failures"],

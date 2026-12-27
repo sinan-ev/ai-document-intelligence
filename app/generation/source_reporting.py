@@ -54,15 +54,15 @@ def deterministic_final_page_contact(task_id, task, sources, scopes, aliases, bl
         for raw_id in row["payload"]["evidence"]:
             reading = sources[revision, "raw:" + raw_id]
             box = reading.get("payload", {}).get("bbox")
-            engine = re.search(r":(Tesseract|PaddleOCR|Docling):(?:\d+|full-page:\d+)$", raw_id)
+            engine = re.fullmatch(r"(.+):(Tesseract|PaddleOCR|Docling):(\d+|full-page:\d+)", raw_id)
             if engine and box and area(box) and reading["page"] == row["page"] and found == ADDRESS.findall(
                 reading.get("raw_text") or ""
             ):
-                proof.append((key, engine[1], box))
+                proof.append((key, engine[1], engine[2], engine[3].startswith("full-page:"), box))
     if len(matches) != 1:
         return None
-    pairs = [(a, b) for a in proof for b in proof if a[1] != b[1]
-             and area(intersection(a[2], b[2])) >= .65 * min(area(a[2]), area(b[2]))]
+    pairs = [(a, b) for a in proof for b in proof if a[1] == b[1] and a[2] != b[2] and a[3] == b[3]
+             and area(intersection(a[4], b[4])) >= .65 * min(area(a[4]), area(b[4]))]
     if not pairs:
         return None
     aliases_by_key = {key: alias for alias, key in aliases.items()}
@@ -162,7 +162,26 @@ def verified_literal(key, sources, blocked, *, visual):
     def compact(value):
         return "".join((value or "").split())
     matching, corrected, tools, authenticated_hashes, comparative_engines = set(), set(), set(), set(), set()
+    scoped_words = set()
+    if visual and attrs.get("scoped_word_proof"):
+        from app.reconstruction.document import scoped_word_agreement
+        from app.schemas.extracted_pdf import SourceElement
+
+        observations = [sources[key[0], "raw:" + rid] for rid in payload["evidence"]]
+        if any(item["page"] != row["page"] for item in observations):
+            raise VerificationError("literal_report_independent_readings_unverified")
+        lines = [SourceElement.model_validate(item["payload"]) for item in observations
+                 if item["payload"].get("label") == "ocr_line"]
+        words = [SourceElement.model_validate(item["payload"]) for item in observations
+                 if item["payload"].get("label") == "ocr_word"]
+        if (len(lines) != 1 or len(observations) != len(words) + 1
+                or not (scoped_words := set(scoped_word_agreement(lines[0], words, compact_spacing=True)))):
+            raise VerificationError("literal_report_independent_readings_unverified")
+        matching.update(scoped_words)
+        comparative_engines.add("Tesseract")
     for rid in payload["evidence"]:
+        if rid in scoped_words:
+            continue
         source_key = key[0], "raw:" + rid
         source = sources[source_key]
         source_attrs = source.get("payload", {}).get("attributes", {})
@@ -479,7 +498,7 @@ def deterministic_table_report(task_id, task, allowed, sources, scopes, aliases,
     if not groups or "total" not in objective.split():
         return unavailable("combined_total_request_unconfirmed")
     requested_groups = [groups[1], groups[2]]
-    terms = list(dict.fromkeys(
+    terms = explicit_total_columns(task, requests, requested_groups) or list(dict.fromkeys(
         normalize(item) for item in task.get("search_terms", [])
         if normalize(item).startswith("total ") and normalize(item) in objective
     ))
@@ -718,10 +737,10 @@ def deterministic_visual_report(task_id, task, allowed, sources, scopes, aliases
         line = f"{label}: {sources[key]['raw_text']} (PDF page {sources[key]['page']})"
         if not attrs.get("periods"):
             line += " — the individual visual card does not explicitly state its period."
-        if ("per capita" in normalize(task.get("scope")) and "per capita" not in normalize(label)
-                and re.search(r"\bgdp growth\b", normalize(label))):
-            line += " This card measures overall GDP growth, distinct from GDP per capita growth."
         lines.append(line)
+    if distinction := re.search(r"\bdistinguish (?:them|these metrics) from ([\w -]+)[.?!]?\s*$",
+                                task.get("bound_source_request", ""), re.I):
+        lines.append(f"The request identifies {distinction[1]} as a separate metric.")
     cited = list(dict.fromkeys(cited))
     aliases_by_key = {key: alias for alias, key in aliases.items()}
     if len(cited) > 24 or any(key not in verification_scope or key not in aliases_by_key for key in cited):

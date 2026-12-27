@@ -1,6 +1,9 @@
 from copy import deepcopy
 
-from app.retrieval.visual_supplement import enrich_visual_evidence
+import pytest
+
+from app.generation.request_checks import verification_tasks
+from app.retrieval.visual_supplement import enrich_visual_evidence, visual_terms
 
 
 def fixture():
@@ -82,3 +85,46 @@ def test_visual_metric_survives_query_prefix_and_period_suffix():
     tasks[0]["search_terms"] = ["at-a-glance chart revenue growth 2025"]
     enrich_visual_evidence(result, tasks, catalog, [])
     assert "fact:value" in result["results"][0]["supplemental_record_ids"]
+
+
+def exact_visual_task(quote, *, periods=(), disposition="applicable"):
+    task = {"kind": "retrieve", "objective": "Extract the at-a-glance visual",
+            "periods": list(periods), "source_ids": ["email:1"], "source_requests": [quote],
+            "search_terms": ['at-a-glance" "revenue" "costs" "margin']}
+    return verification_tasks({"tasks": [task], "requests": [
+        {"source_id": "email:1", "request": quote, "status": disposition}
+    ]})[0]
+
+
+@pytest.mark.parametrize("qualifier", [
+    "Preserve the units and distinguish them from operating margin.",
+    "Exclude operating margin.",
+])
+def test_bound_visual_request_recovers_labels_from_combined_planner_term(qualifier):
+    quote = ("From the at-a-glance visual, identify revenue growth, cost inflation and net sales "
+             "for 2024–25. " + qualifier)
+    assert visual_terms(exact_visual_task(quote)) == ["revenue growth", "cost inflation", "net sales"]
+
+
+@pytest.mark.parametrize("quote", [
+    "From the at-a-glance visual, identify revenue growth or net sales for 2024–25.",
+    "From the at-a-glance visual, identify revenue growth versus net sales for 2024–25.",
+    "From the at-a-glance visual, identify net sales for 2024–25. Exclude net sales.",
+    "From the at-a-glance visual, identify net sales for 2024–25. Use the overseas division only.",
+    "From the at-a-glance visual, identify sales for 2023–24 and revenue for 2024–25.",
+])
+def test_bound_visual_request_abstains_on_ambiguous_population(quote):
+    assert visual_terms(exact_visual_task(quote)) == []
+
+
+def test_visual_rejects_conflicting_period_and_inapplicable_source():
+    quote = "From the at-a-glance visual, identify net sales for 2024–25."
+    assert visual_terms(exact_visual_task(quote, periods=["2024"])) == []
+    assert visual_terms(exact_visual_task(quote, periods=["2024–25"], disposition="superseded")) == []
+
+
+def test_bound_visual_supports_fiscal_prefix_and_rejects_invalid_years():
+    quote = "From the at-a-glance visual, identify net sales for FY 2024–25."
+    assert visual_terms(exact_visual_task(quote, periods=["FY 2024–25"])) == ["net sales"]
+    invalid = quote.replace("2024–25", "0000–01")
+    assert visual_terms(exact_visual_task(invalid, periods=["0000–01"])) == []

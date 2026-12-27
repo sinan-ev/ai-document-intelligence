@@ -75,16 +75,40 @@ def deterministic_audit_narrative(task_id, task, allowed, sources, scopes, alias
         r"\b(?:additions|added|new)\b.*\b(?:risks?|key audit matters)\b"
         r"|\b(?:risks?|key audit matters)\b.*\b(?:additions|added|new)\b",
     ]
-    starts = []
-    for pattern in patterns:
-        matches = [i for i, row in enumerate(rows)
-                   if re.search(pattern, row["raw_text"].strip(), re.I)]
-        if len(matches) != 1:
+    scoped = any(row["payload"].get("attributes", {}).get("audit_passage") for row in rows)
+    if scoped:
+        passages, offset = [], 0
+        for kind in ("opinion", "definition", "qualification", "additions"):
+            passage = [row for row in rows if row["payload"].get("attributes", {}).get("audit_passage") == kind]
+            attrs = [row["payload"]["attributes"] for row in passage]
+            if (not passage or rows[offset:offset+len(passage)] != passage
+                    or len({a.get("audit_anchor") for a in attrs}) != 1
+                    or any(a.get("verification_state") != "independently_verified" or not a.get("scoped_ocr_line")
+                           or a.get("audit_index") != index or a.get("audit_size") != len(passage)
+                           for index, a in enumerate(attrs))):
+                return unavailable("independent_audit_passage_incomplete")
+            passages.append(passage)
+            offset += len(passage)
+        if offset != len(rows) or any(not re.search(pattern, p[0]["raw_text"].strip(), re.I)
+                                      for pattern, p in zip(patterns, (passages[0], passages[1], passages[-1]))):
             return unavailable("audit_section_anchor_ambiguous")
-        starts.append(matches[0])
-    if starts[0] != 0 or starts != sorted(set(starts)):
-        return unavailable("audit_section_order_invalid")
-    passages = [rows[start:end] for start, end in zip(starts, [*starts[1:], len(rows)])]
+        pages = [passage[0]["page"] for passage in passages]
+        if pages != sorted(pages) or pages[-1] - pages[1] > 2:
+            return unavailable("audit_section_order_invalid")
+        if not re.search(r"\b(?:do|does) not provide a separate opinion on these matters\b",
+                         " ".join(row["raw_text"] for row in passages[2]), re.I):
+            return unavailable("audit_qualification_unverified")
+    else:
+        starts = []
+        for pattern in patterns:
+            matches = [i for i, row in enumerate(rows)
+                       if re.search(pattern, row["raw_text"].strip(), re.I)]
+            if len(matches) != 1:
+                return unavailable("audit_section_anchor_ambiguous")
+            starts.append(matches[0])
+        if starts[0] != 0 or starts != sorted(set(starts)):
+            return unavailable("audit_section_order_invalid")
+        passages = [rows[start:end] for start, end in zip(starts, [*starts[1:], len(rows)])]
     for passage in passages:
         if (not passage or len(passage) > 10
                 or len({row["page"] for row in passage}) != 1
@@ -95,7 +119,7 @@ def deterministic_audit_narrative(task_id, task, allowed, sources, scopes, alias
         if any(not 0 <= b - a <= 32 for a, b in zip(ys, ys[1:])):
             return unavailable("audit_passage_geometry_unverified")
     definition = " ".join(row["raw_text"] for row in passages[1])
-    additions = " ".join(row["raw_text"] for row in passages[2])
+    additions = " ".join(row["raw_text"] for row in passages[-1])
     if (not re.search(r"\bassessed risks of material misstatement\b", definition, re.I)
             or not re.search(r"\b(?:prior|previous)\s+(?:year|period)\b", additions, re.I)):
         return unavailable("audit_definition_or_comparison_unverified")
@@ -116,7 +140,7 @@ def deterministic_audit_narrative(task_id, task, allowed, sources, scopes, alias
     text = [" ".join(row["raw_text"] for row in passage) for passage in passages]
     # Use the explicit opinion clause when the paragraph also lists applicable
     # legislation or other statutory duties. All lines remain available as citations.
-    if assurance := re.search(r"\bgive a true and fair view\b[^;]+(?=;)", text[0], re.I):
+    if not scoped and (assurance := re.search(r"\bgive a true and fair view\b[^;]+(?=;)", text[0], re.I)):
         text[0] = text[0].split(":", 1)[0] + ": " + assurance[0].rstrip() + "."
     finding["answer"] = "\n\n".join(text) + (
         "\n\nThe quoted definition identifies assessed audit risks. Identifying a risk "

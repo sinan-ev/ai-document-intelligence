@@ -85,6 +85,89 @@ def test_exact_retrieval_preserves_numeric_hits_and_bounds_broad_text_hits(monke
     engine.dispose()
 
 
+def test_serial_candidate_batches_preserve_rank_exact_hits_and_duplicate_tasks(monkeypatch):
+    from contextlib import contextmanager
+    from sqlalchemy import create_engine, literal, select
+    from app.retrieval import service
+
+    engine = create_engine("sqlite://")
+    batches, settings = [], []
+
+    class Connection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def exec_driver_sql(self, statement):
+            settings.append(statement)
+
+        def execute(self, statement):
+            assert statement.get_execution_options()["yield_per"] == 2
+            rows = self.connection.execute(statement)
+            batches.append(statement)
+            return rows
+
+    class Engine:
+        @contextmanager
+        def begin(self):
+            with engine.begin() as connection:
+                yield Connection(connection)
+
+    def candidates(index, _revision, task, vector):
+        for channel, priority, identifier in (
+            (0, 1, f"{task}-later"), (0, 0, f"{task}-first"),
+            (1, 0, f"{task}-vector"), (2, 0, f"{task}-numeric"),
+            (2, 0, f"{task}-literal"), (2, 0, f"{task}-numeric"),
+        ):
+            yield select(literal(index).label("task"), literal(channel).label("channel"),
+                         literal(identifier).label("id"), literal(priority).label("priority"))
+
+    monkeypatch.setattr(service, "search_inputs", lambda task: task)
+    monkeypatch.setattr(service, "candidate_statement", candidates)
+    monkeypatch.setattr(service, "RETRIEVAL_FETCH_BATCH", 2)
+    monkeypatch.setattr(service, "CANDIDATE_TASK_BATCH", 2)
+    tasks = ["a", "b", "a", "c", "d", "e"]
+    result = service.batch_candidates(Engine(), "revision", tasks, [None] * len(tasks))
+    assert settings == ["SET LOCAL max_parallel_workers_per_gather = 0"]
+    assert len(batches) == 3
+    assert result == [([f"{task}-first", f"{task}-later"], [f"{task}-vector"],
+                       {f"{task}-numeric", f"{task}-literal"}) for task in tasks]
+    engine.dispose()
+
+
+def test_read_evidence_streams_both_complete_populations(monkeypatch):
+    from contextlib import nullcontext
+    from app.retrieval import service
+
+    data = [{"id": f"r{i}", "payload": {"value": i}} for i in range(12)]
+    edges = [(f"r{i}", f"r{i+1}", "supported_by", f"r{i+1}") for i in range(11)]
+    populations = iter([data, edges])
+
+    class Rows:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def mappings(self):
+            return iter(self.rows)
+
+        def __iter__(self):
+            return iter(self.rows)
+
+    class Connection:
+        def execute(self, statement):
+            assert statement.get_execution_options()["yield_per"] == 3
+            return Rows(next(populations))
+
+    monkeypatch.setattr(service, "retrieval_read", lambda _: nullcontext(Connection()))
+    monkeypatch.setattr(service, "RETRIEVAL_FETCH_BATCH", 3)
+    assert service.read_evidence(None, "revision") == ({row["id"]: row for row in data}, edges)
+
+
 def test_retrieval_keeps_related_sibling_values_without_global_financial_context():
     from types import SimpleNamespace
 

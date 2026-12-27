@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from time import perf_counter
 
+from app.extraction.image_geometry import bounding_box, rectangle
 from app.extraction.service import area, intersection
 from app.schemas.prepared_document import Outcome, Reconstruction, ReviewedReading, Unit
 
@@ -53,11 +54,57 @@ def numeric_attributes(text):
     return {"numeric_literal": literal, "sign": sign, **({"unit": "percent"} if unsigned.endswith("%") else {})}
 
 
-def visual_card_facts(elements, units, page, outcomes):
+def failed_table_card_scopes(regions):
+    """Identify the matched cropped picture/flat OCR pair from a failed table route."""
+    deferred, scoped = set(), {}
+    for region in regions:
+        if region.reason != "structured_table_missing":
+            continue
+        deferred.update(e.element_id for e in region.elements)
+        attempts = [a for a in region.attempts if a.error == "structured_table_missing" and a.scope_id
+                    and a.status == "failed" and a.input_artifact_sha256 and area(a.scope_bbox)]
+        docling = [a for a in attempts if a.tool == "Docling"]
+        if len(docling) != 1:
+            continue
+        source, = docling
+        matched = [a for a in attempts if a.tool == "PP-StructureV3" and a.scope_id == source.scope_id
+                   and a.scope_bbox == source.scope_bbox]
+        if len(matched) != 1:
+            continue
+        picture, words = [], []
+        for element in region.elements:
+            parts = element.element_id.rsplit(":", 2)
+            if (parts[0] != source.scope_id or len(parts) != 3 or not element.raw_text
+                    or element.kind != "text" or not occupies(element, source.scope_bbox)):
+                continue
+            if parts[1] == "Docling":
+                picture.append(element)
+            elif parts[1] == "PP-StructureV3" and element.label == "table_crop_ocr":
+                words.append(element)
+        scoped.update((value.element_id, (picture, words)) for value in picture)
+    return deferred, scoped
+
+
+def visual_card_facts(elements, units, page, outcomes, regions=()):
     """Link OCR-corroborated visual-card values to one nearby, same-figure label."""
     by_id = {item.element_id: item for item in elements}
     by_unit = {unit.id: unit for unit in units}
     used = set()
+    deferred, scopes = failed_table_card_scopes(regions)
+
+    def below(value, label, *, isolated=False):
+        left, right = value.bbox, label.bbox
+        horizontal = min(left[2], right[2]) - max(left[0], right[0])
+        smaller = min(left[2] - left[0], right[2] - right[0])
+        if horizontal < .55 * smaller or not -2 <= right[1] - left[3] <= 45:
+            return False
+        return not isolated or (left[0] < (right[0]+right[2])/2 < left[2]
+                                and right[0] < (left[0]+left[2])/2 < right[2])
+
+    def bounded(reading, words):
+        box = reading.bbox
+        return [word for word in words if box[0] <= (word.bbox[0]+word.bbox[2])/2 <= box[2]
+                and box[1] <= (word.bbox[1]+word.bbox[3])/2 <= box[3]]
 
     def engine(element_id):
         parts = element_id.rsplit(":", 2)
@@ -82,31 +129,38 @@ def visual_card_facts(elements, units, page, outcomes):
         if (not value.raw_text or not value.bbox or not value.attributes.get("parent")
                 or not numeric_attributes(value.raw_text) or value.element_id in used):
             continue
-        peers = corroborators(value)
+        scope = scopes.get(value.element_id)
+        if value.element_id in deferred and (not scope or not value.attributes["parent"].startswith("#/pictures/")):
+            continue
+        figure_elements, words = scope if scope else (elements, [])
+        if scope:
+            peers = bounded(value, words)
+            if (len(peers) != 1 or not occupies(peers[0], value.bbox)
+                    or peers[0].raw_text.strip() != value.raw_text.strip()):
+                continue
+        else:
+            peers = corroborators(value)
         if not peers:
             continue
         # A visual panel may print its reporting period once for several cards.
         # Inherit that context only when the same figure has one unambiguous period.
-        figure_labels = [label for label in elements if label is not value and label.kind == "text"
+        figure_labels = [label for label in figure_elements if label is not value and label.kind == "text"
                          and label.raw_text and label.bbox
                          and label.attributes.get("parent") == value.attributes.get("parent")
                          and not numeric_attributes(label.raw_text)]
-        figure_periods = list(dict.fromkeys(period for label in figure_labels
-                                            for period in PERIOD.findall(label.raw_text)))
+        figure_periods = [] if scope else list(dict.fromkeys(
+            period for label in figure_labels for period in PERIOD.findall(label.raw_text)))
         choices = []
-        for label in elements:
-            if (label is value or label.kind != "text" or not label.raw_text or not label.bbox
-                    or label.attributes.get("parent") != value.attributes.get("parent")
-                    or numeric_attributes(label.raw_text)
-                    or not (PERIOD.findall(label.raw_text) or len(figure_periods) == 1 or numeric_attributes(value.raw_text).get("unit") == "currency")):
+        for label in figure_labels:
+            if not below(value, label, isolated=bool(scope)):
                 continue
             overlap = area(intersection(value.bbox, label.bbox))
-            smaller_width = min(value.bbox[2] - value.bbox[0], label.bbox[2] - label.bbox[0])
             gap = label.bbox[1] - value.bbox[3]
-            horizontal = max(0, min(value.bbox[2], label.bbox[2]) - max(value.bbox[0], label.bbox[0]))
-            if horizontal < .55 * smaller_width or gap < -2 or gap > 45:
-                continue
             choices.append((gap, -overlap, label))
+        if scope and len(choices) != 1:
+            continue
+        choices = [choice for choice in choices if PERIOD.findall(choice[2].raw_text)
+                   or len(figure_periods) == 1 or numeric_attributes(value.raw_text).get("unit") == "currency"]
         choices.sort(key=lambda item: (item[0], item[1], item[2].element_id))
         if not choices or (len(choices) > 1 and choices[0][:2] == choices[1][:2]):
             continue
@@ -114,6 +168,16 @@ def visual_card_facts(elements, units, page, outcomes):
         label_unit = by_unit.get(label.element_id)
         if not label_unit:
             continue
+        if scope:
+            if any(other is not value and other.attributes.get("parent") == value.attributes["parent"]
+                   and numeric_attributes(other.raw_text) and below(other, label, isolated=True)
+                   for other in figure_elements):
+                continue
+            fragments = sorted(bounded(label, words), key=lambda word: (word.bbox[1], word.bbox[0]))
+            if (not fragments or any(not occupies(word, label.bbox) for word in fragments)
+                    or " ".join(word.raw_text for word in fragments).casefold().split() != label.raw_text.casefold().split()):
+                continue
+            label_unit.evidence = list(dict.fromkeys(label_unit.evidence + [word.element_id for word in fragments]))
         attributes = numeric_attributes(value.raw_text)
         attributes.update(periods=list(dict.fromkeys(PERIOD.findall(label.raw_text) or (figure_periods if len(figure_periods) == 1 else []))),
                           verification_state="independent_ocr_match",
@@ -135,11 +199,203 @@ def visual_card_facts(elements, units, page, outcomes):
                                                 reason="cross_engine_visual_card_corroboration")
 
 
-FIGURE_PERIOD_AMOUNT = re.compile(r"\(\s*(\d{4}\s*[-\u2013/]\s*\d{2})\s+([^()]+)\s*\)")
+FIGURE_PERIOD_AMOUNT = re.compile(r"\(\s*(\d{4}\s*[-\u2013/]\s*\d{2})\s*([+\-\u2212]?[\u00a3$\u20ac][^()]*)\s*\)")
 FIGURE_CAPTION = re.compile(r"^Figure\s+\d+\s*:\s*.+\bas at\s+\d{1,2}\s+[A-Za-z]+\s+\d{4}\s*\([^)]+\)$", re.I)
 
 
-def comparative_chart_facts(elements, units, page, outcomes):
+PROSE_SEPARATOR = re.compile(r"(?<!\S)([^\W\d_]+)(\s+[\u2013\u2014]\s+)(?=([^\W\d_]+))")
+PROSE_APOSTROPHE = re.compile(r"(?<=[^\W\d_])[\u2018\u2019](?=[^\W\d_])")
+
+
+def narrative_ocr_text(text):
+    """Compare prose punctuation without folding signs, ranges or word joins."""
+    def separator(match):
+        left, dash, right = match.groups()
+        return left + (" — " if any(c.islower() for c in left) and any(c.islower() for c in right) else dash)
+
+    text = PROSE_SEPARATOR.sub(separator, text)
+    return " ".join(PROSE_APOSTROPHE.sub("'", text).split())
+
+
+def scoped_word_agreement(line, words, *, compact_spacing=False, narrative=False):
+    """Corroborate one line with complete, ordered words from its OCR scope."""
+    parts = line.element_id.rsplit(":", 2)
+    if (len(parts) != 3 or parts[1] != "PaddleOCR" or line.label != "ocr_line"
+            or not line.raw_text or not area(line.bbox) or not words):
+        return []
+    if any(word.element_id.rsplit(":", 2)[:-1] != [parts[0], "Tesseract"]
+           or word.label != "ocr_word" or not word.raw_text or not occupies(word, line.bbox)
+           or not line.bbox[1] <= (word.bbox[1] + word.bbox[3]) / 2 <= line.bbox[3] for word in words):
+        return []
+    ordered = sorted(words, key=lambda word: word.bbox[0])
+    if any(a.bbox[2] > b.bbox[0] + 1 for a, b in zip(ordered, ordered[1:])):
+        return []
+    observed = " ".join(word.raw_text for word in ordered)
+    if compact_spacing:
+        from app.calculations.monetary import parse_monetary
+
+        for text in (line.raw_text, observed):
+            wrapped = FIGURE_PERIOD_AMOUNT.fullmatch(text.strip())
+            if not parse_monetary(wrapped[2] if wrapped else text):
+                return []
+        matches = compact(line.raw_text) == compact(observed)
+    elif narrative:
+        matches = narrative_ocr_text(line.raw_text) == narrative_ocr_text(observed)
+    else:
+        matches = line.raw_text.split() == observed.split()
+    if not matches:
+        return []
+    return [word.element_id for word in ordered]
+
+
+def paired_region_readings(region):
+    attempts = defaultdict(list)
+    for attempt in region.attempts:
+        if (attempt.tool in {"PaddleOCR", "Tesseract"} and attempt.status == "extracted"
+                and not attempt.error and attempt.input_artifact_sha256 and area(attempt.scope_bbox)):
+            attempts[attempt.scope_id].append(attempt)
+    for scope, readings in attempts.items():
+        pair = {attempt.tool: attempt for attempt in readings}
+        if (len(readings) != 2 or pair.keys() != {"PaddleOCR", "Tesseract"}
+                or pair["PaddleOCR"].scope_bbox != pair["Tesseract"].scope_bbox
+                or pair["PaddleOCR"].input_artifact_sha256 != pair["Tesseract"].input_artifact_sha256):
+            continue
+        yield [element for element in region.elements if element.raw_text and area(element.bbox)
+               and element.element_id.rsplit(":", 2)[0] == scope
+               and occupies(element, pair["PaddleOCR"].scope_bbox)]
+
+
+def corroborating_words(line, scope, *, compact_spacing=False, narrative=False):
+    words = [word for word in scope if word.label == "ocr_word" and ":Tesseract:" in word.element_id
+             and line.bbox[1] <= (word.bbox[1] + word.bbox[3]) / 2 <= line.bbox[3]
+             and intersection(word.bbox, line.bbox)]
+    return scoped_word_agreement(line, words, compact_spacing=compact_spacing, narrative=narrative)
+
+
+AUDIT_PASSAGES = {
+    "opinion": r"^In (?:my|our) opinion[, ]+(?:the )?financial statements\s*:",
+    "definition": r"^Key audit matters are (?:those )?matters\b",
+    "qualification": r"^These matters were addressed in the context of (?:the )?audit\b",
+    "additions": r"\b(?:additions|added|new)\b.*\b(?:risks?|key audit matters)\b"
+                 r"|\b(?:risks?|key audit matters)\b.*\b(?:additions|added|new)\b",
+}
+
+
+def scoped_narrative_lines(page, source_box, units, checks, retries, reviewed_readings, audit_definition_pages=(),
+                           *, established=()):
+    """Corroborate individual lines without resolving unrelated text in their region."""
+    by_id = {unit.id: unit for unit in units}
+    scopes = {line.element_id: scope for region in page.regions for scope in paired_region_readings(region)
+              for line in scope if line.label == "ocr_line" and ":PaddleOCR:" in line.element_id}
+    lines = sorted((line for region in page.regions for line in region.elements if line.element_id in scopes),
+                   key=lambda line: (line.bbox[1], line.bbox[0]))
+    selected = {line.element_id: {} for line in lines if "@" in line.raw_text}
+    excerpts = {}
+    before_definition = any(0 <= number-page.page_number <= 3 for number in audit_definition_pages)
+    after_definition = any(0 <= page.page_number-number <= 2 for number in audit_definition_pages)
+    for index, anchor in enumerate(lines):
+        for kind, pattern in AUDIT_PASSAGES.items():
+            if not (before_definition if kind == "opinion" else after_definition):
+                continue
+            if not re.search(pattern, anchor.raw_text.strip(), re.I):
+                continue
+            if anchor.element_id in by_id:
+                by_id[anchor.element_id].attributes["audit_scope_pending"] = True
+            passage = [anchor]
+            for line in lines[index+1:]:
+                if passage[-1].raw_text.rstrip().endswith(".") or len(passage) == 10:
+                    break
+                if line.bbox[1] - passage[-1].bbox[1] > 32:
+                    break
+                if abs(line.bbox[0]-anchor.bbox[0]) <= 32 and any(char.isalnum() for char in line.raw_text):
+                    passage.append(line)
+            if not passage[-1].raw_text.rstrip().endswith("."):
+                continue
+            if kind == "additions" and not re.search(r"\b(?:prior|previous)\s+(?:year|period)\b",
+                                                       " ".join(line.raw_text for line in passage), re.I):
+                continue
+            if kind == "qualification":
+                # An ambiguous pronoun before the disclaimer need not block its exact wording.
+                for offset, line in enumerate(passage[:-1]):
+                    match = re.search(r"\b((?:do|does) not provide a separate opinion on)\s*$", line.raw_text, re.I)
+                    if not match or corroborating_words(line, scopes[line.element_id], narrative=True):
+                        continue
+                    peers = sorted((word for word in scopes[line.element_id] if word.label == "ocr_word"
+                                    and ":Tesseract:" in word.element_id and occupies(word, line.bbox)
+                                    and line.bbox[1] <= (word.bbox[1]+word.bbox[3])/2 <= line.bbox[3]),
+                                   key=lambda word: word.bbox[0])
+                    trailing = peers[-len(match[1].split()):]
+                    if len(peers) <= len(trailing):
+                        continue
+                    box = bounding_box([point for word in trailing for point in rectangle(word.bbox)])
+                    if peers[-len(trailing)-1].bbox[2] > box[0]:
+                        continue
+                    excerpt = line.model_copy(update={"raw_text": match[1], "bbox": box})
+                    if proof := scoped_word_agreement(excerpt, trailing, narrative=True):
+                        excerpts[line.element_id] = excerpt, proof
+                        passage = passage[offset:]
+                        break
+            for position, line in enumerate(passage):
+                selected[line.element_id] = dict(audit_passage=kind, audit_anchor=anchor.element_id,
+                                                  audit_index=position, audit_size=len(passage))
+
+    for line in lines:
+        if line.element_id not in selected:
+            continue
+        context = selected[line.element_id]
+        text, proof = excerpts.get(line.element_id, (line, []))
+        unit = Unit(id="verified-line:" + line.element_id, kind="text", page=page.page_number,
+                    bbox=text.bbox, text=text.raw_text, evidence=[],
+                    attributes=dict(context, verification_state="independently_verified",
+                                    scoped_ocr_line=True))
+        if unit.id in established:
+            continue
+        if words := proof or corroborating_words(line, scopes[line.element_id], narrative=bool(context)):
+            unit.evidence = [line.element_id, *words]
+            units.append(unit)
+            continue
+        if not context:
+            continue
+        key = "audit-line:" + line.element_id
+        specs = [(key + ":source-4x", line.bbox, 4)]
+        if specs[0][0] in retries and source_box:
+            box = intersection(source_box, (line.bbox[0]-2, line.bbox[1]-1,
+                                            line.bbox[2]+2, line.bbox[3]+1))
+            if box:
+                specs.append((key + ":source-6x", box, 6))
+        for review_id, box, scale in specs:
+            check = dict(result="audit_line_review", page=page.page_number, bbox=box,
+                         unit_id=review_id, alternate=scale == 6, source_scale=scale)
+            retry = retries.get(review_id)
+            if agreed := admit_rotated_readings(unit, check, retry, reviewed_readings,
+                                                prefix="audit-review"):
+                unit.text = agreed
+                units.append(unit)
+                break
+            if retry:
+                check.update(retry=retry, verification_state="independent_source_readings_unconfirmed")
+            checks.append(check)
+
+
+def verified_numbered_footnotes(regions, units, page, source_box):
+    if not source_box:
+        return
+    for region in regions:
+        if not region.bbox or region.bbox[1] <= source_box[3] * .92:
+            continue
+        for scope in paired_region_readings(region):
+            for line in scope:
+                if line.label != "ocr_line" or ":PaddleOCR:" not in line.element_id:
+                    continue
+                note = re.match(r"^(\d{1,3})\s+([A-Z][^.!?]*[.!?])(?:\s|$)", line.raw_text)
+                if not note or not (words := corroborating_words(line, scope)):
+                    continue
+                units.append(Unit(id="verified-footnote:" + line.element_id, kind="footnote", page=page,
+                                  bbox=line.bbox, text=f"[{note[1]}] {note[2]}", evidence=[line.element_id, *words],
+                                  attributes={"verification_state": "independently_verified"}))
+
+
+def comparative_chart_facts(elements, units, page, outcomes, regions=()):
     """Recover pairs only from one figure's agreeing OCR and explicit period labels."""
     from app.calculations.monetary import parse_monetary
 
@@ -156,19 +412,32 @@ def comparative_chart_facts(elements, units, page, outcomes):
                    for e in matches if re.search(r":(Docling|PP-StructureV3|PaddleOCR|Tesseract):", e.element_id)}
         return list(dict.fromkeys(e.element_id for e in matches)) if len(engines) >= 2 else []
 
+    scope_by_reading = {element.element_id: scope for region in regions for scope in paired_region_readings(region)
+                        for element in scope if element.label == "ocr_line" and ":PaddleOCR:" in element.element_id}
+
     used = set()
     for caption in readings:
         parent = caption.attributes.get("parent") or ""
-        if not parent.startswith("#/pictures/") or not FIGURE_CAPTION.fullmatch(caption.raw_text.strip()):
+        scoped = scope_by_reading.get(caption.element_id, []) if not parent else []
+        if (not (parent.startswith("#/pictures/") or scoped)
+                or not FIGURE_CAPTION.fullmatch(caption.raw_text.strip())):
             continue
         owner = outcomes.get(caption.element_id)
         heading = by_unit.get(owner.unit_id) if owner else None
-        if not heading or heading.id in used or not corroborated(caption):
+        def proof(item):
+            if not scoped:
+                return corroborated(item)
+            numeric = bool(parse_monetary(item.raw_text) or FIGURE_PERIOD_AMOUNT.fullmatch(item.raw_text.strip()))
+            words = corroborating_words(item, scoped, compact_spacing=numeric)
+            return [item.element_id, *words] if words else []
+
+        if not heading or heading.id in used or not proof(caption):
             continue
         # The parent is local to this engine result. Do not join neighboring figures
         # or independently running whole-page fallback results by parent name alone.
-        group = [e for e in readings if e.attributes.get("parent") == parent
-                 and e.element_id.rsplit(":", 1)[0] == caption.element_id.rsplit(":", 1)[0]]
+        group = [e for e in scoped if e.label == "ocr_line" and ":PaddleOCR:" in e.element_id] if scoped else [
+            e for e in readings if e.attributes.get("parent") == parent
+            and e.element_id.rsplit(":", 1)[0] == caption.element_id.rsplit(":", 1)[0]]
         if sum(bool(FIGURE_CAPTION.fullmatch(e.raw_text.strip())) for e in group) != 1:
             continue
         pairs = []
@@ -190,24 +459,27 @@ def comparative_chart_facts(elements, units, page, outcomes):
         if len(pairs) != 1:
             continue
         current, label, amount, previous, prior_period, prior_amount = pairs[0]
-        if not all(corroborated(e) for e in (current, label, previous)):
+        if not all(proof(e) for e in (current, label, previous)):
             continue
         if any(numeric_attributes(v).get("sign") != "unsigned" for v in (amount, prior_amount)):
             continue
         used.add(heading.id)
+        if scoped:
+            heading.evidence = list(dict.fromkeys(heading.evidence + proof(caption)))
         for value, period_source, period, literal in ((current, label, label.raw_text.strip(), amount.strip()),
                                                      (previous, previous, prior_period, prior_amount.strip())):
             context = Unit(id=f"chart-period:{value.element_id}", kind="text", page=page,
                            text=period_source.raw_text, bbox=period_source.bbox,
-                           evidence=corroborated(period_source), attributes={"periods": [period]})
+                           evidence=proof(period_source), attributes={"periods": [period]})
             unit = Unit(id=f"chart-comparison:{value.element_id}", kind="text", page=page, text=literal,
-                        bbox=value.bbox, evidence=corroborated(value), links={
+                        bbox=value.bbox, evidence=proof(value), links={
                             "row_headers": [heading.id], "chart_category": [heading.id], "unit_context": [heading.id],
                             "column_headers": [context.id], "chart_period_context": [context.id]},
                         attributes={**numeric_attributes(literal), "periods": [period],
                                     "verification_state": "independent_ocr_match",
                                     "relationship_verification": "same_figure_geometry_and_cross_engine_value",
                                     "comparative_figure_pair": True,
+                                    **({"scoped_word_proof": True} if scoped else {}),
                                     "source_literal_with_period": value is previous})
             units.extend((context, unit))
 
@@ -307,6 +579,8 @@ def verified_dual_ocr_text(check, retry):
         return None
 
     def normalize(text):
+        if check.get("result") == "audit_line_review":
+            return narrative_ocr_text(text)
         if check.get("result") == "financial_header_review":
             return normalize_financial_scope_text(text)
         if check.get("result") == "rotated_context_review":
@@ -1121,7 +1395,8 @@ def admit_rotated_readings(unit, check, retry, readings, *, preserve_text=False,
         for index, observation in enumerate(ordered_review_readings(check, item["readings"])):
             raw_id = f'{prefix}:{attempt["scope_id"]}:{index}'
             data = {**observation, "element_id": raw_id}
-            readings.append(ReviewedReading(page=unit.page, unit_id=unit.id, attempt=attempt, reading=data))
+            readings.append(ReviewedReading(page=unit.page, unit_id=unit.id, attempt=attempt, reading=data,
+                                            source_crop=retry.get("source_crop")))
             unit.evidence.append(raw_id)
     unit.attributes["dual_cell_review"] = True
     return agreed
@@ -1162,12 +1437,19 @@ def admit_reviewed_rotated_facts(units, checks, pdf_sha256, extraction_sha256):
                            source_pdf_sha256=pdf_sha256, extraction_sha256=extraction_sha256))
 
 
+def audit_definition_page_numbers(extraction):
+    return {page.page_number for page in extraction.pages for region in page.regions
+            for element in region.elements if element.label == "ocr_line" and element.raw_text
+            and re.search(AUDIT_PASSAGES["definition"], element.raw_text.strip(), re.I)}
+
+
 def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
     started = perf_counter()
     retries = retries or {}
     units, outcomes, unresolved, checks = [], {}, [], []
     reviewed_readings = []
     previous_tables = []
+    audit_definition_pages = audit_definition_page_numbers(extraction)
 
     def bind(raw, unit, reason="retained"):
         outcomes[raw.element_id] = Outcome(source_id=raw.element_id, unit_id=unit.id, reason=reason)
@@ -1315,16 +1597,7 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
         previous_tables = current_tables
 
 
-        checks.extend(
-            discover_financial_candidates(
-                [
-                    e for e in raw
-                    if e.element_id not in outcomes
-                ],
-                number,
-                page_analysis.source_box,
-            )
-        )
+        checks.extend(discover_page_financial_candidates(page, page_analysis.source_box, outcomes))
 
         candidates = [e for e in raw if e.kind == "text" and e.raw_text and e.element_id not in outcomes]
         canonical_natives = [e for e in candidates if e in natives]
@@ -1374,7 +1647,7 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
                                 "explicit_benchmark_metric": benchmark["metric"]},
                 ))
 
-        visual_card_facts(raw, page_units, number, outcomes)
+        visual_card_facts(raw, page_units, number, outcomes, page.regions)
         by_element = {u.id: u for u in page_units}
         for figure in raw:
             for row in figure.attributes.get("verified_series_rows", ()):
@@ -1431,7 +1704,10 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
                     check["orientation_correction_degrees"] = angle
                 checks.append(check)
                 admit_rotated_readings(u, check, retries.get(key), reviewed_readings, preserve_text=True)
-        comparative_chart_facts(raw, page_units, number, outcomes)
+        comparative_chart_facts(raw, page_units, number, outcomes, page.regions)
+        verified_numbered_footnotes(page.regions, page_units, number, page_analysis.source_box)
+        scoped_narrative_lines(page, page_analysis.source_box, page_units, checks, retries, reviewed_readings,
+                               audit_definition_pages)
         units.extend(reading_order(page_units, page_analysis))
 
     for check in checks:
@@ -1847,7 +2123,82 @@ def reconstruct(extraction, analysis, intake, extraction_hash, retries=None):
                           duration_ms=(perf_counter()-started)*1000)
 
 
+def infer_horizontal_monthly_headers(cells):
+    """Recognize a bounded, independently reviewed monthly count table."""
+    from app.calculations.decimal_ops import MONTHS
+
+    if not 6 <= len(cells) <= 26:
+        return False
+
+    grid = {}
+    for cell in cells:
+        coord = (cell.row, cell.column)
+        if (
+            type(cell.row) is not int
+            or type(cell.column) is not int
+            or coord in grid
+            or cell.row_span != 1
+            or cell.column_span != 1
+            or cell.attributes.get("dual_cell_review") is not True
+            or any(cell.attributes.get(k) for k in
+                   ("currency", "reported_scale", "scope"))
+        ):
+            return False
+        grid[coord] = cell
+
+    width = len(cells) // 2
+    if set(grid) != {(i, j) for i in range(2) for j in range(width)}:
+        return False
+
+    if grid[0, 0].text.strip().lower() not in ("measure", "metric"):
+        return False
+
+    metric = grid[1, 0].text.strip().lower()
+    if not re.fullmatch(
+        r"visits|visitors|employees|orders|tickets|students|deliveries|"
+        r"incidents|requests|patients|participants|attendees|"
+        r"enrolments|applications", metric
+    ):
+        return False
+
+    months = [grid[0, j].text.strip().lower() for j in range(1, width)]
+
+    if any(month not in MONTHS for month in months):
+        return False
+    if len(set(months)) != len(months):
+        return False
+
+    for j in range(1, width):
+        cell = grid[1, j]
+        literal = cell.text.strip()
+        if (
+            not re.fullmatch(r"[0-9]{1,16}", literal)
+            or cell.attributes.get("numeric_literal") != literal
+        ):
+            return False
+
+    for (i, j), cell in grid.items():
+        expected = "column_header" if i == 0 else (
+            "row_header" if j == 0 else "value"
+        )
+        if cell.role not in ("value", expected):
+            return False
+
+    for (i, j), cell in grid.items():
+        if i == 0:
+            cell.role = "column_header"
+        elif j == 0:
+            cell.role = "row_header"
+        else:
+            continue
+        cell.attributes["role_basis"] = "reviewed_horizontal_monthly_grid"
+
+    return True
+
+
 def infer_raster_headers(cells):
+    if infer_horizontal_monthly_headers(cells):
+        return
     first = [cell for cell in cells if cell.row == 0]
     body = [cell for cell in cells if cell.row > 0]
     numeric_rows = defaultdict(set)
@@ -2203,27 +2554,116 @@ def attach_context(units):
                 by_id[note].links.setdefault("referenced_by", []).append(cell.id)
 
 
+QUOTED_MESSAGE = re.compile(r"^[ \t]*-{2,}[ \t]*(?:Original|Forwarded) Message[ \t]*-{2,}[ \t]*\r?$",
+                            re.I | re.M)
+
+
+def quoted_email_blocks(segment):
+    """Project explicit quoted headers while retaining the exact quoted text."""
+    from email.utils import parsedate_to_datetime
+
+    text = segment["text"]
+    starts = [match.start() for match in QUOTED_MESSAGE.finditer(text)]
+    if not starts or text[:starts[0]].strip():
+        return []
+    blocks = []
+    for start, end in zip(starts, [*starts[1:], len(text)]):
+        block = text[start:end]
+        header = re.split(r"\r?\n[ \t]*\r?\n", block, maxsplit=1)[0]
+        senders = re.findall(r"^From:[ \t]*([^\r\n]+)", header, re.I | re.M)
+        dates = re.findall(r"^(?:Sent|Date):[ \t]*([^\r\n]+)", header, re.I | re.M)
+        if len(senders) != 1 or len(dates) != 1:
+            return []
+        try:
+            date = parsedate_to_datetime(dates[0])
+        except (ValueError, TypeError, OverflowError):
+            return []
+        blocks.append((start, block, senders[0], dates[0], date))
+    return blocks
+
+
 def email_units(intake):
+    from datetime import timedelta, timezone
+    from email.utils import parsedate_to_datetime
+
     metadata = {name.lower(): value for name, value in intake.headers}
     records = []
+    try:
+        envelope = parsedate_to_datetime(metadata.get("date", ""))
+    except (ValueError, TypeError, OverflowError):
+        envelope = None
     for index, segment in enumerate(intake.conversation_segments):
         text = segment.get("text")
         if not text or not text.strip():
             continue
         kind = segment.get("kind")
         relative = segment.get("observed_date_relative_to_envelope")
-        rank = {"earlier": 0, "same": 1, "later": 2}.get(relative, 1 if kind == "current" else 3)
         identifier = f"{intake.email.sha256}:segment:{index}"
-        records.append((rank, index, Unit(
+        attrs = {"mime_path": segment.get("mime_path"), "source_order": index, "kind": kind,
+                 "message_boundary": segment.get("message_boundary"), "relative_to_envelope": relative,
+                 "observed_dates": segment.get("observed_date_headers", []),
+                 "envelope_date": metadata.get("date"), "envelope_message_id": metadata.get("message-id"),
+                 "in_reply_to": metadata.get("in-reply-to"), "references": metadata.get("references")}
+        if kind == "current" and metadata.get("from"):
+            attrs["envelope_from"] = metadata["from"]
+        blocks = quoted_email_blocks(segment) if kind in {"quoted_history", "forwarded_history"} else []
+        if blocks:
+            for offset, block, sender, label, date in blocks:
+                relation = None
+                if envelope and envelope.tzinfo:
+                    # Preserve the printed zone. When its offset is unknown,
+                    # compare only if every possible offset gives the same order.
+                    earliest = latest = date
+                    if not date.tzinfo:
+                        utc = date.replace(tzinfo=timezone.utc)
+                        earliest, latest = utc-timedelta(hours=14), utc+timedelta(hours=14)
+                    relation = "earlier" if latest < envelope else "later" if earliest > envelope else None
+                rank = {"earlier": 0, "later": 2}.get(relation, 3)
+                source_id = f"{identifier}:quoted:{offset}"
+                records.append((rank, date.replace(tzinfo=None).isoformat(), index, offset, Unit(
+                    id=source_id, kind="email", text=block, evidence=[source_id],
+                    attributes=dict(attrs, message_boundary="observed_quoted_headers", relative_to_envelope=relation,
+                                    observed_dates=[label], quoted_from=sender, quoted_offset=offset),
+                )))
+            continue
+        rank = {"earlier": 0, "same_time": 1, "later": 2}.get(relative, 1 if kind == "current" else 3)
+        records.append((rank, "", index, 0, Unit(
             id=identifier, kind="email", text=text, evidence=[identifier],
-            attributes={"mime_path": segment.get("mime_path"), "source_order": index, "kind": kind,
-                        "message_boundary": segment.get("message_boundary"), "relative_to_envelope": relative,
-                        "observed_dates": segment.get("observed_date_headers", []),
-                        "envelope_date": metadata.get("date"), "envelope_message_id": metadata.get("message-id"),
-                        "in_reply_to": metadata.get("in-reply-to"), "references": metadata.get("references")},
+            attributes=attrs,
         )))
-    return [unit for _, _, unit in sorted(records)]
+    return [unit for *_, unit in sorted(records)]
 
+
+
+def discover_page_financial_candidates(page, source_box, outcomes):
+    """Preserve legacy discovery and retry mixed OCR pages on isolated primary scopes."""
+    available = [element for region in page.regions for element in region.elements
+                 if element.element_id not in outcomes]
+    checks = discover_financial_candidates(available, page.page_number, source_box)
+    if checks:
+        return checks
+
+    candidate = []
+    for region in page.regions:
+        scopes = defaultdict(list)
+        for element in region.elements:
+            if element.label == "ocr_line" and element.element_id not in outcomes:
+                scope, _, route = element.element_id.rpartition(":")[0].rpartition(":")
+                if route == "PaddleOCR":
+                    scopes[scope].append(element)
+        for attempt in region.attempts:
+            if (attempt.tool != "PaddleOCR" or attempt.status != "extracted" or attempt.error
+                    or not attempt.input_artifact_sha256 or not area(attempt.scope_bbox)
+                    or attempt.scope_id not in scopes):
+                continue
+            readings = [element for element in scopes[attempt.scope_id] if occupies(element, attempt.scope_bbox)]
+            scoped = discover_financial_candidates(readings, page.page_number, source_box)
+            if scoped:
+                # The existing reconstruction keys identify one reconstructed grid per page.
+                if candidate:
+                    return []
+                candidate = scoped
+    return candidate
 
 
 def discover_financial_candidates(elements, page_number, source_box):
@@ -2605,7 +3045,7 @@ def normalize_financial_scope_text(text):
 def strip_scope_note_marker(text):
     # OCR may attach a numeric footnote marker to the complete restatement label.
     # Only the header comparison ignores that marker. Footnote text remains separate evidence.
-    return re.sub(r"(?<=\(Restated\))\s*\[?\d{1,3}\]?\s*$", "", text.strip(), flags=re.I)
+    return re.sub(r"(?<=\(Restated\))\s*\[?\u00b0?\d{1,3}\]?\s*$", "", text.strip(), flags=re.I)
 
 
 def recover_spatial_header_sources(text, box, source_units):

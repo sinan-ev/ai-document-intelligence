@@ -7,6 +7,7 @@
 *.pfx
 credentials.json
 secrets/
+.streamlit/secrets.toml
 
 # Python environments, caches, and build output
 .venv/
@@ -52,6 +53,8 @@ outputs/
 /evidence/
 runtime-data/
 /DocIntelRuntimeData/
+/DocIntelFreshE2E/
+/submission/
 /tmp/
 *.eml
 *.pdf
@@ -101,3 +104,6 @@ reranker-progress.jsonl
 /replay_financial_reviews.py
 /review_context_preview.py
 /review_patch_preview.py
+/*_diagnostic.txt
+/v12_*.txt
+/v13_*.txt

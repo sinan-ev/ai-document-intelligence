@@ -22,8 +22,8 @@ from app.storage.schema_v1 import records, revisions
 from app.storage.schema_v2 import plans
 from app.storage.schema_v3 import verdict_sources, verdicts
 
-VERDICT_REVISION = 8
-RETRIEVAL_REVISION = 6
+VERDICT_REVISION = 15
+RETRIEVAL_REVISION = 8
 
 
 def workflow_revision(settings):
@@ -91,6 +91,15 @@ def read_verdict(engine, run_id, *, request_key=None, verdict_id=None):
                      and request["citation"]["source_id"] == request["source_id"]
                      and request["citation"].get("email_metadata") is not None}:
             raise StorageError("Verdict instruction link no longer matches committed email evidence")
+        if request_link := finding.get("instruction_request"):
+            from app.planning.source_bindings import source_contains
+            if request_link["source_id"] not in linked or not any(
+                request["status"] == "applicable" and request["source_id"] == request_link["source_id"]
+                and request["request"] == request_link["quote"]
+                and source_contains(request["citation"]["quote"], request_link["quote"])
+                for request in row.payload["instructions"]
+            ):
+                raise StorageError("Verdict question no longer matches its committed email excerpt")
         cited = {(cite["revision_id"], cite["source_id"]) for cite in finding["citations"]}
         for fact in finding.get("thread_facts", ()):
             key = fact["revision_id"], fact["source_id"]
@@ -142,6 +151,24 @@ def has_current_operations(saved):
     return True
 
 
+def reuse_conversation_plan(engine, ancestor, revision):
+    """Rebind a current plan only when both revisions carry the same email evidence."""
+    from app.planning.service import PLANNING_REVISION, commit_plan, committed_conversation, plan_identity
+
+    if not ancestor or not ancestor.get("documents"):
+        return None
+    previous_revision = ancestor["documents"][0]["revision_id"]
+    saved = read_plan(engine, previous_revision, ancestor["plan_id"])
+    if (saved["audit"].get("planning_revision") != PLANNING_REVISION or not has_current_operations(saved)
+            or committed_conversation(engine, previous_revision) != committed_conversation(engine, revision)):
+        return None
+    audit = {"planning_revision": PLANNING_REVISION, "outcome": "reused",
+             "source_revision_id": previous_revision, "source_plan_id": saved["plan_id"]}
+    plan = saved["plan"]
+    return commit_plan(engine, {"revision_id": revision, "plan": plan, "audit": audit,
+                                "plan_id": plan_identity(revision, plan, audit)})
+
+
 @measured(10, "stage")
 def retrieve_checkpoint(engine, settings, revision, plan):
     root = settings.processed_dir / "verdict-retrieval"
@@ -164,8 +191,9 @@ def retrieve_checkpoint(engine, settings, revision, plan):
         if retrieval_checkpointable(result):
             write_checkpoint(folder, key, result)
     from app.retrieval.financial_supplement import supplement_comparative_evidence
+    from app.generation.request_checks import verification_tasks
     evidence = supplement_comparative_evidence(
-        engine, revision, result, plan.get("plan", {}).get("tasks", [])
+        engine, revision, result, verification_tasks(plan["plan"])
     )
     if folder.is_dir():
         evidence["checkpoint_key"] = key
@@ -350,6 +378,7 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progr
                 return add_calculation_context(engine, run_id, revised, identities)
     if task_ids is not None:
         raise StorageError("Task-selective retry requires a matching committed verdict and plan")
+    ancestor = committed
     for attachment in receipt.attachments:
         document_id = attachment.attachment_id
         with open_clean_attachment_receipt(settings.originals_dir, run_id, document_id):
@@ -360,7 +389,12 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progr
             limitations.append({"attachment_id": str(document_id), "reason": "duplicate_content_already_represented"})
             continue
         progress("analysis_extraction_and_chunking")
-        snapshot = admit_snapshot(settings, run_id, document_id)
+        parent = next((item["revision_id"] for item in (ancestor or {}).get("documents", ())
+                       if item["attachment_id"] == str(document_id)
+                       and item["pdf_sha256"] == attachment.integrity.sha256), None)
+        snapshot = (admit_snapshot(settings, run_id, document_id, parent_revision_id=parent)
+                    if parent and os.environ.get("DOCINTEL_HISTORICAL_RECOVERY") == "1"
+                    else admit_snapshot(settings, run_id, document_id))
         progress("committing_evidence")
         committed = put_snapshot(engine, snapshot)
         revision = committed["revision_id"]
@@ -421,8 +455,9 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progr
             limitations.append({"revision_id": revision, "reason": "graph_unavailable"})
     progress("planning")
     first = next(iter(identities))
-    plan = existing_plan(engine, first, require_current_operations=True) or plan_revision(
-        engine, settings, first, cloud_authorized=True)
+    plan = (existing_plan(engine, first, require_current_operations=True)
+            or reuse_conversation_plan(engine, ancestor, first)
+            or plan_revision(engine, settings, first, cloud_authorized=True))
     progress("retrieving_evidence")
     for detail in stages:
         revision = detail["revision_id"]

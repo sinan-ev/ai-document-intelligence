@@ -1332,6 +1332,48 @@ def dynamic_numeric_fixture():
     return elements
 
 
+@pytest.mark.parametrize("case", ["isolated", "split_scope", "ambiguous", "failed_attempt", "outside_scope"])
+def test_mixed_engine_page_discovers_only_a_single_scoped_financial_grid(case):
+    from app.reconstruction.document import discover_financial_candidates, discover_page_financial_candidates
+    from app.schemas.extracted_pdf import Attempt, ExtractedPage, ExtractionRegion
+
+    bounds = (0, 0, 600, 400)
+
+    def region(region_id):
+        scope = region_id + ":1"
+        primary = [element("note", "Note", (150, 60, 175, 72)), *dynamic_numeric_fixture()]
+        readings = [item.model_copy(update={"label": "ocr_line", "element_id": f"{scope}:PaddleOCR:{i}"})
+                    for i, item in enumerate(primary, 1)]
+        readings.append(primary[0].model_copy(update={"element_id": f"{scope}:Tesseract:1", "label": "ocr_word"}))
+        attempt = Attempt(tool="PaddleOCR", status="extracted", scope_id=scope,
+                          scope_bbox=bounds, input_artifact_sha256="a" * 64)
+        return ExtractionRegion(region_id=region_id, bbox=bounds, elements=readings, attempts=[attempt],
+                                status="failed", reason="unknown_region_independent_conflict")
+
+    primary = region("p:1:r1")
+    if case == "split_scope":
+        for item in primary.elements[1:-1]:
+            item.element_id = item.element_id.replace(":1:PaddleOCR:", ":2:PaddleOCR:")
+        primary.attempts.append(primary.attempts[0].model_copy(update={"scope_id": "p:1:r1:2"}))
+    if case == "failed_attempt":
+        primary.attempts[0].status = "failed"
+    if case == "outside_scope":
+        primary.attempts[0].scope_bbox = (0, 0, 100, 100)
+    regions = [primary, region("p:1:r2")] if case == "ambiguous" else [primary]
+    page = ExtractedPage(page_id="p:1", page_number=1, status="partial", regions=regions)
+
+    assert not discover_financial_candidates([e for r in regions for e in r.elements], 1, bounds)
+    checks = discover_page_financial_candidates(page, bounds, {})
+    if case == "isolated":
+        geometry, = [check for check in checks if check["result"] == "financial_geometry_candidate"]
+        assert geometry["column_count"] == 3
+        assert geometry["candidate_row_count"] == 4
+        assert geometry["verified_facts_admitted"] == 0
+        assert all(":PaddleOCR:" in source for source in geometry["evidence"])
+    else:
+        assert not checks
+
+
 def test_dynamic_numeric_columns():
 
     result = detect_numeric_columns(
