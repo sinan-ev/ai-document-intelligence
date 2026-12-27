@@ -129,3 +129,17 @@ def test_wall_clock_gap_is_flagged_in_performance_trace(tmp_path, monkeypatch):
         pass
     assert trace["timing_interrupted"] is True
     assert trace["memory"]["max_sample_gap_ms"] == pytest.approx(14_378_000)
+
+
+def test_exclusive_stage_timings_reconcile_when_a_nested_stage_raises(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOCINTEL_PERFORMANCE_TRACE", "1")
+    with trace_attempt(tmp_path, "synthetic_nested") as trace:
+        with span(3, "stage"):
+            with pytest.raises(RuntimeError), span(4, "stage"):
+                with span(4, "child"):
+                    raise RuntimeError("synthetic")
+    stages = trace["stages"]
+    assert sum(stage["exclusive_wall_ms"] for stage in stages.values()) == pytest.approx(trace["wall_ms"])
+    assert stages["03"]["exclusive_wall_ms"] > 0
+    assert stages["04"]["exclusive_wall_ms"] > 0
+    assert stages["03"]["exclusive_wall_ms"] < stages["03"]["metrics"]["stage_ms"]["sum"]

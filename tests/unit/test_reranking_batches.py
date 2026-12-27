@@ -52,6 +52,21 @@ def test_close_pairs_use_singleton_scores_and_ties_keep_candidate_order():
     assert result["protected_ids"] == ["tail"]
 
 
+def test_ties_already_scored_as_singletons_need_no_extra_forward():
+    calls = []
+    batch = {"query": "units", "chunks": [{"id": "a", "body": "a"}, {"id": "b", "body": "b"}]}
+
+    def infer(features):
+        calls.append(len(features))
+        return [1.0] * len(features)
+
+    result, forwards, retries, _ = score_pairs(
+        [batch], lambda _, body: {"input_ids": [body]}, infer, 8, lambda: 2**32, 1,
+    )
+    assert result == [{"scores": {"a": 1.0, "b": 1.0}, "unscored": []}]
+    assert (calls, forwards, retries) == ([1, 1], 2, 0)
+
+
 def test_incomplete_reranking_keeps_entire_original_result():
     results = [{"rrf": ["a"]}, {"rrf": ["b"]}]
     batches = [{"chunks": [{"id": "a"}]}, {"chunks": [{"id": "b"}]}]

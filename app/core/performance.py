@@ -18,6 +18,23 @@ STAGES = (
 TRACE = ContextVar("performance_trace", default=None)
 CURRENT = ContextVar("performance_stage", default=0)
 LIVE = ContextVar("workflow_progress", default=None)
+WALL_CLOCK = ContextVar("performance_wall_clock", default=None)
+
+
+class StageClock:
+    """Assign each instant of serial workflow time to one stage."""
+
+    def __init__(self, started):
+        self.started = started
+        self.stage = 0
+        self.elapsed = [0.0] * (len(STAGES) + 1)
+
+    def switch(self, stage, now):
+        previous = self.stage
+        self.elapsed[previous] += now - self.started
+        self.started = now
+        self.stage = stage
+        return previous
 
 
 def enabled():
@@ -50,13 +67,18 @@ def span(stage, metric):
         return
     token = CURRENT.set(stage) if stage is not None else None
     started = perf_counter()
+    clock = WALL_CLOCK.get() if stage is not None else None
+    previous = clock.switch(stage, started) if clock is not None else None
     try:
         yield
     except BaseException:
         record(metric + "_errors")
         raise
     finally:
-        record(metric + "_ms", (perf_counter() - started) * 1000)
+        finished = perf_counter()
+        if clock is not None:
+            clock.switch(previous, finished)
+        record(metric + "_ms", (finished - started) * 1000)
         if token is not None:
             CURRENT.reset(token)
 
@@ -102,6 +124,7 @@ class TreeMemory:
         self.incomplete_samples = 0
         self.min_host_available = None
         self.peak_swap_used = None
+        self.min_system_commit_headroom = None
         self.cpu_percent_sum = 0.0
         self.max_sample_gap_ms = 0.0
         self.last_sample_at = perf_counter()
@@ -109,6 +132,7 @@ class TreeMemory:
 
     def sample(self):
         import psutil
+        from app.core.compute import windows_commit_bytes
 
         root = psutil.Process()
         psutil.cpu_percent()
@@ -128,6 +152,13 @@ class TreeMemory:
                 self.min_host_available = (available if self.min_host_available is None
                                            else min(available, self.min_host_available))
                 self.peak_swap_used = max(self.peak_swap_used or 0, psutil.swap_memory().used)
+                commit, limit = windows_commit_bytes()
+                if commit is not None and limit is not None:
+                    remaining = max(0, limit - commit)
+                    self.min_system_commit_headroom = min(
+                        self.min_system_commit_headroom if self.min_system_commit_headroom is not None else remaining,
+                        remaining,
+                    )
                 self.cpu_percent_sum += psutil.cpu_percent()
             except (OSError, psutil.Error):
                 incomplete = True
@@ -146,12 +177,14 @@ def trace_attempt(root, kind):
     if not enabled() or TRACE.get() is not None:
         yield
         return
-    trace = {"version": 1, "kind": kind, "outcome": "returned",
+    trace = {"version": 2, "kind": kind, "outcome": "returned",
              "stages": {f"{index:02d}": {"name": name, "metrics": {}}
                         for index, name in enumerate(("shared", *STAGES))}}
     token = TRACE.set(trace)
     memory = TreeMemory()
     started = perf_counter()
+    clock = StageClock(started)
+    clock_token = WALL_CLOCK.set(clock)
     memory.thread.start()
     try:
         yield trace
@@ -161,7 +194,11 @@ def trace_attempt(root, kind):
     finally:
         TRACE.reset(token)
         finished = perf_counter()
+        WALL_CLOCK.reset(clock_token)
+        clock.switch(0, finished)
         trace["wall_ms"] = (finished - started) * 1000
+        for index, elapsed in enumerate(clock.elapsed):
+            trace["stages"][f"{index:02d}"]["exclusive_wall_ms"] = elapsed * 1000
         memory.stop.set()
         memory.thread.join(timeout=1)
         memory.observe_tick(finished)
@@ -170,6 +207,7 @@ def trace_attempt(root, kind):
             "incomplete_samples": memory.incomplete_samples,
             "min_sampled_host_available_bytes": memory.min_host_available,
             "peak_sampled_host_swap_used_bytes": memory.peak_swap_used,
+            "min_sampled_system_commit_headroom_bytes": memory.min_system_commit_headroom,
             "mean_sampled_host_cpu_percent": memory.cpu_percent_sum / memory.samples if memory.samples else None,
             "max_sample_gap_ms": memory.max_sample_gap_ms,
         }

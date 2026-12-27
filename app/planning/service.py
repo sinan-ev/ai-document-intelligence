@@ -15,8 +15,8 @@ from typing import Literal
 import httpx
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import cast, func, select
+from sqlalchemy.dialects.postgresql import JSONPATH, insert
 
 from app.calculations.decimal_ops import Operation
 from app.core.config import PROJECT_ROOT
@@ -800,12 +800,19 @@ def compile_business_plan(output, audit, text_by_source):
 
 
 def committed_conversation(engine, revision_id):
+    units = func.jsonb_path_query_array(
+        revisions.c.manifests["reconstruction"]["units"],
+        cast('$[*] ? (@.kind == "email")', JSONPATH),
+    )
     with engine.connect() as db:
-        row = db.execute(select(revisions).where(revisions.c.id == revision_id)).one_or_none()
+        row = db.execute(select(
+            revisions.c.run_id, revisions.c.document_id, revisions.c.manifest_sha256, revisions.c.email_sha256,
+            revisions.c.manifests["intake"].label("intake"), units.label("email_units"),
+        ).where(revisions.c.id == revision_id)).one_or_none()
     if row is None or digest([row.run_id, row.document_id, row.manifest_sha256]) != revision_id:
         raise PlanningError("revision_identity_failed")
-    intake = row.manifests["intake"]
-    units = [unit for unit in row.manifests["reconstruction"]["units"] if unit["kind"] == "email"]
+    intake = row.intake
+    units = row.email_units
     source = IntakeManifest.model_validate(intake)
     if source.email.sha256 != row.email_sha256 or units != [
             unit.model_dump(mode="json") for unit in email_units(source)]:

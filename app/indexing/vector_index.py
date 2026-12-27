@@ -83,7 +83,8 @@ def stream_index_windows(settings, rows, commit):
     path = PROJECT_ROOT / ".cache/bge-m3-model" / REVISION
     if not (path / "pytorch_model.bin").is_file():
         raise IndexingError("bge_m3_weights_unavailable")
-    payload = dict(model=str(path), chunks=rows, batch_size=1, window_size=INDEX_WINDOW_SIZE)
+    cap = settings.index_embedding_batch_size if settings.compute_device == "cpu" else 1
+    payload = dict(model=str(path), chunks=rows, batch_size=cap, window_size=INDEX_WINDOW_SIZE)
     run_model(settings, "embedding_worker.py", payload, "embeddings.json", on_window=commit)
 
 

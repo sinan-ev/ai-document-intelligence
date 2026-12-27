@@ -14,7 +14,7 @@ from app.indexing.graph import sync_graph
 from app.indexing.vector_index import index_revision
 from app.planning.service import PlanningError, ProposedPlan, plan_revision, read_plan, validate_planned_operations
 from app.retrieval.checkpoint import read_checkpoint, write_checkpoint
-from app.retrieval.service import read_evidence, retrieve_plan
+from app.retrieval.service import read_evidence, read_evidence_records, retrieve_plan
 from app.schemas.intake import IntakeStatus
 from app.storage.document import admit_snapshot, digest, put_snapshot
 from app.storage.intake import intake_lock, open_clean_attachment_receipt
@@ -469,7 +469,9 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progr
             detail["retrieval"]["checkpoint_key"] = retrieved["checkpoint_key"]
         issues = retrieved["source_exceptions"] + retrieved["chunk_failures"]
         if issues:
-            evidence, _ = read_evidence(engine, revision)
+            evidence = read_evidence_records(engine, revision, (
+                prefix + issue["source_id"] for issue in issues for prefix in ("region:", "unit:", "raw:")
+            ))
             for issue in issues:
                 source_id = issue["source_id"]
                 anchor = next((evidence[prefix + source_id] for prefix in ("region:", "unit:", "raw:")
@@ -488,7 +490,7 @@ def _execute(engine, settings, receipt, run_id, started, cloud_authorized, progr
         raise StorageError("Reasoning service unavailable. Verified intermediate records are retained.")
     limitations.extend({"task": finding["task"], "reason": "reasoning_context_bounded", **finding["context_limit"]}
                        for finding in findings if "context_limit" in finding)
-    evidence, _ = read_evidence(engine, first)
+    evidence = read_evidence_records(engine, first, (request["source_id"] for request in plan["plan"]["requests"]))
     requests = [{**request, "citation": citation(evidence[request["source_id"]], identities[first])}
                 for request in plan["plan"]["requests"]]
     antecedent = read_verdict(engine, run_id)

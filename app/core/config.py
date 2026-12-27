@@ -77,7 +77,9 @@ class Settings(BaseSettings):
     gpu_memory_fraction: float = Field(default=0.75, gt=0.1, le=0.9)
     document_workers: PositiveInt = 1
     ocr_batch_size: PositiveInt = 1
+    reuse_cpu_review_worker: bool = True
     embedding_batch_size: PositiveInt = 4
+    index_embedding_batch_size: Literal[1, 2, 4] = 1
     embedding_window_timeout_seconds: PositiveFloat = Field(default=300, le=1800)
     reranking_batch_size: PositiveInt = 8
 

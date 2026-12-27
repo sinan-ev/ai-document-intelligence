@@ -28,6 +28,7 @@ from app.core.logging import Event, Stage, log_event
 from app.core.worker_process import run_worker_process as run_visual_process
 from app.core.worker_process import terminate_process_tree as _terminate_process_tree
 from app.core.performance import TRACE, measured, record, span
+from app.core.performance import record as record_performance
 from app.extraction.checkpoints import (
     CHECKPOINT_FORMAT, BatchCheckpointStore, extraction_config_fingerprint, model_fingerprint, validate_job_elements,
 )
@@ -484,7 +485,7 @@ def visual_result_in_scope(elements, job):
 
 def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="primary", model_fps=None,
              model_fp_components=None, stage_image=None, analysis_dir=None, image_byte_limit=None,
-             visual_session=None, ocr_batch_size=1, settings=None):
+             visual_session=None, ocr_batch_size=1, settings=None, review_session=None):
     reports = {}
     model_fp_components = model_fp_components if model_fp_components is not None else {}
     if checkpoint is not None:
@@ -515,6 +516,12 @@ def run_jobs(stage, pending, source_hash, timeout, *, checkpoint=None, phase="pr
         model_fp = (model_fps or {}).get(tool)
         if tool == "PaddleOCR-VL" and visual_session is not None:
             session = nullcontext(visual_session)
+        elif review_session is not None:
+            if (tool, stage, source_hash, timeout) != (
+                review_session.tool, review_session.stage, review_session.source_hash, review_session.timeout,
+            ):
+                raise StorageError("Incompatible review worker session")
+            session = nullcontext(review_session)
         elif settings is None:
             session = PersistentWorkerSession(tool, stage, source_hash, timeout)
         else:
@@ -1278,6 +1285,14 @@ def revalidate_probe_pages(previous, analysis, stage, timeout, **worker_options)
     return previous.pages
 
 
+def docling_wide_shadow_candidate(job, attempts):
+    """Flag a wide retry following a same-region missing-table result, for measurement only."""
+    return bool(job.get("output_scope") and any(
+        attempt.tool == "Docling" and attempt.error == "structured_table_missing"
+        for attempt in attempts
+    ))
+
+
 def materialize(report, records, pending, *, fallback=False):
     retry = defaultdict(list)
     for tool, jobs in pending.items():
@@ -1286,6 +1301,9 @@ def materialize(report, records, pending, *, fallback=False):
             # Avoid mutating worker or checkpoint results while assigning evidence roles.
             elements = [dict(element) for element in raw_elements]
             record = records[job["region"]]
+            shadow = tool == "Docling" and TRACE.get() is not None and docling_wide_shadow_candidate(
+                job, record.attempts,
+            )
             if attempt.status == "extracted" and (scope := job.get("output_scope")):
                 scoped = [e for e in elements if area(e.get("bbox"))
                           and area(intersection(e["bbox"], scope)) >= .8 * area(e["bbox"])]
@@ -1316,6 +1334,12 @@ def materialize(report, records, pending, *, fallback=False):
                     error = conflicts[0] if conflicts else "structured_table_missing"
                     attempt = attempt.model_copy(update={"status": "failed", "error": error})
                     record.uncertainty.append(error)
+            if shadow:
+                # Failed table attempts can still contribute documentary observations.
+                record_performance("docling_wide_shadow_attempts")
+                record_performance("docling_wide_shadow_ms", attempt.duration_ms)
+                record_performance("docling_wide_shadow_admitted_tables", int(attempt.status == "extracted"))
+                record_performance("docling_wide_shadow_observations", len(elements))
             if tool == "PaddleOCR-VL" and attempt.status == "extracted":
                 page_id = job["region"].rsplit(":", 1)[0]
                 page_record = records.get(page_id)

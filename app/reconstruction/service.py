@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 from collections import defaultdict
+from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,11 +12,12 @@ from tempfile import TemporaryDirectory
 from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT
+from app.core.compute import windows_commit_bytes
 from app.core.exceptions import ExtractionError, SecurityError, StorageError
 from app.core.performance import measured, record
 from app.extraction.checkpoints import validate_job_elements
 from app.extraction.service import (
-    PdfExtractionService, choose_artifact, extraction_revision, read_extraction_receipt, run_jobs,
+    PdfExtractionService, PersistentWorkerSession, choose_artifact, extraction_revision, read_extraction_receipt, run_jobs,
 )
 from app.preprocessing.service import (
     MAX_DERIVED_RECEIPT_BYTES, PdfAnalysisService, analysis_request, analysis_revision,
@@ -33,6 +35,28 @@ RECONSTRUCTION_REVISION = 42
 FINANCIAL_REVIEW_LIMIT = 96
 AUDIT_SOURCE_REVIEW_LIMIT = 24
 CHUNKING_REVISION = 2
+REVIEW_WORKER_HEADROOM = 3 * 1024**3
+
+
+def can_keep_review_worker():
+    import psutil
+
+    try:
+        charge, limit = windows_commit_bytes()
+        return (psutil.virtual_memory().available >= REVIEW_WORKER_HEADROOM
+                and (charge is None or limit - charge >= REVIEW_WORKER_HEADROOM))
+    except (OSError, psutil.Error):
+        return False
+
+
+def group_review_renders(requests):
+    """Render an identical crop once without merging independent OCR jobs."""
+    unique = {}
+    references = {}
+    for request in requests:
+        scope = request["page"], tuple(request["bbox"]), request["scale"]
+        references[request["key"]] = unique.setdefault(scope, request)["key"]
+    return list(unique.values()), references
 
 
 def reconstruction_revision(extraction_hash, intake_bytes, *, version=None):
@@ -432,6 +456,9 @@ class PreparedDocumentService:
         if not requests:
             source_path.unlink()
             return []
+        renders, references = group_review_renders(requests)
+        record("source_review_renders", len(renders))
+        record("source_review_duplicate_renders_avoided", len(requests) - len(renders))
 
         worker = """
 import json
@@ -504,7 +531,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
                 ],
                 input=json.dumps({
                     "sha256": result.sha256,
-                    "jobs": requests,
+                    "jobs": renders,
                 }).encode(),
                 cwd=stage,
                 env=env,
@@ -519,10 +546,10 @@ with fitz.open(stream=source, filetype="pdf") as document:
                 read_result(stage / "highres-review.json")
             )
 
-            if len(output) != len(requests):
+            if len(output) != len(renders):
                 raise StorageError("Incomplete high resolution reviews")
 
-            for expected, actual in zip(requests, output):
+            for expected, actual in zip(renders, output, strict=True):
                 if actual["key"] != expected["key"]:
                     raise StorageError(
                         "High resolution review key mismatch"
@@ -550,7 +577,9 @@ with fitz.open(stream=source, filetype="pdf") as document:
                     pass
 
             print("HIGH RESOLUTION CROPS:", len(output), flush=True)
-            return output
+            artifacts = {item["key"]: item["artifact"] for item in output}
+            return [{"key": job["key"], "bbox": job["bbox"], "artifact": artifacts[references[job["key"]]]}
+                    for job in requests]
 
         finally:
             source_path.unlink(missing_ok=True)
@@ -651,13 +680,26 @@ with fitz.open(stream=source, filetype="pdf") as document:
         record("selective_recheck_jobs", len(work))
         print("REVIEW_JOBS:", len(work), flush=True)
         reviews = {}
-        for batch in financial_review_batches(work, FINANCIAL_REVIEW_LIMIT):
-            reviews.update(self._review_window(result, analysis, analysis_dir, root, batch,
-                                               ordered_checks, rotated_table_pages))
+        with ExitStack() as stack:
+            worker = None
+            if (len(work) > FINANCIAL_REVIEW_LIMIT
+                    and getattr(self.settings, "reuse_cpu_review_worker", False)
+                    and self.settings.compute_device == "cpu" and can_keep_review_worker()):
+                stack.enter_context(intake_lock(self.settings.processed_dir / "pdf-analysis/.worker.lock"))
+                stage = Path(stack.enter_context(TemporaryDirectory(prefix=".review-worker-", dir=root)))
+                worker = stack.enter_context(PersistentWorkerSession(
+                    "PaddleOCR", stage, result.sha256, min(90, self.settings.pdf_extraction_timeout_seconds),
+                    max_worker_rss_bytes=2 * 1024**3, settings=self.settings,
+                ))
+            for batch in financial_review_batches(work, FINANCIAL_REVIEW_LIMIT):
+                reviews.update(self._review_window(result, analysis, analysis_dir, root, batch,
+                                                   ordered_checks, rotated_table_pages, worker))
         return reviews
 
-    def _review_window(self, result, analysis, analysis_dir, root, work, ordered_checks, rotated_table_pages):
-        with intake_lock(self.settings.processed_dir / "pdf-analysis/.worker.lock"):
+    def _review_window(self, result, analysis, analysis_dir, root, work, ordered_checks, rotated_table_pages,
+                       worker=None):
+        lock = nullcontext() if worker else intake_lock(self.settings.processed_dir / "pdf-analysis/.worker.lock")
+        with lock:
             with TemporaryDirectory(prefix=".review-", dir=root) as temporary:
                 stage = Path(temporary)
                 audit_source_ids = {
@@ -719,6 +761,8 @@ with fitz.open(stream=source, filetype="pdf") as document:
                 if not work:
                     return {}
 
+                if worker and not can_keep_review_worker():
+                    worker.close()
                 done = self.dispatch_reviews(
                     stage,
                     {"Tesseract": work},
@@ -757,8 +801,13 @@ with fitz.open(stream=source, filetype="pdf") as document:
                         flush=True,
                     )
 
+                    pooled = worker if worker and can_keep_review_worker() else None
+                    staging = ({"review_session": pooled, "analysis_dir": stage, "image_byte_limit": 32 * 1024**2}
+                               if pooled else {})
+                    if worker and not pooled:
+                        worker.close()
                     paddle_done = self.dispatch_reviews(
-                        stage,
+                        pooled.stage if pooled else stage,
                         {"PaddleOCR": recovery_work},
                         result.sha256,
                         min(
@@ -769,6 +818,7 @@ with fitz.open(stream=source, filetype="pdf") as document:
                         phase="financial-paddle-review",
                         settings=self.settings,
                         ocr_batch_size=self.settings.ocr_batch_size,
+                        **staging,
                     )
 
         reviews = {

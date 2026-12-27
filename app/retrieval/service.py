@@ -23,6 +23,8 @@ LIMIT = 16
 EXACT_LIMIT = LIMIT * 2
 CANDIDATE_TASK_BATCH = 2
 RETRIEVAL_FETCH_BATCH = 128
+MIN_INDEXED_EDGES = 4096
+MAX_INDEXED_EDGES = 500_000
 MODEL_RESOURCE_FIELDS = (
     "requested_device", "compute_device", "fallback_reason", "launch_available_ram_bytes",
     "launch_free_vram_bytes", "peak_reserved_vram_bytes", "peak_process_commit_bytes",
@@ -55,14 +57,22 @@ def rrf(channels):
 def graph_edges(settings, revision_id, seeds):
     if not seeds:
         return set()
+    from app.storage.document import digest
+
+    keys = [digest([revision_id, seed]) for seed in sorted(seeds)]
     with open_graph(settings) as driver, driver.session(database="neo4j") as session:
         record("graph_search_queries")
         return {tuple(row.values()) for row in session.run("""
-            MATCH (a:DIEntity {revision:$revision})-[r:DI_EVIDENCE {revision:$revision}]
-                  ->(b:DIEntity {revision:$revision})
-            WHERE a.record_id IN $seeds OR b.record_id IN $seeds
-            RETURN a.record_id, b.record_id, r.kind, r.evidence_id
-        """, revision=revision_id, seeds=sorted(seeds))}
+            UNWIND $keys AS key
+            MATCH (a:DIEntity {key:key, revision:$revision})
+                  -[r:DI_EVIDENCE {revision:$revision}]->(b:DIEntity {revision:$revision})
+            RETURN a.record_id AS source, b.record_id AS target, r.kind AS kind, r.evidence_id AS evidence
+            UNION ALL
+            UNWIND $keys AS key
+            MATCH (b:DIEntity {key:key, revision:$revision})
+                  <-[r:DI_EVIDENCE {revision:$revision}]-(a:DIEntity {revision:$revision})
+            RETURN a.record_id AS source, b.record_id AS target, r.kind AS kind, r.evidence_id AS evidence
+        """, revision=revision_id, keys=keys)}
 
 
 def search_inputs(task):
@@ -155,14 +165,77 @@ def read_evidence(engine, revision_id):
     return evidence, edges
 
 
+def read_evidence_records(engine, revision_id, source_ids):
+    """Read report anchors without loading the revision's graph."""
+    keys = sorted(set(source_ids))
+    out = {}
+    with retrieval_read(engine) as db:
+        for start in range(0, len(keys), RETRIEVAL_FETCH_BATCH):
+            rows = db.execute(select(records).where(
+                records.c.revision_id == revision_id, records.c.id.in_(keys[start:start+RETRIEVAL_FETCH_BATCH]),
+            )).mappings()
+            out.update((row["id"], dict(row)) for row in rows)
+    return out
+
+
 def serialize_numeric(evidence):
     for row in evidence.values():
         if isinstance(row["numeric_value"], Decimal):
             row["numeric_value"] = str(row["numeric_value"])
 
 
+class EvidenceEdges:
+    """Index immutable edge positions and preserve committed read order."""
+
+    def __init__(self, edges):
+        self.edges = edges
+        self.outgoing = defaultdict(list)
+        self.inbound = defaultdict(list)
+        for index, (source, target, _, _) in enumerate(edges):
+            self.outgoing[source].append(index)
+            self.inbound[target].append(index)
+
+    def __iter__(self):
+        return iter(self.edges)
+
+    def incoming(self, keys):
+        positions = sorted(index for key in keys for index in self.inbound.get(key, ()))
+        return (self.edges[index] for index in positions)
+
+    def incident(self, keys):
+        positions = {index for key in keys for index in self.outgoing.get(key, ())}
+        positions.update(index for key in keys for index in self.inbound.get(key, ()))
+        return (self.edges[index] for index in sorted(positions))
+
+
+def incoming_edges(edges, keys):
+    if isinstance(edges, EvidenceEdges):
+        return edges.incoming(keys)
+    return (edge for edge in edges if edge[1] in keys)
+
+
+def incident_edges(edges, keys):
+    if isinstance(edges, EvidenceEdges):
+        return edges.incident(keys)
+    return (edge for edge in edges if edge[0] in keys or edge[1] in keys)
+
+
+def can_index_edges(task_count, edge_count):
+    if task_count < 4 or not MIN_INDEXED_EDGES <= edge_count <= MAX_INDEXED_EDGES:
+        return False
+    import psutil
+    from app.core.compute import windows_commit_bytes
+
+    floor = 1536 * 1024**2
+    try:
+        charge, limit = windows_commit_bytes()
+        return psutil.virtual_memory().available >= floor and (charge is None or limit - charge >= floor)
+    except (OSError, psutil.Error):
+        return False
+
+
 def rank_linked_chunks(edges, anchors, chunk_ids):
-    support = {(left, right) for left, right, _, _ in edges if left in chunk_ids and right in anchors}
+    support = {(left, right) for left, right, _, _ in incoming_edges(edges, anchors) if left in chunk_ids}
     support.update((key, key) for key in anchors & chunk_ids)
     counts = Counter(left for left, _ in support)
     return sorted(counts, key=lambda key: (-counts[key], key))
@@ -285,8 +358,7 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
         locator = summary_locator(task, evidence, edges, is_chunk, exact)
         if locator:
             seeds.update(locator["chunk_ids"])
-    relational_edges = {edge for edge in edges
-                        if (edge[0] in seeds or edge[1] in seeds) and edge[2] in CONTEXT_LINKS}
+    relational_edges = {edge for edge in incident_edges(edges, seeds) if edge[2] in CONTEXT_LINKS}
     relational_context = {endpoint for edge in relational_edges for endpoint in edge[:2]}
     graph_status = "disabled"
     graph_context = set()
@@ -308,12 +380,12 @@ def retrieve_task(engine, settings, revision_id, task, vector, *, use_graph=True
         protected = protected | {locator["heading_id"]}
     focus = protected | relational_context | graph_context | set(fused) | set(task.source_ids)
     # Expand scoped tables and all directly related evidence, including raw alternatives and original sources.
-    context_links = [edge for edge in edges if edge[0] in focus or edge[1] in focus]
+    context_links = list(incident_edges(edges, focus))
     headers = {edge[1] for edge in context_links
                if edge[2] in {"row_headers", "column_headers", "unit_context", "footnotes",
                               "chart_category", "chart_axis", "chart_series", "chart_period_context"}}
     if headers:
-        context_links.extend(edge for edge in edges if edge[1] in headers and edge[2] in CONTEXT_LINKS)
+        context_links.extend(edge for edge in incoming_edges(edges, headers) if edge[2] in CONTEXT_LINKS)
         context_links = list(dict.fromkeys(context_links))
     visible = focus | {key for edge in context_links for key in (edge[0], edge[1], edge[3])}
     selected = {key: dict(evidence[key]) for key in sorted(visible & evidence.keys())}
@@ -373,6 +445,8 @@ def retrieve_tasks(engine, settings, revision_id, tasks, manifests, *, use_graph
     snapshot = read_evidence(engine, revision_id) if tasks else None
     if snapshot is not None:
         serialize_numeric(snapshot[0])
+        if can_index_edges(len(tasks), len(snapshot[1])):
+            snapshot = snapshot[0], EvidenceEdges(snapshot[1])
     inputs = [vectors[str(index)] for index in range(len(tasks))]
     prepared = request_candidates(engine, settings, revision_id, tasks, inputs, snapshot, use_graph) if tasks else []
     results = [retrieve_task(engine, settings, revision_id, task, vector,

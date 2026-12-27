@@ -72,7 +72,8 @@ def main():
         raise ValueError("Duplicate embedding input ID")
     window_size = request.get("window_size")
     if window_size is not None and not (type(window_size) is int and 1 <= window_size <= 32
-                                        and request["batch_size"] == 1):
+                                        and type(request["batch_size"]) is int
+                                        and request["batch_size"] in ({1, 2, 4} if requested_device == "cpu" else {1})):
         raise ValueError("Invalid indexing window")
     started = perf_counter()
     def load_model(selected):

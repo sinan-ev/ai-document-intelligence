@@ -39,6 +39,7 @@ def score_pairs(batches, tokenize, infer, ceiling, available, cap):
         token_ceiling=ceiling
     )
     forwards = retries = 0
+    singleton_scores = set()
     # Bound expanded tokenizer features independently of the request size.
     for start in range(0, len(keys), 32):
         group_started = perf_counter()
@@ -58,8 +59,14 @@ def score_pairs(batches, tokenize, infer, ceiling, available, cap):
             maximum_tokens=max(lengths, default=0),
             average_tokens=round(sum(lengths)/max(1,len(lengths)),2)
         )
+        def score(items):
+            scores = infer([features[key] for key in items])
+            if len(items) == 1:
+                singleton_scores.add(items[0])
+            return scores
+
         scores, count, failed = infer_batches(
-            lambda items: infer([features[key] for key in items]),
+            score,
             {key: len(value["input_ids"]) for key, value in features.items()}, available, cap,
         )
         pairs.update(scores)
@@ -83,7 +90,9 @@ def score_pairs(batches, tokenize, infer, ceiling, available, cap):
         scored = sorted((pairs[key], key) for key in candidates if pairs[key] is not None)
         for (left, first), (right, second) in zip(scored, scored[1:]):
             if first != second and right-left <= 1e-4:
-                close[first] = close[second] = None
+                for key in (first, second):
+                    if key not in singleton_scores:
+                        close[key] = None
     report_progress(stage="tie_verification", total_pairs=len(close))
     for position, key in enumerate(close, 1):
         pairs[key], = infer([tokenize(*key)])
